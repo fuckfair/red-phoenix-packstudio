@@ -1,0 +1,392 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import {
+  fetchDatabaseStatus,
+  fetchSidecarVersion,
+  type DatabaseStatus,
+  type SidecarVersionInfo,
+} from "./lib/tauri";
+
+type TabKey = "tasks" | "capture" | "materials";
+
+interface TabItem {
+  key: TabKey;
+  label: string;
+  emptyTitle: string;
+  emptyDescription: string;
+}
+
+const tabs: TabItem[] = [
+  {
+    key: "tasks",
+    label: "任务",
+    emptyTitle: "暂无包装设计任务",
+    emptyDescription: "当前为桌面应用骨架切片，任务列表与流程功能将在后续切片接入。",
+  },
+  {
+    key: "capture",
+    label: "取型",
+    emptyTitle: "暂无取型数据",
+    emptyDescription:
+      "当前为桌面应用骨架切片，正射照片 / 三维扫描取型及毫米（mm）标定将在后续切片接入。",
+  },
+  {
+    key: "materials",
+    label: "材料库",
+    emptyTitle: "暂无材料库条目",
+    emptyDescription:
+      "当前为桌面应用骨架切片，EPE 内衬与包装材料规格（单位：mm）将在后续切片接入。",
+  },
+];
+
+const activeTab = ref<TabKey>("tasks");
+const currentTab = computed<TabItem>(
+  () => tabs.find((item) => item.key === activeTab.value) ?? tabs[0]
+);
+
+const sidecarLoading = ref<boolean>(false);
+const sidecarInfo = ref<SidecarVersionInfo | null>(null);
+const sidecarError = ref<string | null>(null);
+
+const dbStatus = ref<DatabaseStatus | null>(null);
+const dbError = ref<string | null>(null);
+
+async function loadSidecarVersion(): Promise<void> {
+  sidecarLoading.value = true;
+  sidecarError.value = null;
+  try {
+    sidecarInfo.value = await fetchSidecarVersion();
+  } catch (err) {
+    sidecarInfo.value = null;
+    sidecarError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    sidecarLoading.value = false;
+  }
+}
+
+async function loadDatabaseStatus(): Promise<void> {
+  dbError.value = null;
+  try {
+    dbStatus.value = await fetchDatabaseStatus();
+  } catch (err) {
+    dbStatus.value = null;
+    dbError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+onMounted(() => {
+  void loadSidecarVersion();
+  void loadDatabaseStatus();
+});
+</script>
+
+<template>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">PS</span>
+        <div>
+          <h1 class="brand-title">PackStudio</h1>
+          <p class="brand-sub">文物随型包装设计工具 · 尺寸单位 mm</p>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="主工作区页签">
+        <button
+          v-for="tab in tabs"
+          :key="tab.key"
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === tab.key"
+          :class="['tab-btn', { active: activeTab === tab.key }]"
+          @click="activeTab = tab.key"
+        >
+          {{ tab.label }}
+        </button>
+      </nav>
+
+      <div class="sidecar-box">
+        <span
+          v-if="sidecarLoading"
+          class="badge badge-neutral"
+        >
+          正在连接侧车…
+        </span>
+        <span
+          v-else-if="sidecarInfo"
+          class="badge badge-ok"
+          :title="`${sidecarInfo.service} (PID ${sidecarInfo.pid})`"
+        >
+          Python 侧车 v{{ sidecarInfo.version }} (Python {{ sidecarInfo.python_version }})
+        </span>
+        <span
+          v-else
+          class="badge badge-err"
+          :title="sidecarError ?? ''"
+        >
+          侧车未连接
+        </span>
+        <button
+          type="button"
+          class="refresh-btn"
+          :disabled="sidecarLoading"
+          @click="loadSidecarVersion"
+        >
+          检测侧车
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace" role="tabpanel">
+      <section class="empty-card">
+        <div class="empty-tag">{{ currentTab.label }}</div>
+        <h2 class="empty-title">{{ currentTab.emptyTitle }}</h2>
+        <p class="empty-desc">{{ currentTab.emptyDescription }}</p>
+
+        <div v-if="sidecarError" class="error-banner">
+          Python 侧车调用失败：{{ sidecarError }}
+        </div>
+      </section>
+    </main>
+
+    <footer class="statusbar">
+      <div class="status-item">
+        <span class="status-label">几何计算侧车：</span>
+        <span v-if="sidecarInfo">
+          {{ sidecarInfo.service }} v{{ sidecarInfo.version }} · 协议 v{{
+            sidecarInfo.protocol_version
+          }}
+          · PID {{ sidecarInfo.pid }} · 单位 {{ sidecarInfo.unit }}
+        </span>
+        <span v-else-if="sidecarLoading">检测中…</span>
+        <span v-else class="status-err">{{ sidecarError ?? "不可用" }}</span>
+      </div>
+
+      <div class="status-item">
+        <span class="status-label">本地 SQLite：</span>
+        <span v-if="dbStatus" :title="dbStatus.db_path">
+          SQLite {{ dbStatus.sqlite_version }} · 迁移 v{{ dbStatus.schema_version }}（已应用
+          {{ dbStatus.applied_migrations }} 项）
+        </span>
+        <span v-else-if="dbError" class="status-err">{{ dbError }}</span>
+        <span v-else>初始化中…</span>
+      </div>
+    </footer>
+  </div>
+</template>
+
+<style scoped>
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg-app);
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 20px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 200px;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+}
+
+.brand-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.brand-sub {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+}
+
+.tab-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 6px 18px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.tab-btn:hover {
+  color: var(--text-primary);
+}
+
+.tab-btn.active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.sidecar-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.badge-neutral {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.badge-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.badge-err {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.refresh-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.refresh-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+.refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.workspace {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  overflow: auto;
+}
+
+.empty-card {
+  width: 100%;
+  max-width: 480px;
+  padding: 36px 32px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px dashed var(--border);
+  text-align: center;
+}
+
+.empty-tag {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+
+.empty-title {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.empty-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.error-banner {
+  margin-top: 20px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--err-soft);
+  color: var(--err);
+  font-size: 12px;
+  text-align: left;
+  word-break: break-word;
+}
+
+.statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 20px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.status-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-label {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.status-err {
+  color: var(--err);
+}
+</style>
