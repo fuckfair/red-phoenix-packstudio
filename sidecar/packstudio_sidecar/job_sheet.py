@@ -1,0 +1,1125 @@
+"""Single-page A4 Job Sheet PDF generator for PackStudio (strictly in millimetres).
+
+Every job sheet is strictly ONE A4 portrait page (210 x 297 mm) containing:
+1. Header with task code, project name, timestamp, warnings, and vector Task QR Code
+2. Sample photo (embedded JPEG XObject via OpenCV, aspect-ratio preserved)
+3. Vector contour diagram (base + offset) with key mm dimensions
+4. Clearance & nesting parameters (mm)
+5. Equipment profile summary (name, type, model, bed size, max thickness, kerf, output format, warnings)
+6. Material BOM table
+7. Layer schedule table (mm)
+8. Trial-fit inspection checklist with vector checkboxes and sign-off line
+
+Zero external PDF dependencies beyond existing numpy + opencv-python-headless.
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import cv2
+import numpy as np
+
+from .calibration import (
+    _mm_to_pt,
+    _normalize_pdf_output_path,
+)
+from .dxf_export import MATERIAL_UNFINALIZED_TAG, _is_material_unfinalized, _material_status_label
+from .nesting import evaluate_process_warnings
+from .pdf_fonts import (
+    EmbeddedPdfFont,
+    build_embedded_cjk_subset,
+    build_pdf_font_objects,
+    measure_text_width_pt,
+)
+from .qrcode_gen import generate_qr_matrix
+
+PAGE_WIDTH_MM = 210.0
+PAGE_HEIGHT_MM = 297.0
+
+MATERIAL_TYPE_LABELS = {
+    "surface": "表面",
+    "cushion": "缓冲",
+    "barrier": "阻隔",
+    "case": "箱体",
+}
+
+EQUIPMENT_TYPE_LABELS = {
+    "oscillating_knife": "振动刀",
+    "cnc_mill": "数控铣",
+    "laser": "激光",
+    "outsource": "外协",
+}
+
+EQUIPMENT_OUTPUT_LABELS = {
+    "dxf": "DXF 输出",
+    "outsource_zip": "导出外协包 (ZIP)",
+    "none": "仅建档案（不生成刀路）",
+}
+
+STATUS_LABELS = {
+    "active": "在用",
+    "draft": "占位/未定版",
+    "retired": "停用",
+}
+
+
+class _RichPdfCanvasMm:
+    """Exact-mm PDF 1.4 single-page vector + JPEG canvas with embedded TrueType CJK subsets."""
+
+    def __init__(self, page_width_mm: float = PAGE_WIDTH_MM, page_height_mm: float = PAGE_HEIGHT_MM) -> None:
+        self.page_width_mm = float(page_width_mm)
+        self.page_height_mm = float(page_height_mm)
+        self.ops: list[str | tuple[str, str, str, float, float, float]] = []
+        self.used_chars: dict[str, set[str]] = {"F1": set(), "F2": set()}
+        self.embedded_font_names: list[str] = []
+        # List of (resource_name, jpeg_bytes, px_width, px_height)
+        self.images: list[tuple[str, bytes, int, int]] = []
+
+    def _x(self, x_mm: float) -> float:
+        return _mm_to_pt(x_mm)
+
+    def _y_top(self, y_top_mm: float) -> float:
+        return _mm_to_pt(self.page_height_mm - y_top_mm)
+
+    def set_fill_rgb(self, r: float, g: float, b: float) -> None:
+        self.ops.append(f"{r:.4f} {g:.4f} {b:.4f} rg")
+
+    def set_stroke_rgb(self, r: float, g: float, b: float) -> None:
+        self.ops.append(f"{r:.4f} {g:.4f} {b:.4f} RG")
+
+    def set_line_width_mm(self, width_mm: float) -> None:
+        self.ops.append(f"{_mm_to_pt(width_mm):.4f} w")
+
+    def set_dash_mm(self, dash_on_mm: float | None = None, dash_off_mm: float | None = None) -> None:
+        if dash_on_mm is None or dash_off_mm is None:
+            self.ops.append("[] 0 d")
+        else:
+            self.ops.append(f"[{_mm_to_pt(dash_on_mm):.3f} {_mm_to_pt(dash_off_mm):.3f}] 0 d")
+
+    def fill_rect_mm(self, x_mm: float, y_top_mm: float, w_mm: float, h_mm: float) -> None:
+        x_pt = self._x(x_mm)
+        y_bottom_pt = self._y_top(y_top_mm + h_mm)
+        self.ops.append(
+            f"{x_pt:.4f} {y_bottom_pt:.4f} {_mm_to_pt(w_mm):.4f} {_mm_to_pt(h_mm):.4f} re f"
+        )
+
+    def stroke_rect_mm(self, x_mm: float, y_top_mm: float, w_mm: float, h_mm: float) -> None:
+        x_pt = self._x(x_mm)
+        y_bottom_pt = self._y_top(y_top_mm + h_mm)
+        self.ops.append(
+            f"{x_pt:.4f} {y_bottom_pt:.4f} {_mm_to_pt(w_mm):.4f} {_mm_to_pt(h_mm):.4f} re S"
+        )
+
+    def fill_stroke_rect_mm(self, x_mm: float, y_top_mm: float, w_mm: float, h_mm: float) -> None:
+        x_pt = self._x(x_mm)
+        y_bottom_pt = self._y_top(y_top_mm + h_mm)
+        self.ops.append(
+            f"{x_pt:.4f} {y_bottom_pt:.4f} {_mm_to_pt(w_mm):.4f} {_mm_to_pt(h_mm):.4f} re B"
+        )
+
+    def stroke_line_mm(self, x1_mm: float, y1_top_mm: float, x2_mm: float, y2_top_mm: float) -> None:
+        self.ops.append(
+            f"{self._x(x1_mm):.4f} {self._y_top(y1_top_mm):.4f} m "
+            f"{self._x(x2_mm):.4f} {self._y_top(y2_top_mm):.4f} l S"
+        )
+
+    def stroke_polyline_mm(self, points_top_mm: Sequence[tuple[float, float]], closed: bool = True) -> None:
+        if len(points_top_mm) < 2:
+            return
+        parts = [f"{self._x(points_top_mm[0][0]):.4f} {self._y_top(points_top_mm[0][1]):.4f} m"]
+        for x_mm, y_mm in points_top_mm[1:]:
+            parts.append(f"{self._x(x_mm):.4f} {self._y_top(y_mm):.4f} l")
+        parts.append("h S" if closed else "S")
+        self.ops.append(" ".join(parts))
+
+    def draw_jpeg_mm(
+        self,
+        jpeg_bytes: bytes,
+        px_width: int,
+        px_height: int,
+        x_mm: float,
+        y_top_mm: float,
+        w_mm: float,
+        h_mm: float,
+    ) -> None:
+        res_name = f"Im{len(self.images) + 1}"
+        self.images.append((res_name, jpeg_bytes, int(px_width), int(px_height)))
+        x_pt = self._x(x_mm)
+        y_bottom_pt = self._y_top(y_top_mm + h_mm)
+        w_pt = _mm_to_pt(w_mm)
+        h_pt = _mm_to_pt(h_mm)
+        self.ops.append(
+            f"q {w_pt:.4f} 0 0 {h_pt:.4f} {x_pt:.4f} {y_bottom_pt:.4f} cm /{res_name} Do Q"
+        )
+
+    def draw_text_mm(
+        self,
+        text: str,
+        x_mm: float,
+        y_baseline_top_mm: float,
+        font_size_pt: float,
+        align: str = "left",
+        bold_ascii: bool = False,
+        max_width_mm: float | None = None,
+    ) -> None:
+        """Draw Unicode text using embedded TrueType CJK subset (/F1 regular, /F2 bold)."""
+        cleaned = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+        if not cleaned:
+            return
+
+        is_bold = bool(bold_ascii)
+        if max_width_mm is not None and max_width_mm > 0:
+            max_w_pt = _mm_to_pt(max_width_mm)
+            if measure_text_width_pt(cleaned, font_size_pt, bold=is_bold) > max_w_pt:
+                while (
+                    len(cleaned) > 1
+                    and measure_text_width_pt(cleaned + "…", font_size_pt, bold=is_bold) > max_w_pt
+                ):
+                    cleaned = cleaned[:-1]
+                cleaned = cleaned + "…"
+
+        total_w_pt = measure_text_width_pt(cleaned, font_size_pt, bold=is_bold)
+        x_pt = self._x(x_mm)
+        if align == "center":
+            x_pt -= total_w_pt * 0.5
+        elif align == "right":
+            x_pt -= total_w_pt
+        y_pt = self._y_top(y_baseline_top_mm)
+
+        font_key = "F2" if is_bold else "F1"
+        self.used_chars[font_key].update(cleaned)
+        self.ops.append(("__TEXT__", font_key, cleaned, x_pt, y_pt, float(font_size_pt)))
+
+    def to_pdf_bytes(self) -> bytes:
+        page_w_pt = _mm_to_pt(self.page_width_mm)
+        page_h_pt = _mm_to_pt(self.page_height_mm)
+
+        # Subset only the fonts actually used in this document
+        embedded_fonts: dict[str, EmbeddedPdfFont] = {}
+        for font_key, is_bold in (("F1", False), ("F2", True)):
+            if self.used_chars[font_key]:
+                embedded_fonts[font_key] = build_embedded_cjk_subset(
+                    self.used_chars[font_key], bold=is_bold
+                )
+        if not embedded_fonts:
+            embedded_fonts["F1"] = build_embedded_cjk_subset({" "}, bold=False)
+
+        self.embedded_font_names = [ef.subset_ps_name for ef in embedded_fonts.values()]
+
+        commands: list[str] = []
+        for op in self.ops:
+            if isinstance(op, str):
+                commands.append(op)
+            else:
+                _, font_key, text, x_pt, y_pt, font_size_pt = op
+                ef = embedded_fonts[font_key]
+                hex_gids = ef.encode_text_hex(text)
+                commands.append(
+                    f"BT\n1 0 0 1 {x_pt:.4f} {y_pt:.4f} Tm\n"
+                    f"/{font_key} {font_size_pt:.2f} Tf <{hex_gids}> Tj\nET"
+                )
+
+        stream_bytes = ("\n".join(commands) + "\n").encode("ascii")
+
+        # Object numbering:
+        # 1 Catalog, 2 Pages, 3 Page, 4 Page Contents, 5.. Embedded Fonts, then Image XObjects
+        next_obj_id = 5
+        font_res_entries: list[str] = []
+        font_objs: list[bytes] = []
+        for font_key, ef in embedded_fonts.items():
+            type0_id, f_objs, next_obj_id = build_pdf_font_objects(ef, next_obj_id)
+            font_res_entries.append(f"/{font_key} {type0_id} 0 R")
+            font_objs.extend(f_objs)
+
+        xobj_entries: list[str] = []
+        image_objs: list[bytes] = []
+        for res_name, jpeg_bytes, px_w, px_h in self.images:
+            obj_id = next_obj_id
+            next_obj_id += 1
+            xobj_entries.append(f"/{res_name} {obj_id} 0 R")
+            header = (
+                f"{obj_id} 0 obj\n"
+                f"<< /Type /XObject /Subtype /Image /Width {px_w} /Height {px_h} "
+                f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "
+                f"/Length {len(jpeg_bytes)} >>\nstream\n"
+            ).encode("ascii")
+            image_objs.append(header + jpeg_bytes + b"\nendstream\nendobj\n")
+
+        font_dict = f"/Font << {' '.join(font_res_entries)} >>"
+        xobj_dict = f" /XObject << {' '.join(xobj_entries)} >>" if xobj_entries else ""
+
+        objs: list[bytes] = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            (
+                f"3 0 obj\n<< /Type /Page /Parent 2 0 R "
+                f"/MediaBox [0 0 {page_w_pt:.4f} {page_h_pt:.4f}] "
+                f"/Resources << {font_dict}{xobj_dict} >> "
+                f"/Contents 4 0 R >>\nendobj\n"
+            ).encode("ascii"),
+            (
+                f"4 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+                + stream_bytes
+                + b"endstream\nendobj\n"
+            ),
+            *font_objs,
+            *image_objs,
+        ]
+
+        out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets: list[int] = [0]
+        for obj in objs:
+            offsets.append(len(out))
+            out.extend(obj)
+
+        xref_offset = len(out)
+        out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+
+        out.extend(
+            (
+                f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\n"
+                f"startxref\n{xref_offset}\n%%EOF\n"
+            ).encode("ascii")
+        )
+        return bytes(out)
+
+
+def _load_photo_as_jpeg(photo_path: str | None, max_dim_px: int = 900) -> tuple[bytes, int, int] | None:
+    if not photo_path:
+        return None
+    p = Path(photo_path).expanduser()
+    if not p.is_file():
+        return None
+    data = np.fromfile(str(p), dtype=np.uint8)
+    if data.size == 0:
+        return None
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return None
+
+    h, w = img.shape[:2]
+    max_side = max(h, w)
+    if max_side > max_dim_px:
+        ratio = float(max_dim_px) / float(max_side)
+        new_w = max(1, int(round(w * ratio)))
+        new_h = max(1, int(round(h * ratio)))
+        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        h, w = img.shape[:2]
+
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+    if not ok:
+        return None
+    return buf.tobytes(), int(w), int(h)
+
+
+def _draw_qr_vector(
+    canvas: _RichPdfCanvasMm,
+    text: str,
+    x_mm: float,
+    y_top_mm: float,
+    box_size_mm: float,
+) -> int:
+    """Render a vector QR code inside ``[x_mm, x_mm+box_size_mm] x [y_top_mm, y_top_mm+box_size_mm]``."""
+    matrix = generate_qr_matrix(text)
+    n = len(matrix)
+    quiet_modules = 2
+    total_modules = n + 2 * quiet_modules
+    cell_mm = box_size_mm / float(total_modules)
+
+    # White quiet-zone background + subtle border
+    canvas.set_fill_rgb(1.0, 1.0, 1.0)
+    canvas.set_stroke_rgb(0.80, 0.83, 0.88)
+    canvas.set_line_width_mm(0.22)
+    canvas.fill_stroke_rect_mm(x_mm, y_top_mm, box_size_mm, box_size_mm)
+
+    canvas.set_fill_rgb(0.06, 0.08, 0.12)
+    for r in range(n):
+        for c in range(n):
+            if matrix[r][c]:
+                canvas.fill_rect_mm(
+                    x_mm + (c + quiet_modules) * cell_mm,
+                    y_top_mm + (r + quiet_modules) * cell_mm,
+                    cell_mm + 0.015,
+                    cell_mm + 0.015,
+                )
+    return n
+
+
+def _draw_section_header(
+    canvas: _RichPdfCanvasMm,
+    title: str,
+    x_mm: float,
+    y_top_mm: float,
+    w_mm: float,
+    right_tag: str = "",
+) -> None:
+    canvas.set_fill_rgb(0.94, 0.96, 0.99)
+    canvas.fill_rect_mm(x_mm, y_top_mm, w_mm, 5.6)
+    canvas.set_fill_rgb(0.14, 0.36, 0.68)
+    canvas.fill_rect_mm(x_mm, y_top_mm, 1.5, 5.6)
+    canvas.set_fill_rgb(0.10, 0.14, 0.22)
+    canvas.draw_text_mm(title, x_mm + 3.2, y_top_mm + 4.1, 8.2, bold_ascii=True, max_width_mm=w_mm - 26.0)
+    if right_tag:
+        canvas.set_fill_rgb(0.36, 0.42, 0.52)
+        canvas.draw_text_mm(right_tag, x_mm + w_mm - 2.0, y_top_mm + 4.0, 6.8, align="right")
+
+
+def _extract_poly_pts(raw: Any) -> np.ndarray | None:
+    if not raw or len(raw) < 3:
+        return None
+    pts = np.asarray(raw, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or not np.all(np.isfinite(pts)):
+        return None
+    return pts
+
+
+def _draw_contour_diagram(
+    canvas: _RichPdfCanvasMm,
+    x_mm: float,
+    y_top_mm: float,
+    w_mm: float,
+    h_mm: float,
+    base_polyline_mm: Any,
+    offset_polyline_mm: Any,
+    base_bbox: Mapping[str, Any] | None,
+    offset_bbox: Mapping[str, Any] | None,
+) -> None:
+    """Draw scaled vector base (blue solid) and offset (red dashed) contours with mm dimension labels."""
+    base_pts = _extract_poly_pts(base_polyline_mm)
+    off_pts = _extract_poly_pts(offset_polyline_mm)
+
+    canvas.set_fill_rgb(0.985, 0.99, 0.998)
+    canvas.set_stroke_rgb(0.84, 0.87, 0.92)
+    canvas.set_line_width_mm(0.22)
+    canvas.fill_stroke_rect_mm(x_mm, y_top_mm, w_mm, h_mm)
+
+    ref_pts = off_pts if off_pts is not None else base_pts
+    if ref_pts is None:
+        canvas.set_fill_rgb(0.50, 0.55, 0.62)
+        canvas.draw_text_mm("暂无轮廓几何数据", x_mm + w_mm * 0.5, y_top_mm + h_mm * 0.5, 8.0, align="center")
+        return
+
+    all_pts = ref_pts if base_pts is None or off_pts is None else np.vstack([base_pts, off_pts])
+    min_x = float(np.min(all_pts[:, 0]))
+    max_x = float(np.max(all_pts[:, 0]))
+    min_y = float(np.min(all_pts[:, 1]))
+    max_y = float(np.max(all_pts[:, 1]))
+    span_x = max(1e-3, max_x - min_x)
+    span_y = max(1e-3, max_y - min_y)
+
+    pad_x = 8.0
+    pad_top = 6.5
+    pad_bottom = 6.5
+    avail_w = max(10.0, w_mm - 2.0 * pad_x)
+    avail_h = max(10.0, h_mm - pad_top - pad_bottom)
+    scale = min(avail_w / span_x, avail_h / span_y)
+
+    draw_w = span_x * scale
+    draw_h = span_y * scale
+    ox = x_mm + pad_x + (avail_w - draw_w) * 0.5
+    oy = y_top_mm + pad_top + (avail_h - draw_h) * 0.5
+
+    def to_canvas(pts: np.ndarray) -> list[tuple[float, float]]:
+        return [
+            (ox + (float(p[0]) - min_x) * scale, oy + (float(p[1]) - min_y) * scale)
+            for p in pts
+        ]
+
+    # Subtle outer bbox dashed reference
+    canvas.set_stroke_rgb(0.75, 0.80, 0.88)
+    canvas.set_line_width_mm(0.18)
+    canvas.set_dash_mm(1.2, 1.0)
+    canvas.stroke_rect_mm(ox, oy, draw_w, draw_h)
+    canvas.set_dash_mm()
+
+    # Base contour (blue solid)
+    if base_pts is not None:
+        canvas.set_stroke_rgb(0.12, 0.40, 0.86)
+        canvas.set_line_width_mm(0.42)
+        canvas.stroke_polyline_mm(to_canvas(base_pts), closed=True)
+
+    # Offset contour (red dashed)
+    if off_pts is not None:
+        canvas.set_stroke_rgb(0.84, 0.19, 0.19)
+        canvas.set_line_width_mm(0.36)
+        canvas.set_dash_mm(1.8, 1.1)
+        canvas.stroke_polyline_mm(to_canvas(off_pts), closed=True)
+        canvas.set_dash_mm()
+
+    # Dimension annotations (top width + right height)
+    dim_box = offset_bbox or base_bbox
+    if dim_box:
+        dw_val = float(dim_box.get("width_mm", span_x))
+        dh_val = float(dim_box.get("height_mm", span_y))
+    else:
+        dw_val = span_x
+        dh_val = span_y
+
+    canvas.set_fill_rgb(0.16, 0.22, 0.32)
+    canvas.draw_text_mm(
+        f"宽 {dw_val:.2f} mm",
+        ox + draw_w * 0.5,
+        oy - 1.4,
+        6.6,
+        align="center",
+        bold_ascii=True,
+    )
+    canvas.draw_text_mm(
+        f"高 {dh_val:.2f} mm",
+        ox + draw_w * 0.5,
+        oy + draw_h + 4.0,
+        6.6,
+        align="center",
+        bold_ascii=True,
+    )
+
+    # Mini legend in top-left corner of diagram
+    canvas.set_fill_rgb(0.12, 0.40, 0.86)
+    canvas.draw_text_mm("— 原始轮廓", x_mm + 2.2, y_top_mm + 3.8, 5.8)
+    if off_pts is not None:
+        canvas.set_fill_rgb(0.84, 0.19, 0.19)
+        canvas.draw_text_mm("--- 外扩轮廓", x_mm + 18.0, y_top_mm + 3.8, 5.8)
+
+
+def generate_job_sheet_pdf(
+    output_path: str,
+    task_code: str,
+    project_name: str,
+    photo_path: str | None = None,
+    photo_filename: str | None = None,
+    contour_summary: Mapping[str, Any] | None = None,
+    material: Mapping[str, Any] | None = None,
+    equipment: Mapping[str, Any] | None = None,
+    layer_plan: Mapping[str, Any] | None = None,
+    nesting_result: Mapping[str, Any] | None = None,
+    offset_mm: float = 0.0,
+    tolerance_mm: float = 0.5,
+    chord_tolerance_mm: float = 0.1,
+    calibration_mode: str = "auto",
+    px_per_mm: float | None = None,
+    generated_at: str | None = None,
+) -> dict[str, Any]:
+    """Generate a single-page A4 workshop Job Sheet PDF (strictly in mm)."""
+    out_path = _normalize_pdf_output_path(output_path)
+
+    safe_task = str(task_code).strip() or "PS-0001"
+    safe_project = str(project_name).strip() or "未命名取型项目"
+    safe_time = (
+        datetime.now().strftime("%Y-%m-%d %H:%M")
+        if not generated_at or not str(generated_at).strip()
+        else str(generated_at).strip()
+    )
+
+    sheet_thickness_mm: float | None = None
+    if layer_plan and layer_plan.get("sheet_thickness_mm") is not None:
+        sheet_thickness_mm = float(layer_plan["sheet_thickness_mm"])
+
+    warnings = evaluate_process_warnings(
+        equipment=equipment,
+        material=material,
+        sheet_thickness_mm=sheet_thickness_mm,
+    )
+    has_unfinalized = bool(material and _is_material_unfinalized(str(material.get("status") or "")))
+    has_laser_epe = any(w["code"] == "laser_epe_warning" for w in warnings)
+
+    canvas = _RichPdfCanvasMm(PAGE_WIDTH_MM, PAGE_HEIGHT_MM)
+
+    # Opaque white background
+    canvas.set_fill_rgb(1.0, 1.0, 1.0)
+    canvas.fill_rect_mm(0.0, 0.0, PAGE_WIDTH_MM, PAGE_HEIGHT_MM)
+
+    # Outer printable margin frame (subtle)
+    margin_l = 10.0
+    content_w = PAGE_WIDTH_MM - 2.0 * margin_l  # 190 mm
+
+    # -----------------------------------------------------------------------
+    # HEADER (y = 8 .. 34 mm) + TASK QR CODE on top right
+    # -----------------------------------------------------------------------
+    canvas.set_fill_rgb(0.97, 0.98, 0.995)
+    canvas.set_stroke_rgb(0.80, 0.84, 0.90)
+    canvas.set_line_width_mm(0.28)
+    canvas.fill_stroke_rect_mm(margin_l, 8.0, content_w, 27.0)
+
+    # Brand badge
+    canvas.set_fill_rgb(0.14, 0.36, 0.68)
+    canvas.fill_rect_mm(margin_l + 3.0, 10.5, 9.0, 9.0)
+    canvas.set_fill_rgb(1.0, 1.0, 1.0)
+    canvas.draw_text_mm("PS", margin_l + 7.5, 16.5, 10.0, align="center", bold_ascii=True)
+
+    # Main title
+    canvas.set_fill_rgb(0.08, 0.12, 0.20)
+    canvas.draw_text_mm(
+        "PackStudio 包装生产作业单",
+        margin_l + 14.5,
+        15.2,
+        12.5,
+        bold_ascii=True,
+    )
+    canvas.set_fill_rgb(0.36, 0.42, 0.52)
+    canvas.draw_text_mm(
+        "文物随型内衬制作 · 排版与试装验收单（一页一任务 · 单位：mm）",
+        margin_l + 14.5,
+        19.6,
+        7.2,
+    )
+
+    # Task meta line
+    canvas.set_fill_rgb(0.10, 0.14, 0.22)
+    cal_str = "ArUco 自动标定" if calibration_mode == "auto" else "手动两点标定"
+    px_str = f"{float(px_per_mm):.3f} px/mm" if px_per_mm is not None else "—"
+    canvas.draw_text_mm(
+        f"任务编号：{safe_task}    |    项目名称：{safe_project}",
+        margin_l + 3.0,
+        25.4,
+        8.2,
+        bold_ascii=True,
+        max_width_mm=152.0,
+    )
+    canvas.set_fill_rgb(0.30, 0.36, 0.46)
+    canvas.draw_text_mm(
+        f"制单时间：{safe_time}    |    标定方式：{cal_str}（{px_str}）",
+        margin_l + 3.0,
+        29.8,
+        7.0,
+        max_width_mm=152.0,
+    )
+
+    # Warning badges in header if present
+    badge_x = margin_l + 3.0
+    if has_unfinalized:
+        canvas.set_fill_rgb(0.99, 0.93, 0.82)
+        canvas.set_stroke_rgb(0.84, 0.52, 0.12)
+        canvas.set_line_width_mm(0.22)
+        canvas.fill_stroke_rect_mm(badge_x, 30.8, 25.0, 3.6)
+        canvas.set_fill_rgb(0.68, 0.32, 0.04)
+        canvas.draw_text_mm(f"【{MATERIAL_UNFINALIZED_TAG}】", badge_x + 12.5, 33.4, 6.4, align="center")
+        badge_x += 27.0
+
+    if has_laser_epe:
+        canvas.set_fill_rgb(0.99, 0.88, 0.88)
+        canvas.set_stroke_rgb(0.82, 0.18, 0.18)
+        canvas.set_line_width_mm(0.22)
+        canvas.fill_stroke_rect_mm(badge_x, 30.8, 44.0, 3.6)
+        canvas.set_fill_rgb(0.75, 0.10, 0.10)
+        canvas.draw_text_mm("【警告：激光切割 EPE 风险】", badge_x + 22.0, 33.4, 6.4, align="center")
+        badge_x += 46.0
+
+    # Vector Task QR Code (top right of header)
+    qr_box_size = 20.5
+    qr_x = margin_l + content_w - qr_box_size - 3.5
+    qr_y = 9.3
+    qr_modules = _draw_qr_vector(canvas, safe_task, qr_x, qr_y, qr_box_size)
+    canvas.set_fill_rgb(0.14, 0.18, 0.26)
+    canvas.draw_text_mm(
+        safe_task,
+        qr_x + qr_box_size * 0.5,
+        qr_y + qr_box_size + 3.4,
+        6.5,
+        align="center",
+        bold_ascii=True,
+        max_width_mm=qr_box_size + 4.0,
+    )
+
+    # -----------------------------------------------------------------------
+    # ROW 1 (y = 37 .. 103 mm): Sample Photo (Left) + Contour & Key Dimensions (Right)
+    # -----------------------------------------------------------------------
+    col_gap = 4.0
+    col_w = (content_w - col_gap) * 0.5  # 93 mm each
+    left_x = margin_l
+    right_x = margin_l + col_w + col_gap
+    row1_y = 37.5
+    row1_h = 65.5
+
+    # Left card: Sample Photo
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(left_x, row1_y, col_w, row1_h)
+    _draw_section_header(canvas, "一、样品照片", left_x, row1_y, col_w, right_tag=photo_filename or "")
+
+    photo_frame_x = left_x + 2.5
+    photo_frame_y = row1_y + 7.2
+    photo_frame_w = col_w - 5.0
+    photo_frame_h = row1_h - 13.0
+
+    loaded_photo = _load_photo_as_jpeg(photo_path)
+    has_embedded_photo = False
+    if loaded_photo is not None:
+        jpeg_bytes, img_w, img_h = loaded_photo
+        aspect = float(img_w) / float(max(1, img_h))
+        box_aspect = photo_frame_w / photo_frame_h
+        if aspect >= box_aspect:
+            draw_w = photo_frame_w
+            draw_h = photo_frame_w / aspect
+        else:
+            draw_h = photo_frame_h
+            draw_w = photo_frame_h * aspect
+        dx = photo_frame_x + (photo_frame_w - draw_w) * 0.5
+        dy = photo_frame_y + (photo_frame_h - draw_h) * 0.5
+
+        canvas.set_fill_rgb(0.96, 0.97, 0.98)
+        canvas.fill_rect_mm(photo_frame_x, photo_frame_y, photo_frame_w, photo_frame_h)
+        canvas.draw_jpeg_mm(jpeg_bytes, img_w, img_h, dx, dy, draw_w, draw_h)
+        canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+        canvas.set_line_width_mm(0.2)
+        canvas.stroke_rect_mm(photo_frame_x, photo_frame_y, photo_frame_w, photo_frame_h)
+        canvas.set_fill_rgb(0.38, 0.44, 0.52)
+        caption = f"文件：{photo_filename or Path(photo_path or '').name}（{img_w}×{img_h} px）"
+        canvas.draw_text_mm(caption, left_x + 2.5, row1_y + row1_h - 2.0, 6.2, max_width_mm=col_w - 5.0)
+        has_embedded_photo = True
+    else:
+        canvas.set_fill_rgb(0.97, 0.98, 0.99)
+        canvas.set_stroke_rgb(0.84, 0.87, 0.92)
+        canvas.set_dash_mm(1.5, 1.2)
+        canvas.fill_stroke_rect_mm(photo_frame_x, photo_frame_y, photo_frame_w, photo_frame_h)
+        canvas.set_dash_mm()
+        canvas.set_fill_rgb(0.50, 0.56, 0.64)
+        canvas.draw_text_mm(
+            "未附样品照片（导入照片后自动嵌入）",
+            photo_frame_x + photo_frame_w * 0.5,
+            photo_frame_y + photo_frame_h * 0.5,
+            7.4,
+            align="center",
+        )
+
+    # Right card: Vector Contour Diagram & Key Dimensions
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(right_x, row1_y, col_w, row1_h)
+    _draw_section_header(canvas, "二、轮廓图与关键尺寸（mm）", right_x, row1_y, col_w, right_tag="矢量等比缩放")
+
+    base_c = (contour_summary or {}).get("base_contour") or {}
+    off_c = (contour_summary or {}).get("offset_contour") or None
+    base_bbox = base_c.get("bbox_mm")
+    off_bbox = (off_c or {}).get("bbox_mm")
+
+    _draw_contour_diagram(
+        canvas=canvas,
+        x_mm=right_x + 2.5,
+        y_top_mm=row1_y + 7.2,
+        w_mm=col_w - 5.0,
+        h_mm=36.0,
+        base_polyline_mm=base_c.get("polyline_mm"),
+        offset_polyline_mm=(off_c or {}).get("polyline_mm"),
+        base_bbox=base_bbox,
+        offset_bbox=off_bbox,
+    )
+
+    # Key dimension grid under contour diagram
+    dim_y0 = row1_y + 46.8
+    orig_w = float((base_bbox or {}).get("width_mm", 0.0))
+    orig_h = float((base_bbox or {}).get("height_mm", 0.0))
+    out_w = float((off_bbox or base_bbox or {}).get("width_mm", 0.0))
+    out_h = float((off_bbox or base_bbox or {}).get("height_mm", 0.0))
+    obb = base_c.get("obb_mm") or {}
+    obb_l = float(obb.get("length_mm", 0.0))
+    obb_w = float(obb.get("width_mm", 0.0))
+    area_mm2 = float(base_c.get("area_mm2", 0.0))
+    perim_mm = float(base_c.get("perimeter_mm", 0.0))
+    art_h_mm = float((layer_plan or {}).get("artifact_height_mm", 0.0))
+
+    dim_lines = [
+        (f"原始包围盒：{orig_w:.2f} × {orig_h:.2f} mm", f"外扩包围盒：{out_w:.2f} × {out_h:.2f} mm"),
+        (f"最小外接矩形：{obb_l:.2f} × {obb_w:.2f} mm", f"器物高度：{art_h_mm:.1f} mm" if art_h_mm > 0 else "器物高度：—"),
+        (f"轮廓面积：{area_mm2:.1f} mm²", f"轮廓周长：{perim_mm:.1f} mm"),
+    ]
+    canvas.set_fill_rgb(0.14, 0.18, 0.26)
+    for row_i, (col_l_txt, col_r_txt) in enumerate(dim_lines):
+        yy = dim_y0 + row_i * 5.2
+        canvas.draw_text_mm(col_l_txt, right_x + 3.0, yy, 6.8, max_width_mm=43.5)
+        canvas.draw_text_mm(col_r_txt, right_x + 48.0, yy, 6.8, max_width_mm=43.0)
+
+    # -----------------------------------------------------------------------
+    # ROW 2 (y = 105.5 .. 138.0 mm): Clearance & Nesting Params (Left) + Equipment Profile (Right)
+    # -----------------------------------------------------------------------
+    row2_y = 105.5
+    row2_h = 33.5
+
+    # Left card: Clearance & Nesting Parameters
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(left_x, row2_y, col_w, row2_h)
+    _draw_section_header(canvas, "三、间隙与排版参数（mm）", left_x, row2_y, col_w)
+
+    sheet_len = float((nesting_result or {}).get("sheet_length_mm", 0.0))
+    sheet_wid = float((nesting_result or {}).get("sheet_width_mm", 0.0))
+    sheet_cnt = int((nesting_result or {}).get("sheet_count", 0))
+    util_pct = float((nesting_result or {}).get("overall_utilization_pct", 0.0))
+    part_gap = float((nesting_result or {}).get("part_gap_mm", 10.0))
+    sheet_margin = float((nesting_result or {}).get("margin_mm", 10.0))
+    nest_kerf = float((nesting_result or {}).get("kerf_mm", (equipment or {}).get("kerf_mm", 0.0)))
+    coll_ok = bool(((nesting_result or {}).get("collision_check") or {}).get("passed", True))
+    split_req = bool((nesting_result or {}).get("split_required", False))
+
+    clearance_rows = [
+        (f"全局外扩间隙：+{float(offset_mm):.2f} mm", f"样条拟合容差：{float(tolerance_mm):.2f} mm"),
+        (f"DXF 抽稀公差：≤ {float(chord_tolerance_mm):.2f} mm", f"刀宽补偿：{nest_kerf:.2f} mm"),
+        (
+            f"排版板材：{sheet_len:.0f} × {sheet_wid:.0f} mm" if sheet_len > 0 else "排版板材：未排版",
+            f"件距/留边：{part_gap:.1f} / {sheet_margin:.1f} mm" if sheet_len > 0 else "件距/留边：—",
+        ),
+        (
+            f"板数与利用率：{sheet_cnt} 张 · {util_pct:.1f}%{'（分板）' if split_req else ''}"
+            if sheet_cnt > 0
+            else "板数与利用率：—",
+            f"碰撞校验：{'通过 (0重叠)' if coll_ok else '存在告警'}" if sheet_cnt > 0 else "碰撞校验：未运行",
+        ),
+    ]
+    canvas.set_fill_rgb(0.14, 0.18, 0.26)
+    for r_i, (c1, c2) in enumerate(clearance_rows):
+        yy = row2_y + 11.2 + r_i * 5.4
+        canvas.draw_text_mm(c1, left_x + 3.0, yy, 6.8, max_width_mm=44.0)
+        canvas.draw_text_mm(c2, left_x + 48.0, yy, 6.8, max_width_mm=43.0)
+
+    # Right card: Equipment Profile
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(right_x, row2_y, col_w, row2_h)
+    _draw_section_header(canvas, "四、加工设备档案", right_x, row2_y, col_w)
+
+    eq = equipment or {}
+    eq_name = str(eq.get("name") or "未指定设备")
+    eq_type_raw = str(eq.get("equipment_type") or "")
+    eq_type_label = EQUIPMENT_TYPE_LABELS.get(eq_type_raw, eq_type_raw or "—")
+    eq_model = str(eq.get("model") or "—")
+    eq_bed_l = float(eq.get("bed_length_mm") or 0.0)
+    eq_bed_w = float(eq.get("bed_width_mm") or 0.0)
+    eq_max_t = float(eq.get("max_thickness_mm") or 0.0)
+    eq_kerf = float(eq.get("kerf_mm") or 0.0)
+    eq_out = EQUIPMENT_OUTPUT_LABELS.get(str(eq.get("output_format") or ""), str(eq.get("output_format") or "—"))
+    eq_status = STATUS_LABELS.get(str(eq.get("status") or ""), str(eq.get("status") or "—"))
+
+    eq_rows = [
+        (f"设备档案名：{eq_name}", f"类型：{eq_type_label}（{eq_status}）"),
+        (f"型号：{eq_model}", f"输出格式：{eq_out}"),
+        (
+            f"台面尺寸：{eq_bed_l:.0f} × {eq_bed_w:.0f} mm" if eq_bed_l > 0 else "台面尺寸：—",
+            f"切厚≤{eq_max_t:.1f} · 刀宽 {eq_kerf:.2f} mm" if eq_max_t > 0 else "最大切厚：—",
+        ),
+    ]
+    canvas.set_fill_rgb(0.14, 0.18, 0.26)
+    for r_i, (c1, c2) in enumerate(eq_rows):
+        yy = row2_y + 11.2 + r_i * 5.4
+        canvas.draw_text_mm(c1, right_x + 3.0, yy, 6.8, bold_ascii=(r_i == 0), max_width_mm=43.5)
+        canvas.draw_text_mm(c2, right_x + 47.5, yy, 6.8, max_width_mm=43.5)
+
+    # Process alert line inside Equipment box
+    alert_text = "工艺校验：设备与材料匹配正常。"
+    alert_color = (0.12, 0.48, 0.24)
+    if warnings:
+        first_warn = warnings[0]
+        for w_item in warnings:
+            if w_item["level"] == "danger":
+                first_warn = w_item
+                break
+        alert_text = f"提示：{first_warn['title']} — {first_warn['message']}"
+        alert_color = (0.76, 0.12, 0.12) if first_warn["level"] == "danger" else (0.68, 0.36, 0.04)
+    canvas.set_fill_rgb(*alert_color)
+    canvas.draw_text_mm(alert_text, right_x + 3.0, row2_y + 29.8, 6.3, max_width_mm=col_w - 6.0)
+
+    # -----------------------------------------------------------------------
+    # ROW 3 (y = 141.5 .. 170.5 mm): Material BOM Table
+    # -----------------------------------------------------------------------
+    row3_y = 141.5
+    row3_h = 28.5
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(margin_l, row3_y, content_w, row3_h)
+    _draw_section_header(
+        canvas,
+        "五、材料表（BOM · 单位：mm）",
+        margin_l,
+        row3_y,
+        content_w,
+        right_tag=f"【{MATERIAL_UNFINALIZED_TAG}】" if has_unfinalized else "材料已核定",
+    )
+
+    bom_cols = [
+        ("材料名称 / 牌号", 42.0),
+        ("类型", 14.0),
+        ("供应商", 28.0),
+        ("板厚 (mm)", 18.0),
+        ("密度 / pH", 24.0),
+        ("板材规格与用板数", 34.0),
+        ("状态 / 检测报告", 30.0),
+    ]
+    tbl_x = margin_l + 2.0
+    tbl_y = row3_y + 7.2
+    tbl_w = content_w - 4.0  # 186 mm -> scale widths proportionally
+    col_sum = sum(w for _, w in bom_cols)
+    bom_widths = [w * (tbl_w / col_sum) for _, w in bom_cols]
+
+    # Header row
+    canvas.set_fill_rgb(0.95, 0.96, 0.98)
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.20)
+    canvas.fill_stroke_rect_mm(tbl_x, tbl_y, tbl_w, 5.4)
+    cx_cursor = tbl_x
+    canvas.set_fill_rgb(0.22, 0.28, 0.38)
+    for (col_title, _), cw in zip(bom_cols, bom_widths):
+        canvas.draw_text_mm(col_title, cx_cursor + 1.5, tbl_y + 3.9, 6.4, bold_ascii=True, max_width_mm=cw - 2.5)
+        cx_cursor += cw
+
+    # Data row
+    mat = material or {}
+    mat_name = str(mat.get("name") or "EPE-DEFAULT")
+    mat_grade = str(mat.get("grade") or "")
+    mat_disp = f"{mat_name} ({mat_grade})" if mat_grade and mat_grade != mat_name else mat_name
+    mat_type = MATERIAL_TYPE_LABELS.get(str(mat.get("material_type") or "cushion"), "缓冲")
+    mat_supplier = str(mat.get("supplier") or "—")
+    mat_thick_str = (
+        f"{sheet_thickness_mm:.1f} mm"
+        if sheet_thickness_mm is not None
+        else ("/".join(str(v) for v in (mat.get("thickness_specs_mm") or [])) + " mm")
+    )
+    dens = mat.get("density_kg_m3")
+    ph = mat.get("ph_value")
+    dens_ph_str = f"{float(dens):.1f} kg/m³ / pH {float(ph):.1f}" if (dens is not None and ph is not None) else (
+        f"{float(dens):.1f} kg/m³" if dens is not None else "—"
+    )
+    sheet_usage_str = (
+        f"{sheet_len:.0f}×{sheet_wid:.0f} mm × {sheet_cnt} 张"
+        if sheet_cnt > 0 and sheet_len > 0
+        else f"共 {int((layer_plan or {}).get('layer_count', 1))} 层（未排版）"
+    )
+    mat_status_lbl = _material_status_label(str(mat.get("status") or "draft")) or "未定版"
+    rep_no = str(mat.get("test_report_no") or "").strip()
+    rep_valid = str(mat.get("test_report_valid_until") or "").strip()
+    status_rep_str = f"{mat_status_lbl}" + (f" · {rep_no}" if rep_no else "") + (f" ({rep_valid})" if rep_valid else "")
+
+    row_y = tbl_y + 5.4
+    row_h_bom = 7.4
+    canvas.set_fill_rgb(1.0, 0.99, 0.96) if has_unfinalized else canvas.set_fill_rgb(1.0, 1.0, 1.0)
+    canvas.fill_stroke_rect_mm(tbl_x, row_y, tbl_w, row_h_bom)
+    bom_vals = [mat_disp, mat_type, mat_supplier, mat_thick_str, dens_ph_str, sheet_usage_str, status_rep_str]
+    cx_cursor = tbl_x
+    canvas.set_fill_rgb(0.12, 0.16, 0.24)
+    for val, cw in zip(bom_vals, bom_widths):
+        canvas.draw_text_mm(val, cx_cursor + 1.5, row_y + 4.9, 6.4, max_width_mm=cw - 2.5)
+        cx_cursor += cw
+
+    # Summary footnote inside BOM section
+    total_liner_h = float((layer_plan or {}).get("total_liner_height_mm", 0.0))
+    excess_h = float((layer_plan or {}).get("height_excess_mm", 0.0))
+    total_contour_area = float((nesting_result or {}).get("total_contour_area_mm2", 0.0))
+    bom_note = (
+        f"内衬总高度：{total_liner_h:.1f} mm（高度余量 +{excess_h:.1f} mm）"
+        + (f"  |  各层净切割面积合计：{total_contour_area / 100.0:.1f} cm²（{total_contour_area:.0f} mm²）" if total_contour_area > 0 else "")
+        + (f"  |  注意：材料处于「{MATERIAL_UNFINALIZED_TAG}」状态，正式投产前须确认材料牌号与检测报告。" if has_unfinalized else "")
+    )
+    canvas.set_fill_rgb(0.66, 0.32, 0.04) if has_unfinalized else canvas.set_fill_rgb(0.36, 0.42, 0.52)
+    canvas.draw_text_mm(bom_note, tbl_x, row3_y + row3_h - 2.4, 6.2, max_width_mm=tbl_w)
+
+    # -----------------------------------------------------------------------
+    # ROW 4 (y = 172.5 .. 234.0 mm): Layer Schedule Table
+    # -----------------------------------------------------------------------
+    row4_y = 172.5
+    row4_h = 61.5
+    layers_list: list[Mapping[str, Any]] = list((layer_plan or {}).get("layers") or [])
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(margin_l, row4_y, content_w, row4_h)
+    _draw_section_header(
+        canvas,
+        "六、分层表（mm）",
+        margin_l,
+        row4_y,
+        content_w,
+        right_tag=f"共 {len(layers_list)} 层",
+    )
+
+    # Build lookup from layer_index -> sheet placement info
+    placement_by_layer: dict[int, Mapping[str, Any]] = {}
+    for s in (nesting_result or {}).get("sheets") or []:
+        for p in s.get("parts") or []:
+            placement_by_layer[int(p["layer_index"])] = p
+
+    layer_cols = [
+        ("层号", 14.0),
+        ("Z 区间 (mm)", 26.0),
+        ("板厚 (mm)", 18.0),
+        ("缩放", 14.0),
+        ("间隙 (mm)", 18.0),
+        ("外廓尺寸 (宽×高 mm)", 36.0),
+        ("面积 (mm²)", 22.0),
+        ("排版板位与坐标 (mm)", 38.0),
+    ]
+    l_sum = sum(w for _, w in layer_cols)
+    l_widths = [w * (tbl_w / l_sum) for _, w in layer_cols]
+
+    l_tbl_y = row4_y + 7.2
+    canvas.set_fill_rgb(0.95, 0.96, 0.98)
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.20)
+    canvas.fill_stroke_rect_mm(tbl_x, l_tbl_y, tbl_w, 5.2)
+    cx_cursor = tbl_x
+    canvas.set_fill_rgb(0.22, 0.28, 0.38)
+    for (col_title, _), cw in zip(layer_cols, l_widths):
+        canvas.draw_text_mm(col_title, cx_cursor + 1.5, l_tbl_y + 3.7, 6.3, bold_ascii=True, max_width_mm=cw - 2.0)
+        cx_cursor += cw
+
+    if not layers_list:
+        canvas.set_fill_rgb(0.50, 0.56, 0.64)
+        canvas.draw_text_mm(
+            "尚未生成分层方案（当前为单层轮廓参考）",
+            tbl_x + tbl_w * 0.5,
+            l_tbl_y + 14.0,
+            7.2,
+            align="center",
+        )
+    else:
+        max_visible_rows = 9
+        truncated = len(layers_list) > max_visible_rows
+        display_layers = layers_list[: max_visible_rows - 1] if truncated else layers_list
+        avail_body_h = row4_h - 14.5
+        row_step = min(5.4, avail_body_h / max(1, len(display_layers) + (1 if truncated else 0)))
+
+        cur_y = l_tbl_y + 5.2
+        for idx_row, lyr in enumerate(display_layers):
+            l_idx = int(lyr.get("layer_index", idx_row + 1))
+            l_code = str(lyr.get("layer_code") or f"L{l_idx}")
+            z0 = float(lyr.get("z_start_mm", 0.0))
+            z1 = float(lyr.get("z_end_mm", 0.0))
+            t_mm = float(lyr.get("thickness_mm", sheet_thickness_mm or 0.0))
+            sc_pct = float(lyr.get("scale_ratio", 1.0)) * 100.0
+            off_v = float(lyr.get("offset_mm", offset_mm))
+            bb = lyr.get("bbox_mm") or {}
+            bw = float(bb.get("width_mm", 0.0))
+            bh = float(bb.get("height_mm", 0.0))
+            area_v = float(lyr.get("area_mm2", 0.0))
+
+            pl = placement_by_layer.get(l_idx)
+            if pl is not None:
+                rot_s = f" R{pl['rotation_deg']}°" if int(pl.get("rotation_deg", 0)) else ""
+                place_str = f"板{pl['sheet_index']} ({float(pl['x_mm']):.0f}, {float(pl['y_mm']):.0f}){rot_s}"
+            else:
+                place_str = "未排入/未排版"
+
+            canvas.set_fill_rgb(0.99, 0.995, 1.0) if (idx_row % 2 == 1) else canvas.set_fill_rgb(1.0, 1.0, 1.0)
+            canvas.set_stroke_rgb(0.88, 0.90, 0.94)
+            canvas.set_line_width_mm(0.16)
+            canvas.fill_stroke_rect_mm(tbl_x, cur_y, tbl_w, row_step)
+
+            row_vals = [
+                l_code,
+                f"{z0:.0f}–{z1:.0f}",
+                f"{t_mm:.1f}",
+                f"{sc_pct:.1f}%",
+                f"+{off_v:.1f}",
+                f"{bw:.2f} × {bh:.2f}",
+                f"{area_v:.0f}",
+                place_str,
+            ]
+            cx_cursor = tbl_x
+            canvas.set_fill_rgb(0.12, 0.16, 0.24)
+            for ci, (val, cw) in enumerate(zip(row_vals, l_widths)):
+                canvas.draw_text_mm(
+                    val,
+                    cx_cursor + 1.5,
+                    cur_y + row_step * 0.72,
+                    6.2,
+                    bold_ascii=(ci == 0),
+                    max_width_mm=cw - 2.0,
+                )
+                cx_cursor += cw
+            cur_y += row_step
+
+        if truncated:
+            canvas.set_fill_rgb(0.96, 0.97, 0.99)
+            canvas.fill_stroke_rect_mm(tbl_x, cur_y, tbl_w, row_step)
+            canvas.set_fill_rgb(0.32, 0.38, 0.48)
+            canvas.draw_text_mm(
+                f"… 其余 {len(layers_list) - len(display_layers)} 层略（共 {len(layers_list)} 层，完整坐标见外协包 DXF 与材料表 CSV）",
+                tbl_x + 2.0,
+                cur_y + row_step * 0.72,
+                6.2,
+                max_width_mm=tbl_w - 4.0,
+            )
+
+    # -----------------------------------------------------------------------
+    # ROW 5 (y = 236.5 .. 289.0 mm): Trial-Fit Acceptance Checklist
+    # -----------------------------------------------------------------------
+    row5_y = 236.5
+    row5_h = 52.5
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(margin_l, row5_y, content_w, row5_h)
+    _draw_section_header(canvas, "七、试装验收勾选栏", margin_l, row5_y, content_w, right_tag="现场逐项勾选并签字")
+
+    check_items = [
+        "1. 核对任务编号、层号标记（L1–Ln）、板材厚度与材料定版状态一致，无错切漏层。",
+        "2. 切割边缘平整无毛刺/塌边/熔边变形，各层叠合定位精准、孔腔无残留碎屑。",
+        "3. 文物试装贴合度良好，留边间隙符合设计参数，取放顺畅且无局部硬顶压迫。",
+        "4. 核验器物高度、内衬总厚与缓冲余量，外箱封合稳固无晃动。",
+    ]
+
+    ck_y = row5_y + 9.2
+    for item_text in check_items:
+        # Vector checkbox square (3.2 x 3.2 mm)
+        canvas.set_fill_rgb(1.0, 1.0, 1.0)
+        canvas.set_stroke_rgb(0.20, 0.26, 0.36)
+        canvas.set_line_width_mm(0.30)
+        canvas.fill_stroke_rect_mm(margin_l + 3.5, ck_y - 2.6, 3.2, 3.2)
+
+        canvas.set_fill_rgb(0.12, 0.16, 0.24)
+        canvas.draw_text_mm(item_text, margin_l + 9.0, ck_y + 0.1, 7.0, max_width_mm=content_w - 13.0)
+        ck_y += 6.6
+
+    # Acceptance conclusion checkboxes
+    concl_y = ck_y + 1.5
+    canvas.set_fill_rgb(0.10, 0.14, 0.22)
+    canvas.draw_text_mm("验收结论：", margin_l + 3.5, concl_y + 0.2, 7.2, bold_ascii=True)
+
+    for opt_x, opt_label in (
+        (margin_l + 24.0, "试装合格，准予包装放行"),
+        (margin_l + 76.0, "需微调间隙/返修重切"),
+        (margin_l + 126.0, "材料待定版后复核"),
+    ):
+        canvas.set_fill_rgb(1.0, 1.0, 1.0)
+        canvas.set_stroke_rgb(0.20, 0.26, 0.36)
+        canvas.set_line_width_mm(0.30)
+        canvas.fill_stroke_rect_mm(opt_x, concl_y - 2.6, 3.2, 3.2)
+        canvas.set_fill_rgb(0.12, 0.16, 0.24)
+        canvas.draw_text_mm(opt_label, opt_x + 4.8, concl_y + 0.1, 7.0)
+
+    # Notes & Sign-off bar
+    canvas.set_stroke_rgb(0.84, 0.87, 0.92)
+    canvas.set_line_width_mm(0.20)
+    canvas.stroke_line_mm(margin_l + 3.0, row5_y + 42.5, margin_l + content_w - 3.0, row5_y + 42.5)
+    canvas.set_fill_rgb(0.24, 0.30, 0.40)
+    canvas.draw_text_mm(
+        "制单：____________      加工操作：____________      试装验收：____________      日期：______年____月____日",
+        margin_l + 3.5,
+        row5_y + 48.5,
+        7.0,
+    )
+
+    pdf_bytes = canvas.to_pdf_bytes()
+    out_path.write_bytes(pdf_bytes)
+
+    return {
+        "file_path": str(out_path.resolve()),
+        "unit": "mm",
+        "page_count": 1,
+        "page_width_mm": PAGE_WIDTH_MM,
+        "page_height_mm": PAGE_HEIGHT_MM,
+        "file_size_bytes": len(pdf_bytes),
+        "task_code": safe_task,
+        "project_name": safe_project,
+        "qr_content": safe_task,
+        "qr_module_count": qr_modules,
+        "has_sample_photo": has_embedded_photo,
+        "equipment_name": eq_name,
+        "material_name": mat_name,
+        "material_unfinalized": has_unfinalized,
+        "layer_count": len(layers_list),
+        "sheet_count": sheet_cnt,
+        "warnings": warnings,
+        "embedded_fonts": list(canvas.embedded_font_names),
+        "generated_at": safe_time,
+    }

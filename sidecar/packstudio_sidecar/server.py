@@ -30,7 +30,17 @@ from .dxf_export import (
     export_contour_dxf,
     export_layered_dxf,
 )
+from .job_sheet import generate_job_sheet_pdf
 from .layers import generate_layer_plan
+from .nesting import (
+    DEFAULT_MARGIN_MM,
+    DEFAULT_PART_GAP_MM,
+    DEFAULT_SHEET_LENGTH_MM,
+    DEFAULT_SHEET_WIDTH_MM,
+    export_nested_sheet_dxf,
+    nest_layers_on_sheets,
+)
+from .outsource_pack import export_outsource_package
 
 
 def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
@@ -222,6 +232,94 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 marker_center_dx_mm=float(params.get("marker_center_dx_mm", 240.0)),
                 marker_center_dy_mm=float(params.get("marker_center_dy_mm", 150.0)),
                 board_preset=str(params.get("board_preset", "A4")),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "nest_layers":
+            params = _require_params(request)
+            result = nest_layers_on_sheets(
+                layers=params["layers"],
+                sheet_length_mm=float(params.get("sheet_length_mm", DEFAULT_SHEET_LENGTH_MM)),
+                sheet_width_mm=float(params.get("sheet_width_mm", DEFAULT_SHEET_WIDTH_MM)),
+                margin_mm=float(params.get("margin_mm", DEFAULT_MARGIN_MM)),
+                part_gap_mm=float(params.get("part_gap_mm", DEFAULT_PART_GAP_MM)),
+                kerf_mm=float(params.get("kerf_mm", 0.0)),
+                allow_rotation=bool(params.get("allow_rotation", True)),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "export_nested_dxf":
+            params = _require_params(request)
+            raw_exported_at = params.get("exported_at")
+            exported_at = str(raw_exported_at) if raw_exported_at is not None else None
+            result = export_nested_sheet_dxf(
+                output_path=str(params["output_path"]),
+                nesting_result=params["nesting_result"],
+                project_name=str(params.get("project_name", "")),
+                task_code=str(params.get("task_code", "")),
+                material_name=str(params.get("material_name", "EPE-DEFAULT")),
+                material_status=str(params.get("material_status", "draft")),
+                equipment_name=str(params.get("equipment_name", "")),
+                chord_tolerance_mm=float(
+                    params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
+                ),
+                exported_at=exported_at,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "generate_job_sheet_pdf":
+            params = _require_params(request)
+            raw_px = params.get("px_per_mm")
+            px_val = float(raw_px) if raw_px is not None else None
+            raw_gen_at = params.get("generated_at")
+            gen_at = str(raw_gen_at) if raw_gen_at is not None else None
+            result = generate_job_sheet_pdf(
+                output_path=str(params["output_path"]),
+                task_code=str(params.get("task_code", "PS-0001")),
+                project_name=str(params.get("project_name", "")),
+                photo_path=params.get("photo_path"),
+                photo_filename=params.get("photo_filename"),
+                contour_summary=params.get("contour_summary"),
+                material=params.get("material"),
+                equipment=params.get("equipment"),
+                layer_plan=params.get("layer_plan"),
+                nesting_result=params.get("nesting_result"),
+                offset_mm=float(params.get("offset_mm", 0.0)),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                chord_tolerance_mm=float(
+                    params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
+                ),
+                calibration_mode=str(params.get("calibration_mode", "auto")),
+                px_per_mm=px_val,
+                generated_at=gen_at,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "export_outsource_package":
+            params = _require_params(request)
+            raw_px = params.get("px_per_mm")
+            px_val = float(raw_px) if raw_px is not None else None
+            raw_exp_at = params.get("exported_at")
+            exp_at = str(raw_exp_at) if raw_exp_at is not None else None
+            result = export_outsource_package(
+                output_path=str(params["output_path"]),
+                task_code=str(params.get("task_code", "PS-0001")),
+                project_name=str(params.get("project_name", "")),
+                contour_summary=params.get("contour_summary"),
+                material=params.get("material"),
+                equipment=params.get("equipment"),
+                layer_plan=params.get("layer_plan"),
+                nesting_result=params.get("nesting_result"),
+                photo_path=params.get("photo_path"),
+                photo_filename=params.get("photo_filename"),
+                offset_mm=float(params.get("offset_mm", 0.0)),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                chord_tolerance_mm=float(
+                    params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
+                ),
+                calibration_mode=str(params.get("calibration_mode", "auto")),
+                px_per_mm=px_val,
+                exported_at=exp_at,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

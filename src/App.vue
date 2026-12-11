@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import CaptureWorkspace from "./components/CaptureWorkspace.vue";
+import EquipmentWorkspace from "./components/EquipmentWorkspace.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
 import {
   fetchDatabaseStatus,
@@ -9,7 +10,7 @@ import {
   type SidecarVersionInfo,
 } from "./lib/tauri";
 
-type TabKey = "tasks" | "capture" | "materials";
+type TabKey = "tasks" | "capture" | "materials" | "equipment";
 
 interface TabItem {
   key: TabKey;
@@ -36,6 +37,12 @@ const tabs: TabItem[] = [
     label: "材料库",
     emptyTitle: "材料档案库",
     emptyDescription: "维护表面/缓冲/阻隔/箱体材料档案、板厚规格（mm）、检测报告及定版状态。",
+  },
+  {
+    key: "equipment",
+    label: "设备库",
+    emptyTitle: "设备档案库",
+    emptyDescription: "维护振动刀/数控铣/激光/外协设备档案、台面尺寸（mm）、最大切厚与刀宽补偿。",
   },
 ];
 
@@ -139,7 +146,10 @@ onMounted(() => {
 
     <main
       class="workspace"
-      :class="{ 'workspace-capture': activeTab === 'capture' || activeTab === 'materials' }"
+      :class="{
+        'workspace-capture':
+          activeTab === 'capture' || activeTab === 'materials' || activeTab === 'equipment',
+      }"
       role="tabpanel"
     >
       <CaptureWorkspace
@@ -148,6 +158,10 @@ onMounted(() => {
       />
       <MaterialsWorkspace
         v-else-if="activeTab === 'materials'"
+        @db-updated="loadDatabaseStatus"
+      />
+      <EquipmentWorkspace
+        v-else-if="activeTab === 'equipment'"
         @db-updated="loadDatabaseStatus"
       />
       <section v-else class="empty-card">

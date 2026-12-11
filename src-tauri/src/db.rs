@@ -41,6 +41,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0006_materials_and_layers",
         sql: include_str!("../migrations/0006_materials_and_layers.sql"),
     },
+    Migration {
+        version: 7,
+        name: "0007_equipment_and_nesting",
+        sql: include_str!("../migrations/0007_equipment_and_nesting.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +89,7 @@ pub struct CaptureProject {
     pub rectified_height_px: Option<i64>,
     pub calibration_params_json: Option<String>,
     pub layer_design_json: Option<String>,
+    pub nesting_design_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -114,6 +120,8 @@ pub struct SaveCaptureProjectInput {
     pub marker_center_dy_mm: f64,
     pub calibration_params_json: Option<String>,
     pub layer_design_json: Option<String>,
+    #[serde(default)]
+    pub nesting_design_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +155,35 @@ pub struct MaterialInput {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EquipmentProfile {
+    pub id: i64,
+    pub name: String,
+    pub equipment_type: String,
+    pub model: String,
+    pub bed_length_mm: f64,
+    pub bed_width_mm: f64,
+    pub max_thickness_mm: f64,
+    pub kerf_mm: f64,
+    pub output_format: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EquipmentInput {
+    pub name: String,
+    pub equipment_type: String,
+    pub model: String,
+    pub bed_length_mm: f64,
+    pub bed_width_mm: f64,
+    pub max_thickness_mm: f64,
+    pub kerf_mm: f64,
+    pub output_format: String,
+    pub status: String,
+}
+
 const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, photo_width_px, photo_height_px, \
     calibration_p1_x_px, calibration_p1_y_px, calibration_p2_x_px, calibration_p2_y_px, \
     calibration_length_mm, px_per_mm, threshold_value, foreground_mode, \
@@ -154,11 +191,14 @@ const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, pho
     show_base_contour, show_offset_contour, show_bbox, edit_nodes_mode, \
     calibration_mode, board_preset, marker_center_dx_mm, marker_center_dy_mm, \
     rectified_photo_path, rectified_width_px, rectified_height_px, calibration_params_json, \
-    layer_design_json, created_at, updated_at";
+    layer_design_json, nesting_design_json, created_at, updated_at";
 
 const MATERIAL_COLUMNS: &str = "id, name, material_type, grade, supplier, density_kg_m3, \
     thickness_specs_mm_json, ph_value, test_report_no, test_report_valid_until, \
     status, created_at, updated_at";
+
+const EQUIPMENT_COLUMNS: &str = "id, name, equipment_type, model, bed_length_mm, bed_width_mm, \
+    max_thickness_mm, kerf_mm, output_format, status, created_at, updated_at";
 
 fn row_to_capture_project(row: &Row<'_>) -> rusqlite::Result<CaptureProject> {
     Ok(CaptureProject {
@@ -193,8 +233,9 @@ fn row_to_capture_project(row: &Row<'_>) -> rusqlite::Result<CaptureProject> {
         rectified_height_px: row.get(28)?,
         calibration_params_json: row.get(29)?,
         layer_design_json: row.get(30)?,
-        created_at: row.get(31)?,
-        updated_at: row.get(32)?,
+        nesting_design_json: row.get(31)?,
+        created_at: row.get(32)?,
+        updated_at: row.get(33)?,
     })
 }
 
@@ -226,6 +267,23 @@ fn row_to_material(row: &Row<'_>) -> rusqlite::Result<MaterialProfile> {
         status: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+    })
+}
+
+fn row_to_equipment(row: &Row<'_>) -> rusqlite::Result<EquipmentProfile> {
+    Ok(EquipmentProfile {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        equipment_type: row.get(2)?,
+        model: row.get(3)?,
+        bed_length_mm: row.get(4)?,
+        bed_width_mm: row.get(5)?,
+        max_thickness_mm: row.get(6)?,
+        kerf_mm: row.get(7)?,
+        output_format: row.get(8)?,
+        status: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -407,6 +465,42 @@ impl DatabaseState {
             .map_err(|_| "database mutex poisoned".to_string())?;
         delete_material_conn(&conn, id)
     }
+
+    pub fn list_equipment(&self) -> Result<Vec<EquipmentProfile>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        list_equipment_conn(&conn)
+    }
+
+    pub fn create_equipment(&self, input: &EquipmentInput) -> Result<EquipmentProfile, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        create_equipment_conn(&conn, input)
+    }
+
+    pub fn update_equipment(
+        &self,
+        id: i64,
+        input: &EquipmentInput,
+    ) -> Result<EquipmentProfile, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        update_equipment_conn(&conn, id, input)
+    }
+
+    pub fn delete_equipment(&self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        delete_equipment_conn(&conn, id)
+    }
 }
 
 fn list_capture_projects_conn(conn: &Connection) -> Result<Vec<CaptureProject>, String> {
@@ -573,8 +667,9 @@ fn save_capture_project_conn(
                  marker_center_dy_mm = ?21,
                  calibration_params_json = ?22,
                  layer_design_json = ?23,
+                 nesting_design_json = ?24,
                  updated_at = datetime('now')
-             WHERE id = ?24",
+             WHERE id = ?25",
             params![
                 final_name,
                 input.calibration_p1_x_px,
@@ -599,6 +694,7 @@ fn save_capture_project_conn(
                 marker_center_dy_mm,
                 input.calibration_params_json,
                 input.layer_design_json,
+                input.nesting_design_json,
                 input.id
             ],
         )
@@ -906,6 +1002,192 @@ fn delete_material_conn(conn: &Connection, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+struct ValidatedEquipmentInput {
+    name: String,
+    equipment_type: String,
+    model: String,
+    bed_length_mm: f64,
+    bed_width_mm: f64,
+    max_thickness_mm: f64,
+    kerf_mm: f64,
+    output_format: String,
+    status: String,
+}
+
+fn validate_equipment_input(input: &EquipmentInput) -> Result<ValidatedEquipmentInput, String> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err("设备名称不能为空".to_string());
+    }
+
+    let equipment_type = match input.equipment_type.trim() {
+        "oscillating_knife" | "cnc_mill" | "laser" | "outsource" => {
+            input.equipment_type.trim().to_string()
+        }
+        other => {
+            return Err(format!(
+                "不支持的设备类型：{other}（仅支持 oscillating_knife/cnc_mill/laser/outsource）"
+            ))
+        }
+    };
+
+    let status = match input.status.trim() {
+        "active" | "draft" | "retired" => input.status.trim().to_string(),
+        other => {
+            return Err(format!(
+                "不支持的设备状态：{other}（仅支持 active/draft/retired）"
+            ))
+        }
+    };
+
+    if !input.bed_length_mm.is_finite() || input.bed_length_mm <= 0.0 {
+        return Err("台面长度必须为大于 0 的毫米（mm）数值".to_string());
+    }
+    if !input.bed_width_mm.is_finite() || input.bed_width_mm <= 0.0 {
+        return Err("台面宽度必须为大于 0 的毫米（mm）数值".to_string());
+    }
+    if !input.max_thickness_mm.is_finite() || input.max_thickness_mm <= 0.0 {
+        return Err("最大切厚必须为大于 0 的毫米（mm）数值".to_string());
+    }
+    if !input.kerf_mm.is_finite() || input.kerf_mm < 0.0 {
+        return Err("刀宽补偿必须为大于等于 0 的毫米（mm）数值".to_string());
+    }
+
+    let output_format = match input.output_format.trim() {
+        "dxf" | "outsource_zip" | "none" => input.output_format.trim().to_string(),
+        other => {
+            return Err(format!(
+                "不支持的输出格式：{other}（仅支持 dxf/outsource_zip/none）"
+            ))
+        }
+    };
+
+    if equipment_type == "cnc_mill" && output_format != "none" {
+        return Err(
+            "数控铣设备当前仅建档案、不生成刀路，输出格式请设为「仅建档案（不生成刀路）」(none)"
+                .to_string(),
+        );
+    }
+
+    Ok(ValidatedEquipmentInput {
+        name: name.to_string(),
+        equipment_type,
+        model: input.model.trim().to_string(),
+        bed_length_mm: (input.bed_length_mm * 1000.0).round() / 1000.0,
+        bed_width_mm: (input.bed_width_mm * 1000.0).round() / 1000.0,
+        max_thickness_mm: (input.max_thickness_mm * 1000.0).round() / 1000.0,
+        kerf_mm: (input.kerf_mm * 1000.0).round() / 1000.0,
+        output_format,
+        status,
+    })
+}
+
+fn list_equipment_conn(conn: &Connection) -> Result<Vec<EquipmentProfile>, String> {
+    let sql = format!(
+        "SELECT {EQUIPMENT_COLUMNS} FROM equipment_profiles
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,
+                  updated_at DESC, id ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| format!("failed to prepare equipment list query: {err}"))?;
+    let rows = stmt
+        .query_map([], row_to_equipment)
+        .map_err(|err| format!("failed to query equipment profiles: {err}"))?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|err| format!("failed to read equipment row: {err}"))?);
+    }
+    Ok(out)
+}
+
+fn get_equipment_conn(conn: &Connection, id: i64) -> Result<EquipmentProfile, String> {
+    let sql = format!("SELECT {EQUIPMENT_COLUMNS} FROM equipment_profiles WHERE id = ?1");
+    conn.query_row(&sql, params![id], row_to_equipment)
+        .optional()
+        .map_err(|err| format!("failed to query equipment {id}: {err}"))?
+        .ok_or_else(|| format!("equipment {id} not found"))
+}
+
+fn create_equipment_conn(
+    conn: &Connection,
+    input: &EquipmentInput,
+) -> Result<EquipmentProfile, String> {
+    let v = validate_equipment_input(input)?;
+    conn.execute(
+        "INSERT INTO equipment_profiles (
+             name, equipment_type, model, bed_length_mm, bed_width_mm,
+             max_thickness_mm, kerf_mm, output_format, status
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            v.name,
+            v.equipment_type,
+            v.model,
+            v.bed_length_mm,
+            v.bed_width_mm,
+            v.max_thickness_mm,
+            v.kerf_mm,
+            v.output_format,
+            v.status,
+        ],
+    )
+    .map_err(|err| format!("failed to create equipment profile: {err}"))?;
+    let id = conn.last_insert_rowid();
+    get_equipment_conn(conn, id)
+}
+
+fn update_equipment_conn(
+    conn: &Connection,
+    id: i64,
+    input: &EquipmentInput,
+) -> Result<EquipmentProfile, String> {
+    let v = validate_equipment_input(input)?;
+    let updated = conn
+        .execute(
+            "UPDATE equipment_profiles
+             SET name = ?1,
+                 equipment_type = ?2,
+                 model = ?3,
+                 bed_length_mm = ?4,
+                 bed_width_mm = ?5,
+                 max_thickness_mm = ?6,
+                 kerf_mm = ?7,
+                 output_format = ?8,
+                 status = ?9,
+                 updated_at = datetime('now')
+             WHERE id = ?10",
+            params![
+                v.name,
+                v.equipment_type,
+                v.model,
+                v.bed_length_mm,
+                v.bed_width_mm,
+                v.max_thickness_mm,
+                v.kerf_mm,
+                v.output_format,
+                v.status,
+                id,
+            ],
+        )
+        .map_err(|err| format!("failed to update equipment {id}: {err}"))?;
+
+    if updated == 0 {
+        return Err(format!("equipment {id} not found"));
+    }
+    get_equipment_conn(conn, id)
+}
+
+fn delete_equipment_conn(conn: &Connection, id: i64) -> Result<(), String> {
+    let deleted = conn
+        .execute("DELETE FROM equipment_profiles WHERE id = ?1", params![id])
+        .map_err(|err| format!("failed to delete equipment {id}: {err}"))?;
+    if deleted == 0 {
+        return Err(format!("equipment {id} not found"));
+    }
+    Ok(())
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -1007,14 +1289,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 6);
+        assert_eq!(v1, 7);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 6);
+        assert_eq!(v2, 7);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 6);
-        assert_eq!(status.applied_migrations, 6);
+        assert_eq!(status.schema_version, 7);
+        assert_eq!(status.applied_migrations, 7);
         assert!(!status.sqlite_version.is_empty());
 
         // Built-in placeholder EPE-DEFAULT must exist with draft status and 10/20/30/50mm specs.
@@ -1026,6 +1308,21 @@ mod tests {
         assert_eq!(builtin.material_type, "cushion");
         assert_eq!(builtin.status, "draft");
         assert_eq!(builtin.thickness_specs_mm, vec![10.0, 20.0, 30.0, 50.0]);
+
+        // Built-in placeholder equipment profiles must be seeded: 振动刀-默认 (DXF) & 外协-默认 (outsource_zip).
+        let equipment = list_equipment_conn(&conn).expect("list equipment should succeed");
+        let knife = equipment
+            .iter()
+            .find(|e| e.name == "振动刀-默认")
+            .expect("built-in 振动刀-默认 should be seeded");
+        assert_eq!(knife.equipment_type, "oscillating_knife");
+        assert_eq!(knife.output_format, "dxf");
+        let outsource = equipment
+            .iter()
+            .find(|e| e.name == "外协-默认")
+            .expect("built-in 外协-默认 should be seeded");
+        assert_eq!(outsource.equipment_type, "outsource");
+        assert_eq!(outsource.output_format, "outsource_zip");
     }
 
     #[test]
@@ -1121,6 +1418,9 @@ mod tests {
                     "{\"artifact_height_mm\":90,\"sheet_thickness_mm\":30,\"layer_count\":3}"
                         .to_string(),
                 ),
+                nesting_design_json: Some(
+                    "{\"sheet_length_mm\":1200,\"sheet_width_mm\":1000}".to_string(),
+                ),
             },
         )
         .expect("save project should succeed");
@@ -1129,6 +1429,10 @@ mod tests {
         assert_eq!(
             saved.layer_design_json.as_deref(),
             Some("{\"artifact_height_mm\":90,\"sheet_thickness_mm\":30,\"layer_count\":3}")
+        );
+        assert_eq!(
+            saved.nesting_design_json.as_deref(),
+            Some("{\"sheet_length_mm\":1200,\"sheet_width_mm\":1000}")
         );
         assert_eq!(saved.calibration_mode, "manual");
         assert_eq!(saved.board_preset, "custom");
@@ -1198,8 +1502,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v6 should succeed");
-        assert_eq!(ver, 6);
+        let ver = run_migrations(&mut conn).expect("upgrade to v7 should succeed");
+        assert_eq!(ver, 7);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
@@ -1293,5 +1597,77 @@ mod tests {
         let remaining = list_materials_conn(&conn).expect("list materials should succeed");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, "EPE-DEFAULT");
+    }
+
+    #[test]
+    fn equipment_crud_persists_all_fields_and_enforces_cnc_constraint() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
+        run_migrations(&mut conn).expect("migrations should succeed");
+
+        // CNC mill must reject toolpath/DXF output format (profile-only constraint).
+        assert!(create_equipment_conn(
+            &conn,
+            &EquipmentInput {
+                name: "三轴精雕机".to_string(),
+                equipment_type: "cnc_mill".to_string(),
+                model: "CNC-1325".to_string(),
+                bed_length_mm: 2500.0,
+                bed_width_mm: 1300.0,
+                max_thickness_mm: 80.0,
+                kerf_mm: 3.0,
+                output_format: "dxf".to_string(),
+                status: "active".to_string(),
+            }
+        )
+        .is_err());
+
+        let created = create_equipment_conn(
+            &conn,
+            &EquipmentInput {
+                name: "三轴数控铣".to_string(),
+                equipment_type: "cnc_mill".to_string(),
+                model: "CNC-1325".to_string(),
+                bed_length_mm: 2500.0,
+                bed_width_mm: 1300.0,
+                max_thickness_mm: 80.0,
+                kerf_mm: 3.0,
+                output_format: "none".to_string(),
+                status: "active".to_string(),
+            },
+        )
+        .expect("create CNC mill profile should succeed with output_format=none");
+        assert_eq!(created.name, "三轴数控铣");
+        assert_eq!(created.equipment_type, "cnc_mill");
+        assert_eq!(created.output_format, "none");
+        assert!((created.bed_length_mm - 2500.0).abs() < 1e-6);
+        assert!((created.bed_width_mm - 1300.0).abs() < 1e-6);
+        assert!((created.max_thickness_mm - 80.0).abs() < 1e-6);
+        assert!((created.kerf_mm - 3.0).abs() < 1e-6);
+
+        let updated = update_equipment_conn(
+            &conn,
+            created.id,
+            &EquipmentInput {
+                name: "二氧化碳激光机".to_string(),
+                equipment_type: "laser".to_string(),
+                model: "CO2-1390".to_string(),
+                bed_length_mm: 1300.0,
+                bed_width_mm: 900.0,
+                max_thickness_mm: 20.0,
+                kerf_mm: 0.15,
+                output_format: "dxf".to_string(),
+                status: "active".to_string(),
+            },
+        )
+        .expect("update equipment should succeed");
+        assert_eq!(updated.equipment_type, "laser");
+        assert_eq!(updated.output_format, "dxf");
+        assert!((updated.kerf_mm - 0.15).abs() < 1e-6);
+
+        delete_equipment_conn(&conn, created.id).expect("delete equipment should succeed");
+        let remaining = list_equipment_conn(&conn).expect("list equipment should succeed");
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|e| e.name == "振动刀-默认"));
+        assert!(remaining.iter().any(|e| e.name == "外协-默认"));
     }
 }

@@ -15,6 +15,12 @@ import cv2
 import numpy as np
 
 from .contour import inspect_image, load_image_bgr
+from .pdf_fonts import (
+    EmbeddedPdfFont,
+    build_embedded_cjk_subset,
+    build_pdf_font_objects,
+    measure_text_width_pt,
+)
 
 # ---------------------------------------------------------------------------
 # ArUco & Photo Quality Check Constants (documented in README.md)
@@ -192,12 +198,14 @@ def _estimate_mixed_width_pt(text: str, font_size_pt: float) -> float:
 
 
 class _PdfCanvasMm:
-    """Minimal exact-millimetre PDF 1.4 vector canvas with Helvetica + Adobe-GB1 CJK fonts."""
+    """Minimal exact-millimetre PDF 1.4 vector canvas with embedded TrueType CJK subsets."""
 
     def __init__(self, page_width_mm: float, page_height_mm: float) -> None:
         self.page_width_mm = float(page_width_mm)
         self.page_height_mm = float(page_height_mm)
-        self.commands: list[str] = []
+        self.ops: list[str | tuple[str, str, str, float, float, float]] = []
+        self.used_chars: dict[str, set[str]] = {"F1": set(), "F2": set()}
+        self.embedded_font_names: list[str] = []
 
     def _x(self, x_mm: float) -> float:
         return _mm_to_pt(x_mm)
@@ -208,24 +216,24 @@ class _PdfCanvasMm:
 
     def set_fill_gray(self, gray: float) -> None:
         g = max(0.0, min(1.0, float(gray)))
-        self.commands.append(f"{g:.4f} g")
+        self.ops.append(f"{g:.4f} g")
 
     def set_stroke_gray(self, gray: float) -> None:
         g = max(0.0, min(1.0, float(gray)))
-        self.commands.append(f"{g:.4f} G")
+        self.ops.append(f"{g:.4f} G")
 
     def set_line_width_mm(self, width_mm: float) -> None:
-        self.commands.append(f"{_mm_to_pt(width_mm):.4f} w")
+        self.ops.append(f"{_mm_to_pt(width_mm):.4f} w")
 
     def fill_rect_mm(self, x_mm: float, y_top_mm: float, w_mm: float, h_mm: float) -> None:
         x_pt = self._x(x_mm)
         y_bottom_pt = self._y_top(y_top_mm + h_mm)
         w_pt = _mm_to_pt(w_mm)
         h_pt = _mm_to_pt(h_mm)
-        self.commands.append(f"{x_pt:.4f} {y_bottom_pt:.4f} {w_pt:.4f} {h_pt:.4f} re f")
+        self.ops.append(f"{x_pt:.4f} {y_bottom_pt:.4f} {w_pt:.4f} {h_pt:.4f} re f")
 
     def stroke_line_mm(self, x1_mm: float, y1_top_mm: float, x2_mm: float, y2_top_mm: float) -> None:
-        self.commands.append(
+        self.ops.append(
             f"{self._x(x1_mm):.4f} {self._y_top(y1_top_mm):.4f} m "
             f"{self._x(x2_mm):.4f} {self._y_top(y2_top_mm):.4f} l S"
         )
@@ -237,7 +245,7 @@ class _PdfCanvasMm:
         for x_mm, y_mm in points_top_mm[1:]:
             parts.append(f"{self._x(x_mm):.4f} {self._y_top(y_mm):.4f} l")
         parts.append("h f")
-        self.commands.append(" ".join(parts))
+        self.ops.append(" ".join(parts))
 
     def stroke_circle_mm(self, cx_mm: float, cy_top_mm: float, radius_mm: float) -> None:
         """Draw a circle using 4 cubic Bezier quadrants (kappa = 0.55228475)."""
@@ -245,7 +253,7 @@ class _PdfCanvasMm:
         cy = self._y_top(cy_top_mm)
         r = _mm_to_pt(radius_mm)
         k = r * 0.5522847498
-        self.commands.append(
+        self.ops.append(
             f"{cx + r:.4f} {cy:.4f} m "
             f"{cx + r:.4f} {cy + k:.4f} {cx + k:.4f} {cy + r:.4f} {cx:.4f} {cy + r:.4f} c "
             f"{cx - k:.4f} {cy + r:.4f} {cx - r:.4f} {cy + k:.4f} {cx - r:.4f} {cy:.4f} c "
@@ -262,12 +270,13 @@ class _PdfCanvasMm:
         align: str = "left",
         bold_ascii: bool = False,
     ) -> None:
-        """Draw mixed ASCII + Simplified Chinese text using /F2 (/F3 bold) and /F1 (STSong-Light)."""
-        runs = _split_text_runs(text)
-        if not runs:
+        """Draw Unicode text using embedded TrueType CJK subset (/F1 regular, /F2 bold)."""
+        cleaned = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+        if not cleaned:
             return
 
-        total_w_pt = _estimate_mixed_width_pt(text, font_size_pt)
+        is_bold = bool(bold_ascii)
+        total_w_pt = measure_text_width_pt(cleaned, font_size_pt, bold=is_bold)
         x_pt = self._x(x_mm)
         if align == "center":
             x_pt -= total_w_pt * 0.5
@@ -275,21 +284,49 @@ class _PdfCanvasMm:
             x_pt -= total_w_pt
         y_pt = self._y_top(y_baseline_top_mm)
 
-        ascii_font = "/F3" if bold_ascii else "/F2"
-        lines = ["BT", f"1 0 0 1 {x_pt:.4f} {y_pt:.4f} Tm"]
-        for is_ascii, seg in runs:
-            if is_ascii:
-                lines.append(f"{ascii_font} {font_size_pt:.2f} Tf ({_pdf_escape_ascii(seg)}) Tj")
-            else:
-                hex_utf16 = seg.encode("utf-16-be").hex().upper()
-                lines.append(f"/F1 {font_size_pt:.2f} Tf <{hex_utf16}> Tj")
-        lines.append("ET")
-        self.commands.append("\n".join(lines))
+        font_key = "F2" if is_bold else "F1"
+        self.used_chars[font_key].update(cleaned)
+        self.ops.append(("__TEXT__", font_key, cleaned, x_pt, y_pt, float(font_size_pt)))
 
     def to_pdf_bytes(self) -> bytes:
         page_w_pt = _mm_to_pt(self.page_width_mm)
         page_h_pt = _mm_to_pt(self.page_height_mm)
-        stream_bytes = ("\n".join(self.commands) + "\n").encode("ascii")
+
+        embedded_fonts: dict[str, EmbeddedPdfFont] = {}
+        for font_key, is_bold in (("F1", False), ("F2", True)):
+            if self.used_chars[font_key]:
+                embedded_fonts[font_key] = build_embedded_cjk_subset(
+                    self.used_chars[font_key], bold=is_bold
+                )
+        if not embedded_fonts:
+            embedded_fonts["F1"] = build_embedded_cjk_subset({" "}, bold=False)
+
+        self.embedded_font_names = [ef.subset_ps_name for ef in embedded_fonts.values()]
+
+        commands: list[str] = []
+        for op in self.ops:
+            if isinstance(op, str):
+                commands.append(op)
+            else:
+                _, font_key, text, x_pt, y_pt, font_size_pt = op
+                ef = embedded_fonts[font_key]
+                hex_gids = ef.encode_text_hex(text)
+                commands.append(
+                    f"BT\n1 0 0 1 {x_pt:.4f} {y_pt:.4f} Tm\n"
+                    f"/{font_key} {font_size_pt:.2f} Tf <{hex_gids}> Tj\nET"
+                )
+
+        stream_bytes = ("\n".join(commands) + "\n").encode("ascii")
+
+        next_obj_id = 5
+        font_res_entries: list[str] = []
+        font_objs: list[bytes] = []
+        for font_key, ef in embedded_fonts.items():
+            type0_id, f_objs, next_obj_id = build_pdf_font_objects(ef, next_obj_id)
+            font_res_entries.append(f"/{font_key} {type0_id} 0 R")
+            font_objs.extend(f_objs)
+
+        font_dict = f"/Font << {' '.join(font_res_entries)} >>"
 
         objs: list[bytes] = [
             b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
@@ -297,33 +334,15 @@ class _PdfCanvasMm:
             (
                 f"3 0 obj\n<< /Type /Page /Parent 2 0 R "
                 f"/MediaBox [0 0 {page_w_pt:.4f} {page_h_pt:.4f}] "
-                f"/Resources << /Font << /F1 4 0 R /F2 6 0 R /F3 7 0 R >> >> "
-                f"/Contents 8 0 R >>\nendobj\n"
+                f"/Resources << {font_dict} >> "
+                f"/Contents 4 0 R >>\nendobj\n"
             ).encode("ascii"),
             (
-                b"4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light "
-                b"/Encoding /UniGB-UTF16-H /DescendantFonts [5 0 R] >>\nendobj\n"
-            ),
-            (
-                b"5 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light "
-                b"/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> "
-                b"/DW 1000 /FontDescriptor << /Type /FontDescriptor /FontName /STSong-Light "
-                b"/Flags 4 /FontBBox [-250 -143 600 857] /ItalicAngle 0 /Ascent 857 "
-                b"/Descent -143 /CapHeight 857 /StemV 80 >> >>\nendobj\n"
-            ),
-            (
-                b"6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
-                b"/Encoding /WinAnsiEncoding >>\nendobj\n"
-            ),
-            (
-                b"7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold "
-                b"/Encoding /WinAnsiEncoding >>\nendobj\n"
-            ),
-            (
-                f"8 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+                f"4 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
                 + stream_bytes
                 + b"endstream\nendobj\n"
             ),
+            *font_objs,
         ]
 
         out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
@@ -597,6 +616,7 @@ def generate_calibration_board_pdf(
         "file_path": str(out_path.resolve()),
         "unit": "mm",
         "file_size_bytes": len(pdf_bytes),
+        "embedded_fonts": list(canvas.embedded_font_names),
         **spec.to_dict(),
     }
 
