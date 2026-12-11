@@ -273,6 +273,28 @@ impl SidecarManager {
         )
     }
 
+    pub fn export_dxf(
+        &self,
+        output_path: &str,
+        polyline_mm: &[[f64; 2]],
+        project_name: &str,
+        task_code: &str,
+        offset_mm: f64,
+        tolerance_mm: f64,
+    ) -> Result<Value, String> {
+        self.call(
+            "export_dxf",
+            Some(json!({
+                "output_path": output_path,
+                "polyline_mm": polyline_mm,
+                "project_name": project_name,
+                "task_code": task_code,
+                "offset_mm": offset_mm,
+                "tolerance_mm": tolerance_mm,
+            })),
+        )
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.process.lock() {
             if let Some(mut proc) = guard.take() {
@@ -432,6 +454,46 @@ mod tests {
             .as_f64()
             .expect("manual width_mm");
         assert!((manual_w - 110.0).abs() < 0.3, "manual_w={manual_w}");
+
+        // Verify DXF export RPC round-trip over live Rust <-> Python sidecar.
+        let dxf_path = std::env::temp_dir().join(format!(
+            "packstudio_test_export_{}.dxf",
+            std::process::id()
+        ));
+        let offset_pts: Vec<[f64; 2]> = extracted["offset_contour"]["polyline_mm"]
+            .as_array()
+            .expect("offset polyline_mm array")
+            .iter()
+            .map(|pt| {
+                [
+                    pt[0].as_f64().expect("x_mm"),
+                    pt[1].as_f64().expect("y_mm"),
+                ]
+            })
+            .collect();
+        let exported = manager
+            .export_dxf(
+                &dxf_path.display().to_string(),
+                &offset_pts,
+                "青铜器测试",
+                "PS-0001",
+                5.0,
+                0.5,
+            )
+            .expect("export_dxf should succeed");
+
+        assert!(dxf_path.is_file(), "exported DXF file should exist");
+        assert_eq!(exported["unit"].as_str(), Some("mm"));
+        assert_eq!(exported["is_closed"].as_bool(), Some(true));
+        let dxf_w = exported["bbox_mm"]["width_mm"]
+            .as_f64()
+            .expect("dxf width_mm");
+        let dxf_h = exported["bbox_mm"]["height_mm"]
+            .as_f64()
+            .expect("dxf height_mm");
+        assert!((dxf_w - off_w).abs() <= 0.01, "dxf_w={dxf_w}, off_w={off_w}");
+        assert!((dxf_h - off_h).abs() <= 0.01, "dxf_h={dxf_h}, off_h={off_h}");
+        let _ = std::fs::remove_file(&dxf_path);
 
         manager.shutdown();
     }

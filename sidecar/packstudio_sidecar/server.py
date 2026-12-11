@@ -20,6 +20,7 @@ from .contour import (
     process_photo_contour,
     refit_manual_contour,
 )
+from .dxf_export import export_contour_dxf
 
 
 def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
@@ -127,6 +128,21 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 resolved_foreground_mode=str(params.get("resolved_foreground_mode", "dark")),
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "export_dxf":
+            params = _require_params(request)
+            raw_exported_at = params.get("exported_at")
+            exported_at = str(raw_exported_at) if raw_exported_at is not None else None
+            result = export_contour_dxf(
+                output_path=str(params["output_path"]),
+                polyline_mm=params["polyline_mm"],
+                project_name=str(params.get("project_name", "")),
+                task_code=str(params.get("task_code", "")),
+                offset_mm=float(params.get("offset_mm", 0.0)),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                exported_at=exported_at,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

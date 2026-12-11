@@ -14,7 +14,7 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 | --- | --- | --- |
 | macOS | Apple Silicon (arm64) | 桌面端目标平台 |
 | Node.js / npm | `26.14.0` / `11.21.3` | 前端构建与 Tauri CLI |
-| Rust (`rustc` / `cargo`) | `1.100.1`（MSRV `1.92`） | Tauri 2 桌面壳与 SQLite |
+| Rust (`rustc` / `cargo`) | `1.100.1`（MSRV `1.94`） | Tauri 2 桌面壳与 SQLite |
 | Python | `3.13.17`（由 `sidecar/.python-version` 锁定） | 几何计算侧车运行时 |
 | uv | `0.13.12` | Python 侧车环境与锁文件管理 |
 
@@ -35,6 +35,7 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 | Crate | 锁定版本 | 用途 |
 | --- | --- | --- |
 | `tauri` | `2.13.0` | Tauri 2 桌面主进程 |
+| `tauri-plugin-dialog` | `2.9.0` | 原生系统文件保存对话框（DXF 导出选路径） |
 | `tauri-build` | `2.8.0` | Tauri 2 构建脚本 |
 | `serde` | `1.0.230` | 进程间数据结构序列化 |
 | `serde_json` | `1.0.157` | JSON-RPC 侧车通信 |
@@ -44,7 +45,8 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 
 | 组件 | 锁定版本 | 用途 |
 | --- | --- | --- |
-| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（正射照片标定、OpenCV 分割、外扩与样条拟合） |
+| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（正射照片标定、OpenCV 分割、外扩、样条拟合与 DXF 导出） |
+| `ezdxf` | `1.4.5` | R2010 DXF 毫米图纸生成（`CUT` 闭合多段线 / `MARK` 标记 / `DIM` 尺寸标注） |
 | `opencv-python-headless` | `5.1.0.95` | 图像读取、阈值分割、轮廓提取、距离变换与简化 |
 | `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合与误差验证 |
 | `hatchling`（build-system） | `1.29.0` | Python 包构建后端 |
@@ -67,9 +69,9 @@ red-phoenix-packstudio/
 │   ├── style.css                     # 基础样式（无第三方 CSS 框架）
 │   ├── env.d.ts                      # Vite 类型声明
 │   ├── components/
-│   │   └── CaptureWorkspace.vue      # 取型工作区：照片导入、标定尺选点、毫米轮廓与外扩叠加、参数保存
+│   │   └── CaptureWorkspace.vue      # 取型工作区：照片导入、标定尺选点、毫米轮廓与外扩叠加、参数保存、DXF 导出
 │   └── lib/
-│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目与轮廓接口）
+│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目、轮廓与 DXF 导出接口）
 ├── src-tauri/                        # Tauri 2 Rust 桌面壳
 │   ├── Cargo.toml                    # Rust 精确锁定依赖
 │   ├── Cargo.lock                    # Cargo 锁文件
@@ -96,10 +98,12 @@ red-phoenix-packstudio/
     │   ├── __init__.py               # 服务名与版本号（0.1.0）
     │   ├── __main__.py               # `python -m packstudio_sidecar` 入口
     │   ├── contour.py                # OpenCV 分割、像素-毫米标定、精确外扩与误差受控样条拟合
-    │   └── server.py                 # stdio JSON-Lines 服务（version / inspect_image / calibrate_scale / extract_contour）
+    │   ├── dxf_export.py             # ezdxf 毫米 DXF 导出（CUT 闭合多段线 / MARK / DIM）
+    │   └── server.py                 # stdio JSON-Lines 服务（version / inspect_image / calibrate_scale / extract_contour / refit_manual_contour / export_dxf）
     └── tests/
         ├── test_server.py            # 侧车协议单元测试
-        └── test_contour.py           # 标定、轮廓精度、+5mm 外扩与样条误差单元测试
+        ├── test_contour.py           # 标定、轮廓精度、+5mm 外扩与样条误差单元测试
+        └── test_dxf_export.py        # DXF 图层、毫米单位、方向一致性与尺寸精度单元测试
 ```
 
 ## 本地启动（macOS）
@@ -134,6 +138,7 @@ npm run tauri dev
   3. 使用 OpenCV 背景分割提取主体轮廓（支持自动/暗主体/亮主体极性、阈值滑杆与自动 Otsu），以毫米坐标叠加显示原始拟合轮廓与包围盒长宽（`mm`）。
   4. 输入外扩间隙（`mm`）实时计算并叠加显示外扩轮廓（蓝色实线为原始拟合轮廓，红色虚线为外扩轮廓，并显示外扩包围盒及长宽增量）。
   5. 调整简化与样条拟合容差（默认 `0.5 mm`），右侧面板实时显示节点压缩比与实际最大拟合误差（`mm`）。
+  6. 点击 **导出 DXF**，通过系统保存对话框选择路径生成毫米单位 DXF（固定 `CUT` 闭合切割多段线、`MARK` 中心十字/任务编号/项目名/导出时间/间隙参数、`DIM` 包围盒尺寸标注），导出后界面展示文件路径与轮廓关键尺寸。
 - 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v4`）。
 
 > 可选环境变量覆盖：
