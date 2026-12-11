@@ -142,6 +142,24 @@ export interface ContourExtractionResult {
   offset_contour: FittedContourMm | null;
 }
 
+export interface DxfExportResult {
+  file_path: string;
+  unit: "mm";
+  dxf_version: string;
+  layers: string[];
+  project_name: string;
+  task_code: string;
+  exported_at: string;
+  offset_mm: number;
+  tolerance_mm: number;
+  vertex_count: number;
+  is_closed: boolean;
+  bbox_mm: BoundingBoxMm;
+  center_mm: [number, number];
+  area_mm2: number;
+  perimeter_mm: number;
+}
+
 export async function fetchSidecarVersion(): Promise<SidecarVersionInfo> {
   return invoke<SidecarVersionInfo>("get_sidecar_version");
 }
@@ -240,4 +258,19 @@ export async function refitCaptureManualContour(params: {
   toleranceMm: number;
 }): Promise<ContourExtractionResult> {
   return invoke<ContourExtractionResult>("refit_capture_manual_contour", params);
+}
+
+export async function pickDxfSavePath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_dxf_save_path", { defaultFilename });
+}
+
+export async function exportCaptureDxf(params: {
+  outputPath: string;
+  polylineMm: [number, number][];
+  projectName: string;
+  taskCode: string;
+  offsetMm: number;
+  toleranceMm: number;
+}): Promise<DxfExportResult> {
+  return invoke<DxfExportResult>("export_capture_dxf", params);
 }

@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, RunEvent};
+use tauri_plugin_dialog::DialogExt;
 
 struct AppPaths {
     photos_dir: PathBuf,
@@ -254,6 +255,82 @@ fn refit_capture_manual_contour(
     )
 }
 
+#[tauri::command]
+async fn pick_dxf_save_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    let safe_name = sanitize_default_dxf_filename(&default_filename);
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导出轮廓 DXF")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("DXF 图纸", &["dxf"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_dxf_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("dxf"))
+                .unwrap_or(false);
+            if !has_dxf_ext {
+                path.set_extension("dxf");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+fn export_capture_dxf(
+    output_path: String,
+    polyline_mm: Vec<[f64; 2]>,
+    project_name: String,
+    task_code: String,
+    offset_mm: f64,
+    tolerance_mm: f64,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.export_dxf(
+        &output_path,
+        &polyline_mm,
+        &project_name,
+        &task_code,
+        offset_mm,
+        tolerance_mm,
+    )
+}
+
+fn sanitize_default_dxf_filename(input: &str) -> String {
+    let trimmed = input.trim();
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' => '_',
+            _ => c,
+        })
+        .collect();
+    let stem = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if stem.is_empty() {
+        return "packstudio_contour.dxf".to_string();
+    }
+    if stem.to_ascii_lowercase().ends_with(".dxf") {
+        stem.to_string()
+    } else {
+        format!("{stem}.dxf")
+    }
+}
+
 fn validate_image_extension(filename: &str) -> Result<&'static str, String> {
     let ext = Path::new(filename)
         .extension()
@@ -317,6 +394,7 @@ pub fn run() {
     let sidecar_manager = SidecarManager::new(resolve_sidecar_dir());
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(sidecar_manager)
         .setup(|app| {
             let db_path = resolve_db_path(app)?;
@@ -341,7 +419,9 @@ pub fn run() {
             inspect_capture_photo,
             calibrate_capture_scale,
             extract_capture_contour,
-            refit_capture_manual_contour
+            refit_capture_manual_contour,
+            pick_dxf_save_path,
+            export_capture_dxf
         ])
         .build(tauri::generate_context!())
         .expect("error while building PackStudio Tauri application");

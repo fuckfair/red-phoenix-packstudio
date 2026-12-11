@@ -4,16 +4,20 @@ import {
   calibrateCaptureScale,
   createCaptureProject,
   deleteCaptureProject,
+  exportCaptureDxf,
   extractCaptureContour,
   importCapturePhoto,
   inspectCapturePhoto,
   listCaptureProjects,
+  pickDxfSavePath,
   readCapturePhotoObjectUrl,
   refitCaptureManualContour,
   saveCaptureProject,
   type BezierSegmentMm,
   type CaptureProject,
   type ContourExtractionResult,
+  type DxfExportResult,
+  type FittedContourMm,
   type ForegroundMode,
 } from "../lib/tauri";
 
@@ -62,6 +66,16 @@ const toleranceMm = ref<number>(0.5);
 const contourResult = ref<ContourExtractionResult | null>(null);
 const extracting = ref<boolean>(false);
 const errorMessage = ref<string | null>(null);
+
+// DXF export state (mm units, fixed layers CUT / MARK / DIM)
+const exportPanelRef = ref<HTMLElement | null>(null);
+const taskCode = ref<string>("PS-0001");
+const exportingDxf = ref<boolean>(false);
+const exportError = ref<string | null>(null);
+const lastExportResult = ref<DxfExportResult | null>(null);
+const lastExportSignature = ref<string | null>(null);
+const copiedExportPath = ref<boolean>(false);
+let copiedPathTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Manual contour node editing state (all coordinates in mm)
 interface NodeHistoryEntry {
@@ -192,6 +206,47 @@ const offsetDeltaMm = computed<{ dw: number; dh: number } | null>(() => {
     dw: res.offset_contour.bbox_mm.width_mm - res.base_contour.bbox_mm.width_mm,
     dh: res.offset_contour.bbox_mm.height_mm - res.base_contour.bbox_mm.height_mm,
   };
+});
+
+const activeExportContour = computed<FittedContourMm | null>(() => {
+  const res = contourResult.value;
+  if (!res) return null;
+  return res.offset_contour ?? res.base_contour;
+});
+
+const canExportDxf = computed<boolean>(() => {
+  const target = activeExportContour.value;
+  return Boolean(
+    target && target.polyline_mm.length >= 3 && !extracting.value && !exportingDxf.value
+  );
+});
+
+function defaultTaskCodeForProject(projectId: number | null): string {
+  const id = projectId !== null && projectId > 0 ? projectId : 1;
+  return `PS-${String(id).padStart(4, "0")}`;
+}
+
+function buildCurrentExportSignature(): string | null {
+  const res = contourResult.value;
+  const target = activeExportContour.value;
+  if (!res || !target) return null;
+  return JSON.stringify({
+    projectId: activeProjectId.value,
+    projectName: projectName.value.trim() || "未命名取型项目",
+    taskCode: taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value),
+    offsetMm: res.offset_mm,
+    toleranceMm: res.tolerance_mm,
+    widthMm: target.bbox_mm.width_mm,
+    heightMm: target.bbox_mm.height_mm,
+    areaMm2: target.area_mm2,
+    perimeterMm: target.perimeter_mm,
+    vertices: target.polyline_mm.length,
+  });
+}
+
+const isExportStale = computed<boolean>(() => {
+  if (!lastExportResult.value || !lastExportSignature.value) return false;
+  return buildCurrentExportSignature() !== lastExportSignature.value;
 });
 
 function normalizedThreshold(): number {
@@ -673,6 +728,84 @@ async function handleExplicitSave(): Promise<void> {
   await persistProjectNow();
 }
 
+function buildDefaultDxfFilename(effectiveTask: string, effectiveProject: string): string {
+  const safeTask = effectiveTask.replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+  const safeProj = effectiveProject.replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+  const stem = [safeTask, safeProj].filter(Boolean).join("_") || "packstudio_contour";
+  return `${stem}.dxf`;
+}
+
+async function handleExportDxf(): Promise<void> {
+  if (!contourResult.value || exportingDxf.value) return;
+  cancelPendingCompute();
+  exportError.value = null;
+
+  // Ensure full-resolution original image precision before exporting DXF.
+  if (
+    hasPhoto.value &&
+    isCalibrated.value &&
+    !manualControlPointsMm.value &&
+    contourResult.value.is_preview
+  ) {
+    await runContourExtraction({ preview: false, saveImmediately: true });
+  }
+
+  const res = contourResult.value;
+  const target = res?.offset_contour ?? res?.base_contour ?? null;
+  if (!res || !target || target.polyline_mm.length < 3) {
+    exportError.value = "当前暂无可导出的有效轮廓，请先完成标定与轮廓提取。";
+    return;
+  }
+
+  const effectiveProject = projectName.value.trim() || "未命名取型项目";
+  const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
+  taskCode.value = effectiveTask;
+
+  exportingDxf.value = true;
+  try {
+    const defaultFilename = buildDefaultDxfFilename(effectiveTask, effectiveProject);
+    const chosenPath = await pickDxfSavePath(defaultFilename);
+    if (!chosenPath) {
+      return;
+    }
+
+    const exported = await exportCaptureDxf({
+      outputPath: chosenPath,
+      polylineMm: target.polyline_mm,
+      projectName: effectiveProject,
+      taskCode: effectiveTask,
+      offsetMm: res.offset_mm,
+      toleranceMm: res.tolerance_mm,
+    });
+
+    lastExportResult.value = exported;
+    lastExportSignature.value = buildCurrentExportSignature();
+    copiedExportPath.value = false;
+    await nextTick();
+    exportPanelRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (err) {
+    exportError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    exportingDxf.value = false;
+  }
+}
+
+async function copyExportedPath(): Promise<void> {
+  const path = lastExportResult.value?.file_path;
+  if (!path) return;
+  try {
+    await navigator.clipboard.writeText(path);
+    copiedExportPath.value = true;
+    if (copiedPathTimer !== null) clearTimeout(copiedPathTimer);
+    copiedPathTimer = setTimeout(() => {
+      copiedExportPath.value = false;
+      copiedPathTimer = null;
+    }, 1800);
+  } catch {
+    // Clipboard API may be unavailable in restricted contexts; path remains selectable.
+  }
+}
+
 function scheduleAutoSave(): void {
   if (hydrating || activeProjectId.value === null) return;
   if (saveTimer !== null) {
@@ -1149,6 +1282,11 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
 
   activeProjectId.value = project.id;
   projectName.value = project.name;
+  taskCode.value = defaultTaskCodeForProject(project.id);
+  exportError.value = null;
+  lastExportResult.value = null;
+  lastExportSignature.value = null;
+  copiedExportPath.value = false;
   photoFilename.value = project.photo_filename;
   photoWidthPx.value = project.photo_width_px ?? 0;
   photoHeightPx.value = project.photo_height_px ?? 0;
@@ -1313,6 +1451,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);
   cancelPendingCompute();
   if (saveTimer !== null) clearTimeout(saveTimer);
+  if (copiedPathTimer !== null) clearTimeout(copiedPathTimer);
   revokeCurrentPhotoUrl();
 });
 </script>
@@ -1400,6 +1539,16 @@ onBeforeUnmount(() => {
             @click="triggerFilePicker"
           >
             {{ hasPhoto ? "更换照片" : "导入照片 (JPG/PNG)" }}
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-accent-outline"
+            :disabled="!canExportDxf"
+            title="把当前外扩后的闭合轮廓导出为毫米单位 DXF"
+            @click="handleExportDxf"
+          >
+            {{ exportingDxf ? "导出中…" : "导出 DXF" }}
           </button>
 
           <div v-if="hasPhoto" class="zoom-controls">
@@ -2154,6 +2303,107 @@ onBeforeUnmount(() => {
                 "
               >
                 最大误差 {{ contourResult.offset_contour.max_error_mm.toFixed(3) }} mm
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 5: DXF Export (mm, CUT / MARK / DIM) -->
+      <section ref="exportPanelRef" class="panel">
+        <div class="panel-header">
+          <h3>5. 导出 DXF（mm）</h3>
+          <span v-if="lastExportResult && isExportStale" class="pill-warn">参数已变更</span>
+          <span v-else-if="lastExportResult" class="pill-ok">已导出</span>
+          <span v-else class="pill-neutral">待导出</span>
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="dxf-task-code">任务编号 (MARK)</label>
+          <input
+            id="dxf-task-code"
+            v-model="taskCode"
+            type="text"
+            class="task-code-input"
+            placeholder="例如 PS-0001"
+            :disabled="!contourResult || exportingDxf"
+          />
+        </div>
+
+        <p class="hint-line">
+          固定图层：<strong>CUT</strong>（闭合切割多段线）· <strong>MARK</strong>（中心十字、任务编号与参数）·
+          <strong>DIM</strong>（包围盒 mm 标注）。
+        </p>
+
+        <p v-if="contourResult" class="hint-line">
+          导出目标：{{
+            contourResult.offset_contour
+              ? `外扩轮廓（+${contourResult.offset_mm.toFixed(2)} mm）`
+              : "原始拟合轮廓（间隙 +0.00 mm）"
+          }}
+        </p>
+
+        <button
+          type="button"
+          class="btn btn-full btn-primary"
+          :disabled="!canExportDxf"
+          @click="handleExportDxf"
+        >
+          {{ exportingDxf ? "正在生成 DXF…" : "导出 DXF 文件…" }}
+        </button>
+
+        <div v-if="exportError" class="alert-err">
+          DXF 导出失败：{{ exportError }}
+        </div>
+
+        <div v-if="lastExportResult" class="export-result-card">
+          <div class="export-result-header">
+            <span class="export-result-title">最近导出结果</span>
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              @click="copyExportedPath"
+            >
+              {{ copiedExportPath ? "已复制" : "复制路径" }}
+            </button>
+          </div>
+
+          <div class="export-path-box" :title="lastExportResult.file_path">
+            {{ lastExportResult.file_path }}
+          </div>
+
+          <div class="kv-grid metric-kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">导出包围盒</span>
+              <span class="kv-val kv-strong">
+                {{ lastExportResult.bbox_mm.width_mm.toFixed(2) }} ×
+                {{ lastExportResult.bbox_mm.height_mm.toFixed(2) }} mm
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">外扩间隙</span>
+              <span class="kv-val kv-strong">
+                +{{ lastExportResult.offset_mm.toFixed(2) }} mm
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">轮廓周长</span>
+              <span class="kv-val">{{ lastExportResult.perimeter_mm.toFixed(2) }} mm</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">轮廓面积</span>
+              <span class="kv-val">{{ lastExportResult.area_mm2.toFixed(2) }} mm²</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">闭合多段线</span>
+              <span class="kv-val">
+                {{ lastExportResult.vertex_count }} 顶点（{{ lastExportResult.layers.join(" / ") }}）
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">任务编号 / 时间</span>
+              <span class="kv-val">
+                {{ lastExportResult.task_code }} · {{ lastExportResult.exported_at }}
               </span>
             </div>
           </div>
@@ -2955,5 +3205,53 @@ onBeforeUnmount(() => {
 .text-err {
   color: var(--err);
   font-weight: 600;
+}
+
+.task-code-input {
+  width: 136px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.export-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px;
+  border-radius: 8px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+}
+
+.export-result-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.export-result-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ok);
+}
+
+.export-path-box {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid #d1fae5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  word-break: break-all;
+  user-select: all;
 }
 </style>
