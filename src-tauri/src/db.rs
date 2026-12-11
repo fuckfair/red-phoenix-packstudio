@@ -36,6 +36,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0005_aruco_calibration",
         sql: include_str!("../migrations/0005_aruco_calibration.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_materials_and_layers",
+        sql: include_str!("../migrations/0006_materials_and_layers.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +83,7 @@ pub struct CaptureProject {
     pub rectified_width_px: Option<i64>,
     pub rectified_height_px: Option<i64>,
     pub calibration_params_json: Option<String>,
+    pub layer_design_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -107,6 +113,38 @@ pub struct SaveCaptureProjectInput {
     pub marker_center_dx_mm: f64,
     pub marker_center_dy_mm: f64,
     pub calibration_params_json: Option<String>,
+    pub layer_design_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialProfile {
+    pub id: i64,
+    pub name: String,
+    pub material_type: String,
+    pub grade: String,
+    pub supplier: String,
+    pub density_kg_m3: Option<f64>,
+    pub thickness_specs_mm: Vec<f64>,
+    pub ph_value: Option<f64>,
+    pub test_report_no: String,
+    pub test_report_valid_until: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MaterialInput {
+    pub name: String,
+    pub material_type: String,
+    pub grade: String,
+    pub supplier: String,
+    pub density_kg_m3: Option<f64>,
+    pub thickness_specs_mm: Vec<f64>,
+    pub ph_value: Option<f64>,
+    pub test_report_no: String,
+    pub test_report_valid_until: String,
+    pub status: String,
 }
 
 const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, photo_width_px, photo_height_px, \
@@ -116,7 +154,11 @@ const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, pho
     show_base_contour, show_offset_contour, show_bbox, edit_nodes_mode, \
     calibration_mode, board_preset, marker_center_dx_mm, marker_center_dy_mm, \
     rectified_photo_path, rectified_width_px, rectified_height_px, calibration_params_json, \
-    created_at, updated_at";
+    layer_design_json, created_at, updated_at";
+
+const MATERIAL_COLUMNS: &str = "id, name, material_type, grade, supplier, density_kg_m3, \
+    thickness_specs_mm_json, ph_value, test_report_no, test_report_valid_until, \
+    status, created_at, updated_at";
 
 fn row_to_capture_project(row: &Row<'_>) -> rusqlite::Result<CaptureProject> {
     Ok(CaptureProject {
@@ -150,8 +192,40 @@ fn row_to_capture_project(row: &Row<'_>) -> rusqlite::Result<CaptureProject> {
         rectified_width_px: row.get(27)?,
         rectified_height_px: row.get(28)?,
         calibration_params_json: row.get(29)?,
-        created_at: row.get(30)?,
-        updated_at: row.get(31)?,
+        layer_design_json: row.get(30)?,
+        created_at: row.get(31)?,
+        updated_at: row.get(32)?,
+    })
+}
+
+fn parse_thickness_specs_json(raw: &str) -> Vec<f64> {
+    let parsed: Vec<f64> = serde_json::from_str(raw).unwrap_or_default();
+    let mut cleaned: Vec<f64> = parsed
+        .into_iter()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 1000.0).round() / 1000.0)
+        .collect();
+    cleaned.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    cleaned.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    cleaned
+}
+
+fn row_to_material(row: &Row<'_>) -> rusqlite::Result<MaterialProfile> {
+    let specs_raw: String = row.get(6)?;
+    Ok(MaterialProfile {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        material_type: row.get(2)?,
+        grade: row.get(3)?,
+        supplier: row.get(4)?,
+        density_kg_m3: row.get(5)?,
+        thickness_specs_mm: parse_thickness_specs_json(&specs_raw),
+        ph_value: row.get(7)?,
+        test_report_no: row.get(8)?,
+        test_report_valid_until: row.get(9)?,
+        status: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -296,6 +370,42 @@ impl DatabaseState {
             .lock()
             .map_err(|_| "database mutex poisoned".to_string())?;
         delete_capture_project_conn(&conn, id)
+    }
+
+    pub fn list_materials(&self) -> Result<Vec<MaterialProfile>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        list_materials_conn(&conn)
+    }
+
+    pub fn create_material(&self, input: &MaterialInput) -> Result<MaterialProfile, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        create_material_conn(&conn, input)
+    }
+
+    pub fn update_material(
+        &self,
+        id: i64,
+        input: &MaterialInput,
+    ) -> Result<MaterialProfile, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        update_material_conn(&conn, id, input)
+    }
+
+    pub fn delete_material(&self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        delete_material_conn(&conn, id)
     }
 }
 
@@ -462,8 +572,9 @@ fn save_capture_project_conn(
                  marker_center_dx_mm = ?20,
                  marker_center_dy_mm = ?21,
                  calibration_params_json = ?22,
+                 layer_design_json = ?23,
                  updated_at = datetime('now')
-             WHERE id = ?23",
+             WHERE id = ?24",
             params![
                 final_name,
                 input.calibration_p1_x_px,
@@ -487,6 +598,7 @@ fn save_capture_project_conn(
                 marker_center_dx_mm,
                 marker_center_dy_mm,
                 input.calibration_params_json,
+                input.layer_design_json,
                 input.id
             ],
         )
@@ -597,6 +709,203 @@ fn delete_capture_project_conn(
     Ok((existing.photo_path, existing.rectified_photo_path))
 }
 
+struct ValidatedMaterialInput {
+    name: String,
+    material_type: String,
+    grade: String,
+    supplier: String,
+    density_kg_m3: Option<f64>,
+    thickness_specs_mm_json: String,
+    ph_value: Option<f64>,
+    test_report_no: String,
+    test_report_valid_until: String,
+    status: String,
+}
+
+fn validate_material_input(input: &MaterialInput) -> Result<ValidatedMaterialInput, String> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err("材料名称不能为空".to_string());
+    }
+
+    let material_type = match input.material_type.trim() {
+        "surface" | "cushion" | "barrier" | "case" => input.material_type.trim().to_string(),
+        other => {
+            return Err(format!(
+                "不支持的材料类型：{other}（仅支持 surface/cushion/barrier/case）"
+            ))
+        }
+    };
+
+    let status = match input.status.trim() {
+        "active" | "draft" | "retired" => input.status.trim().to_string(),
+        other => {
+            return Err(format!(
+                "不支持的材料状态：{other}（仅支持 active/draft/retired）"
+            ))
+        }
+    };
+
+    let density_kg_m3 = match input.density_kg_m3 {
+        Some(v) => {
+            if !v.is_finite() || v <= 0.0 {
+                return Err("密度必须为大于 0 的数值（kg/m³）".to_string());
+            }
+            Some((v * 1000.0).round() / 1000.0)
+        }
+        None => None,
+    };
+
+    let ph_value = match input.ph_value {
+        Some(v) => {
+            if !v.is_finite() || !(0.0..=14.0).contains(&v) {
+                return Err("pH 值必须在 0 到 14 之间".to_string());
+            }
+            Some((v * 100.0).round() / 100.0)
+        }
+        None => None,
+    };
+
+    let mut specs: Vec<f64> = Vec::new();
+    for raw in &input.thickness_specs_mm {
+        if !raw.is_finite() || *raw <= 0.0 {
+            return Err("板厚规格必须全部为大于 0 的毫米（mm）数值".to_string());
+        }
+        specs.push((*raw * 1000.0).round() / 1000.0);
+    }
+    specs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    specs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    if specs.is_empty() {
+        return Err("至少需要填写一个板厚规格（mm）".to_string());
+    }
+
+    let thickness_specs_mm_json = serde_json::to_string(&specs)
+        .map_err(|err| format!("failed to serialize thickness specs: {err}"))?;
+
+    Ok(ValidatedMaterialInput {
+        name: name.to_string(),
+        material_type,
+        grade: input.grade.trim().to_string(),
+        supplier: input.supplier.trim().to_string(),
+        density_kg_m3,
+        thickness_specs_mm_json,
+        ph_value,
+        test_report_no: input.test_report_no.trim().to_string(),
+        test_report_valid_until: input.test_report_valid_until.trim().to_string(),
+        status,
+    })
+}
+
+fn list_materials_conn(conn: &Connection) -> Result<Vec<MaterialProfile>, String> {
+    let sql = format!(
+        "SELECT {MATERIAL_COLUMNS} FROM materials
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,
+                  updated_at DESC, id ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| format!("failed to prepare material list query: {err}"))?;
+    let rows = stmt
+        .query_map([], row_to_material)
+        .map_err(|err| format!("failed to query materials: {err}"))?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|err| format!("failed to read material row: {err}"))?);
+    }
+    Ok(out)
+}
+
+fn get_material_conn(conn: &Connection, id: i64) -> Result<MaterialProfile, String> {
+    let sql = format!("SELECT {MATERIAL_COLUMNS} FROM materials WHERE id = ?1");
+    conn.query_row(&sql, params![id], row_to_material)
+        .optional()
+        .map_err(|err| format!("failed to query material {id}: {err}"))?
+        .ok_or_else(|| format!("material {id} not found"))
+}
+
+fn create_material_conn(
+    conn: &Connection,
+    input: &MaterialInput,
+) -> Result<MaterialProfile, String> {
+    let v = validate_material_input(input)?;
+    conn.execute(
+        "INSERT INTO materials (
+             name, material_type, grade, supplier, density_kg_m3,
+             thickness_specs_mm_json, ph_value, test_report_no,
+             test_report_valid_until, status
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            v.name,
+            v.material_type,
+            v.grade,
+            v.supplier,
+            v.density_kg_m3,
+            v.thickness_specs_mm_json,
+            v.ph_value,
+            v.test_report_no,
+            v.test_report_valid_until,
+            v.status,
+        ],
+    )
+    .map_err(|err| format!("failed to create material: {err}"))?;
+    let id = conn.last_insert_rowid();
+    get_material_conn(conn, id)
+}
+
+fn update_material_conn(
+    conn: &Connection,
+    id: i64,
+    input: &MaterialInput,
+) -> Result<MaterialProfile, String> {
+    let v = validate_material_input(input)?;
+    let updated = conn
+        .execute(
+            "UPDATE materials
+             SET name = ?1,
+                 material_type = ?2,
+                 grade = ?3,
+                 supplier = ?4,
+                 density_kg_m3 = ?5,
+                 thickness_specs_mm_json = ?6,
+                 ph_value = ?7,
+                 test_report_no = ?8,
+                 test_report_valid_until = ?9,
+                 status = ?10,
+                 updated_at = datetime('now')
+             WHERE id = ?11",
+            params![
+                v.name,
+                v.material_type,
+                v.grade,
+                v.supplier,
+                v.density_kg_m3,
+                v.thickness_specs_mm_json,
+                v.ph_value,
+                v.test_report_no,
+                v.test_report_valid_until,
+                v.status,
+                id,
+            ],
+        )
+        .map_err(|err| format!("failed to update material {id}: {err}"))?;
+
+    if updated == 0 {
+        return Err(format!("material {id} not found"));
+    }
+    get_material_conn(conn, id)
+}
+
+fn delete_material_conn(conn: &Connection, id: i64) -> Result<(), String> {
+    let deleted = conn
+        .execute("DELETE FROM materials WHERE id = ?1", params![id])
+        .map_err(|err| format!("failed to delete material {id}: {err}"))?;
+    if deleted == 0 {
+        return Err(format!("material {id} not found"));
+    }
+    Ok(())
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -698,15 +1007,25 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 5);
+        assert_eq!(v1, 6);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 5);
+        assert_eq!(v2, 6);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 5);
-        assert_eq!(status.applied_migrations, 5);
+        assert_eq!(status.schema_version, 6);
+        assert_eq!(status.applied_migrations, 6);
         assert!(!status.sqlite_version.is_empty());
+
+        // Built-in placeholder EPE-DEFAULT must exist with draft status and 10/20/30/50mm specs.
+        let materials = list_materials_conn(&conn).expect("list materials should succeed");
+        let builtin = materials
+            .iter()
+            .find(|m| m.name == "EPE-DEFAULT")
+            .expect("built-in EPE-DEFAULT material should be seeded");
+        assert_eq!(builtin.material_type, "cushion");
+        assert_eq!(builtin.status, "draft");
+        assert_eq!(builtin.thickness_specs_mm, vec![10.0, 20.0, 30.0, 50.0]);
     }
 
     #[test]
@@ -798,11 +1117,19 @@ mod tests {
                 marker_center_dx_mm: 210.5,
                 marker_center_dy_mm: 132.5,
                 calibration_params_json: Some("{\"quality\":{\"passed\":true}}".to_string()),
+                layer_design_json: Some(
+                    "{\"artifact_height_mm\":90,\"sheet_thickness_mm\":30,\"layer_count\":3}"
+                        .to_string(),
+                ),
             },
         )
         .expect("save project should succeed");
 
         assert_eq!(saved.name, "青铜鼎正射取型-v2");
+        assert_eq!(
+            saved.layer_design_json.as_deref(),
+            Some("{\"artifact_height_mm\":90,\"sheet_thickness_mm\":30,\"layer_count\":3}")
+        );
         assert_eq!(saved.calibration_mode, "manual");
         assert_eq!(saved.board_preset, "custom");
         assert!((saved.marker_center_dx_mm - 210.5).abs() < 1e-9);
@@ -871,8 +1198,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v5 should succeed");
-        assert_eq!(ver, 5);
+        let ver = run_migrations(&mut conn).expect("upgrade to v6 should succeed");
+        assert_eq!(ver, 6);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
@@ -887,5 +1214,84 @@ mod tests {
         assert_eq!(manual_proj.calibration_mode, "manual");
         assert_eq!(fresh_proj.calibration_mode, "auto");
         assert_eq!(fresh_proj.board_preset, "A4");
+    }
+
+    #[test]
+    fn materials_crud_persists_all_fields_and_validates_inputs() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
+        run_migrations(&mut conn).expect("migrations should succeed");
+
+        let created = create_material_conn(
+            &conn,
+            &MaterialInput {
+                name: "无酸缓冲聚乙烯".to_string(),
+                material_type: "cushion".to_string(),
+                grade: "ETH-220".to_string(),
+                supplier: "文保材料甲".to_string(),
+                density_kg_m3: Some(35.5),
+                thickness_specs_mm: vec![50.0, 20.0, 20.0, 30.0],
+                ph_value: Some(7.1),
+                test_report_no: "ODD-2026-008".to_string(),
+                test_report_valid_until: "2028-12-31".to_string(),
+                status: "active".to_string(),
+            },
+        )
+        .expect("create material should succeed");
+
+        assert_eq!(created.name, "无酸缓冲聚乙烯");
+        assert_eq!(created.material_type, "cushion");
+        assert_eq!(created.grade, "ETH-220");
+        assert_eq!(created.supplier, "文保材料甲");
+        assert_eq!(created.density_kg_m3, Some(35.5));
+        assert_eq!(created.thickness_specs_mm, vec![20.0, 30.0, 50.0]);
+        assert_eq!(created.ph_value, Some(7.1));
+        assert_eq!(created.test_report_no, "ODD-2026-008");
+        assert_eq!(created.test_report_valid_until, "2028-12-31");
+        assert_eq!(created.status, "active");
+
+        let updated = update_material_conn(
+            &conn,
+            created.id,
+            &MaterialInput {
+                name: "无酸阻隔膜".to_string(),
+                material_type: "barrier".to_string(),
+                grade: "EVOH-01".to_string(),
+                supplier: "文保材料乙".to_string(),
+                density_kg_m3: Some(1150.0),
+                thickness_specs_mm: vec![1.0, 2.0],
+                ph_value: Some(6.9),
+                test_report_no: "PAT-2026-019".to_string(),
+                test_report_valid_until: "2029-06-30".to_string(),
+                status: "retired".to_string(),
+            },
+        )
+        .expect("update material should succeed");
+
+        assert_eq!(updated.material_type, "barrier");
+        assert_eq!(updated.status, "retired");
+        assert_eq!(updated.thickness_specs_mm, vec![1.0, 2.0]);
+
+        // Invalid pH / empty specs must be rejected.
+        assert!(create_material_conn(
+            &conn,
+            &MaterialInput {
+                name: "无效材料".to_string(),
+                material_type: "surface".to_string(),
+                grade: "".to_string(),
+                supplier: "".to_string(),
+                density_kg_m3: None,
+                thickness_specs_mm: vec![],
+                ph_value: Some(7.0),
+                test_report_no: "".to_string(),
+                test_report_valid_until: "".to_string(),
+                status: "draft".to_string(),
+            }
+        )
+        .is_err());
+
+        delete_material_conn(&conn, created.id).expect("delete material should succeed");
+        let remaining = list_materials_conn(&conn).expect("list materials should succeed");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "EPE-DEFAULT");
     }
 }

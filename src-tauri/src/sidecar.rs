@@ -273,6 +273,7 @@ impl SidecarManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn export_dxf(
         &self,
         output_path: &str,
@@ -281,18 +282,91 @@ impl SidecarManager {
         task_code: &str,
         offset_mm: f64,
         tolerance_mm: f64,
+        chord_tolerance_mm: Option<f64>,
+        material_name: Option<&str>,
+        material_status: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "output_path": output_path,
+            "polyline_mm": polyline_mm,
+            "project_name": project_name,
+            "task_code": task_code,
+            "offset_mm": offset_mm,
+            "tolerance_mm": tolerance_mm,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ct) = chord_tolerance_mm {
+                obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+            }
+            if let Some(mname) = material_name {
+                obj.insert("material_name".to_string(), json!(mname));
+            }
+            if let Some(mstatus) = material_status {
+                obj.insert("material_status".to_string(), json!(mstatus));
+            }
+        }
+        self.call("export_dxf", Some(payload))
+    }
+
+    pub fn generate_layer_plan(
+        &self,
+        base_polyline_mm: &[[f64; 2]],
+        artifact_height_mm: f64,
+        sheet_thickness_mm: f64,
+        default_offset_mm: f64,
+        tolerance_mm: f64,
+        layer_overrides: Option<&Value>,
     ) -> Result<Value, String> {
         self.call(
-            "export_dxf",
+            "generate_layer_plan",
             Some(json!({
-                "output_path": output_path,
-                "polyline_mm": polyline_mm,
-                "project_name": project_name,
-                "task_code": task_code,
-                "offset_mm": offset_mm,
+                "base_polyline_mm": base_polyline_mm,
+                "artifact_height_mm": artifact_height_mm,
+                "sheet_thickness_mm": sheet_thickness_mm,
+                "default_offset_mm": default_offset_mm,
                 "tolerance_mm": tolerance_mm,
+                "layer_overrides": layer_overrides,
             })),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_layered_dxf(
+        &self,
+        output_path: &str,
+        export_mode: &str,
+        layers: &Value,
+        project_name: &str,
+        task_code: &str,
+        artifact_height_mm: f64,
+        sheet_thickness_mm: f64,
+        tolerance_mm: f64,
+        chord_tolerance_mm: Option<f64>,
+        material_name: &str,
+        material_status: &str,
+        filename_prefix: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "output_path": output_path,
+            "export_mode": export_mode,
+            "layers": layers,
+            "project_name": project_name,
+            "task_code": task_code,
+            "artifact_height_mm": artifact_height_mm,
+            "sheet_thickness_mm": sheet_thickness_mm,
+            "tolerance_mm": tolerance_mm,
+            "material_name": material_name,
+            "material_status": material_status,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ct) = chord_tolerance_mm {
+                obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+            }
+            if let Some(prefix) = filename_prefix {
+                obj.insert("filename_prefix".to_string(), json!(prefix));
+            }
+        }
+        self.call("export_layered_dxf", Some(payload))
     }
 
     pub fn get_calibration_board_presets(&self) -> Result<Value, String> {
@@ -517,21 +591,86 @@ mod tests {
                 "PS-0001",
                 5.0,
                 0.5,
+                Some(0.1),
+                Some("EPE-DEFAULT"),
+                Some("draft"),
             )
             .expect("export_dxf should succeed");
 
         assert!(dxf_path.is_file(), "exported DXF file should exist");
         assert_eq!(exported["unit"].as_str(), Some("mm"));
         assert_eq!(exported["is_closed"].as_bool(), Some(true));
+        assert_eq!(exported["material_unfinalized"].as_bool(), Some(true));
+        let raw_v = exported["raw_vertex_count"].as_u64().expect("raw_vertex_count");
+        let dec_v = exported["decimated_vertex_count"]
+            .as_u64()
+            .expect("decimated_vertex_count");
+        assert!(raw_v >= dec_v && dec_v >= 4, "raw_v={raw_v}, dec_v={dec_v}");
+        let max_chord_err = exported["max_chord_error_mm"]
+            .as_f64()
+            .expect("max_chord_error_mm");
+        assert!(max_chord_err <= 0.1, "max_chord_err={max_chord_err}");
         let dxf_w = exported["bbox_mm"]["width_mm"]
             .as_f64()
             .expect("dxf width_mm");
         let dxf_h = exported["bbox_mm"]["height_mm"]
             .as_f64()
             .expect("dxf height_mm");
-        assert!((dxf_w - off_w).abs() <= 0.01, "dxf_w={dxf_w}, off_w={off_w}");
-        assert!((dxf_h - off_h).abs() <= 0.01, "dxf_h={dxf_h}, off_h={off_h}");
+        assert!((dxf_w - off_w).abs() <= 0.1, "dxf_w={dxf_w}, off_w={off_w}");
+        assert!((dxf_h - off_h).abs() <= 0.1, "dxf_h={dxf_h}, off_h={off_h}");
         let _ = std::fs::remove_file(&dxf_path);
+
+        // Verify layered liner plan (90mm height / 30mm sheet -> 3 layers) + layered DXF export over RPC.
+        let base_pts: Vec<[f64; 2]> = extracted["base_contour"]["polyline_mm"]
+            .as_array()
+            .expect("base polyline_mm array")
+            .iter()
+            .map(|pt| {
+                [
+                    pt[0].as_f64().expect("x_mm"),
+                    pt[1].as_f64().expect("y_mm"),
+                ]
+            })
+            .collect();
+        let layer_overrides = json!([
+            { "layer_index": 1, "scale_ratio": 1.0, "offset_mm": 5.0 },
+            { "layer_index": 2, "scale_ratio": 1.0, "offset_mm": 10.0 },
+            { "layer_index": 3, "scale_ratio": 0.9, "offset_mm": 3.0 },
+        ]);
+        let layer_plan = manager
+            .generate_layer_plan(&base_pts, 90.0, 30.0, 5.0, 0.5, Some(&layer_overrides))
+            .expect("generate_layer_plan should succeed");
+        assert_eq!(layer_plan["layer_count"].as_u64(), Some(3));
+        let layers_arr = layer_plan["layers"].as_array().expect("layers array");
+        assert_eq!(layers_arr.len(), 3);
+        let l1_w = layers_arr[0]["bbox_mm"]["width_mm"].as_f64().unwrap();
+        let l2_w = layers_arr[1]["bbox_mm"]["width_mm"].as_f64().unwrap();
+        assert!(((l2_w - l1_w) - 10.0).abs() < 0.8, "l1_w={l1_w}, l2_w={l2_w}");
+
+        let multi_dxf = std::env::temp_dir().join(format!(
+            "packstudio_test_layers_multi_{}.dxf",
+            std::process::id()
+        ));
+        let layered_res = manager
+            .export_layered_dxf(
+                &multi_dxf.display().to_string(),
+                "multi_layer",
+                &layer_plan["layers"],
+                "青铜器分层测试",
+                "PS-0001",
+                90.0,
+                30.0,
+                0.5,
+                Some(0.1),
+                "EPE-DEFAULT",
+                "draft",
+                None,
+            )
+            .expect("export_layered_dxf should succeed");
+        assert!(multi_dxf.is_file(), "multi-layer DXF file should exist");
+        assert_eq!(layered_res["layer_count"].as_u64(), Some(3));
+        assert_eq!(layered_res["material_unfinalized"].as_bool(), Some(true));
+        let _ = std::fs::remove_file(&multi_dxf);
 
         // Verify ArUco calibration board presets & A4/A3 PDF generation RPC round-trip.
         let presets = manager

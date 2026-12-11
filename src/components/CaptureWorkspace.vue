@@ -6,12 +6,16 @@ import {
   createCaptureProject,
   deleteCaptureProject,
   exportCaptureDxf,
+  exportLayeredDxf,
   extractCaptureContour,
   generateCalibrationBoardPdf,
+  generateLayerPlan,
   importCapturePhoto,
   inspectCapturePhoto,
   listCaptureProjects,
+  listMaterials,
   pickCalibrationBoardPdfPath,
+  pickDxfExportDirectory,
   pickDxfSavePath,
   readCapturePhotoObjectUrl,
   refitCaptureManualContour,
@@ -25,9 +29,18 @@ import {
   type DxfExportResult,
   type FittedContourMm,
   type ForegroundMode,
+  type LayerExportMode,
+  type LayerOverrideInput,
+  type LayerPlanResult,
+  type LayerSliceMm,
+  type LayeredDxfExportResult,
+  type MaterialProfile,
+  type MaterialStatus,
+  type MaterialType,
   type PhotoQualityIssue,
   type PhotoQualityReport,
   type StoredCalibrationParams,
+  type StoredLayerDesign,
 } from "../lib/tauri";
 
 const PREVIEW_MAX_DIM_PX = 1200;
@@ -35,6 +48,20 @@ const SLIDER_DEBOUNCE_MS = 150;
 const NUMBER_FINALIZE_MS = 500;
 const DOUBLE_CLICK_MS = 380;
 const MAX_NODE_HISTORY = 50;
+const DXF_CHORD_TOLERANCE_MM = 0.1;
+
+const MATERIAL_TYPE_LABELS: Record<MaterialType, string> = {
+  surface: "表面",
+  cushion: "缓冲",
+  barrier: "阻隔",
+  case: "箱体",
+};
+
+const MATERIAL_STATUS_LABELS: Record<MaterialStatus, string> = {
+  active: "在用",
+  draft: "未定版",
+  retired: "停用",
+};
 
 const BOARD_PRESET_SPECS: Record<"A4" | "A3", { dxMm: number; dyMm: number }> = {
   A4: { dxMm: 240, dyMm: 150 },
@@ -97,15 +124,31 @@ const contourResult = ref<ContourExtractionResult | null>(null);
 const extracting = ref<boolean>(false);
 const errorMessage = ref<string | null>(null);
 
-// DXF export state (mm units, fixed layers CUT / MARK / DIM)
+// DXF export state (mm units, fixed layers CUT / MARK / DIM + layered export & 0.1mm decimation)
 const exportPanelRef = ref<HTMLElement | null>(null);
 const taskCode = ref<string>("PS-0001");
 const exportingDxf = ref<boolean>(false);
 const exportError = ref<string | null>(null);
 const lastExportResult = ref<DxfExportResult | null>(null);
 const lastExportSignature = ref<string | null>(null);
+const lastLayeredExportResult = ref<LayeredDxfExportResult | null>(null);
 const copiedExportPath = ref<boolean>(false);
 let copiedPathTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Materials & layered liner design state (all dimensions in mm)
+const materials = ref<MaterialProfile[]>([]);
+const selectedMaterialId = ref<number | null>(null);
+const artifactHeightMm = ref<number>(90);
+const sheetThicknessMm = ref<number>(30);
+const layerExportMode = ref<LayerExportMode>("multi_layer");
+const layerPlan = ref<LayerPlanResult | null>(null);
+const selectedLayerIndex = ref<number | null>(null);
+const showLayerPreview = ref<boolean>(true);
+const generatingLayers = ref<boolean>(false);
+const layerError = ref<string | null>(null);
+const layerDraftValues = ref<Record<number, { scalePct: number; offsetMm: number }>>({});
+let layerEditTimer: ReturnType<typeof setTimeout> | null = null;
+let layerPlanBaseSignature = ref<string | null>(null);
 
 // Manual contour node editing state (all coordinates in mm)
 interface NodeHistoryEntry {
@@ -295,6 +338,88 @@ const canExportDxf = computed<boolean>(() => {
   );
 });
 
+const selectedMaterial = computed<MaterialProfile | null>(() => {
+  if (selectedMaterialId.value !== null) {
+    const exact = materials.value.find((m) => m.id === selectedMaterialId.value);
+    if (exact) return exact;
+  }
+  return materials.value[0] ?? null;
+});
+
+const isSelectedMaterialUnfinalized = computed<boolean>(
+  () => selectedMaterial.value?.status === "draft"
+);
+
+const availableThicknessSpecsMm = computed<number[]>(() => {
+  const specs = selectedMaterial.value?.thickness_specs_mm ?? [];
+  return specs.length > 0 ? specs : [10, 20, 30, 50];
+});
+
+const predictedLayerSummary = computed<{
+  valid: boolean;
+  layerCount: number;
+  totalHeightMm: number;
+  excessMm: number;
+}>(() => {
+  const h = Number(artifactHeightMm.value);
+  const t = Number(sheetThicknessMm.value);
+  if (!Number.isFinite(h) || h <= 0 || !Number.isFinite(t) || t <= 0) {
+    return { valid: false, layerCount: 0, totalHeightMm: 0, excessMm: 0 };
+  }
+  const layerCount = Math.max(1, Math.ceil(h / t - 1e-9));
+  const totalHeightMm = Math.round(layerCount * t * 1000) / 1000;
+  const excessMm = Math.max(0, Math.round((totalHeightMm - h) * 1000) / 1000);
+  return { valid: true, layerCount, totalHeightMm, excessMm };
+});
+
+const activeLayerSlice = computed<LayerSliceMm | null>(() => {
+  const plan = layerPlan.value;
+  if (!plan || plan.layers.length === 0) return null;
+  if (selectedLayerIndex.value !== null) {
+    const found = plan.layers.find((l) => l.layer_index === selectedLayerIndex.value);
+    if (found) return found;
+  }
+  return plan.layers[0];
+});
+
+const canGenerateLayers = computed<boolean>(() =>
+  Boolean(
+    contourResult.value &&
+      contourResult.value.base_contour.polyline_mm.length >= 3 &&
+      predictedLayerSummary.value.valid &&
+      !extracting.value &&
+      !generatingLayers.value
+  )
+);
+
+const canExportLayeredDxf = computed<boolean>(() =>
+  Boolean(
+    layerPlan.value &&
+      layerPlan.value.layers.length > 0 &&
+      !generatingLayers.value &&
+      !extracting.value &&
+      !exportingDxf.value
+  )
+);
+
+function buildBaseContourSignature(res: ContourExtractionResult | null): string | null {
+  if (!res) return null;
+  const b = res.base_contour.bbox_mm;
+  return JSON.stringify({
+    w: b.width_mm,
+    h: b.height_mm,
+    a: res.base_contour.area_mm2,
+    p: res.base_contour.perimeter_mm,
+    n: res.base_contour.polyline_mm.length,
+    manual: Boolean(res.is_manual_edited),
+  });
+}
+
+const isLayerPlanStale = computed<boolean>(() => {
+  if (!layerPlan.value || !layerPlanBaseSignature.value) return false;
+  return buildBaseContourSignature(contourResult.value) !== layerPlanBaseSignature.value;
+});
+
 function defaultTaskCodeForProject(projectId: number | null): string {
   const id = projectId !== null && projectId > 0 ? projectId : 1;
   return `PS-${String(id).padStart(4, "0")}`;
@@ -399,6 +524,40 @@ const offsetSvgPath = computed<string>(() => {
   const res = contourResult.value;
   if (!res || !res.offset_contour) return "";
   return bezierSegmentsToSvgPath(res.offset_contour.bezier_segments_mm, res.px_per_mm);
+});
+
+const layerSvgPaths = computed<
+  { layerIndex: number; layerCode: string; path: string; isSelected: boolean }[]
+>(() => {
+  const res = contourResult.value;
+  const plan = layerPlan.value;
+  if (!res || !plan || !showLayerPreview.value) return [];
+  const scale = res.px_per_mm;
+  const activeIdx = activeLayerSlice.value?.layer_index ?? null;
+  return plan.layers.map((layer) => ({
+    layerIndex: layer.layer_index,
+    layerCode: layer.layer_code,
+    path: bezierSegmentsToSvgPath(layer.bezier_segments_mm, scale),
+    isSelected: layer.layer_index === activeIdx,
+  }));
+});
+
+const activeLayerCalloutScreen = computed(() => {
+  const res = contourResult.value;
+  const layer = activeLayerSlice.value;
+  if (!res || !layer || !showLayerPreview.value) return null;
+  const b = layer.bbox_mm;
+  const s = res.px_per_mm;
+  const topMid = imageToViewport(((b.min_x_mm + b.max_x_mm) / 2) * s, b.min_y_mm * s);
+  return {
+    left: topMid.left,
+    top: topMid.top - 36,
+    layerCode: layer.layer_code,
+    widthMm: b.width_mm,
+    heightMm: b.height_mm,
+    offsetMm: layer.offset_mm,
+    scalePct: Math.round(layer.scale_ratio * 1000) / 10,
+  };
 });
 
 const draggingPolygonSvgPoints = computed<string>(() => {
@@ -802,6 +961,7 @@ async function persistProjectNow(): Promise<void> {
       calibration_params_json: calibrationParams.value
         ? JSON.stringify(calibrationParams.value)
         : null,
+      layer_design_json: serializeLayerDesign(),
     });
     upsertProjectInList(saved);
     saveState.value = "saved";
@@ -827,11 +987,210 @@ async function handleExplicitSave(): Promise<void> {
   await persistProjectNow();
 }
 
-function buildDefaultDxfFilename(effectiveTask: string, effectiveProject: string): string {
+function buildDefaultDxfFilename(
+  effectiveTask: string,
+  effectiveProject: string,
+  suffix = ""
+): string {
   const safeTask = effectiveTask.replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
   const safeProj = effectiveProject.replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+  const unfinalizedSuffix = isSelectedMaterialUnfinalized.value ? "_材料未定版" : "";
   const stem = [safeTask, safeProj].filter(Boolean).join("_") || "packstudio_contour";
-  return `${stem}.dxf`;
+  return `${stem}${suffix}${unfinalizedSuffix}.dxf`;
+}
+
+function syncLayerDraftValues(plan: LayerPlanResult | null): void {
+  const next: Record<number, { scalePct: number; offsetMm: number }> = {};
+  if (plan) {
+    for (const layer of plan.layers) {
+      next[layer.layer_index] = {
+        scalePct: Math.round(layer.scale_ratio * 1000) / 10,
+        offsetMm: Math.round(layer.offset_mm * 100) / 100,
+      };
+    }
+  }
+  layerDraftValues.value = next;
+}
+
+function serializeLayerDesign(): string | null {
+  const payload: StoredLayerDesign = {
+    artifact_height_mm:
+      Number.isFinite(Number(artifactHeightMm.value)) && Number(artifactHeightMm.value) > 0
+        ? Number(artifactHeightMm.value)
+        : 90,
+    material_id: selectedMaterial.value?.id ?? selectedMaterialId.value,
+    sheet_thickness_mm:
+      Number.isFinite(Number(sheetThicknessMm.value)) && Number(sheetThicknessMm.value) > 0
+        ? Number(sheetThicknessMm.value)
+        : 30,
+    export_mode: layerExportMode.value,
+    plan: layerPlan.value,
+  };
+  return JSON.stringify(payload);
+}
+
+function chooseDefaultMaterial(list: MaterialProfile[]): MaterialProfile | null {
+  if (list.length === 0) return null;
+  const builtin = list.find((m) => m.name === "EPE-DEFAULT");
+  if (builtin) return builtin;
+  const activeCushion = list.find((m) => m.material_type === "cushion" && m.status !== "retired");
+  return activeCushion ?? list[0];
+}
+
+function alignThicknessWithMaterial(mat: MaterialProfile | null, preferredMm?: number): void {
+  const specs = mat?.thickness_specs_mm ?? [];
+  if (specs.length === 0) return;
+  if (
+    preferredMm !== undefined &&
+    specs.some((s) => Math.abs(s - preferredMm) < 1e-6)
+  ) {
+    sheetThicknessMm.value = preferredMm;
+    return;
+  }
+  if (specs.some((s) => Math.abs(s - 30) < 1e-6)) {
+    sheetThicknessMm.value = 30;
+  } else {
+    sheetThicknessMm.value = specs[0];
+  }
+}
+
+async function loadMaterialsCatalog(): Promise<void> {
+  try {
+    const list = await listMaterials();
+    materials.value = list;
+    if (
+      selectedMaterialId.value === null ||
+      !list.some((m) => m.id === selectedMaterialId.value)
+    ) {
+      const def = chooseDefaultMaterial(list);
+      selectedMaterialId.value = def ? def.id : null;
+      alignThicknessWithMaterial(def, sheetThicknessMm.value);
+    }
+  } catch (err) {
+    layerError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function handleMaterialChange(event: Event): void {
+  const select = event.target as HTMLSelectElement;
+  const nextId = Number(select.value);
+  selectedMaterialId.value = Number.isFinite(nextId) ? nextId : null;
+  alignThicknessWithMaterial(selectedMaterial.value, sheetThicknessMm.value);
+  scheduleAutoSave();
+}
+
+function selectSheetThicknessSpec(thickMm: number): void {
+  sheetThicknessMm.value = thickMm;
+  if (layerPlan.value && canGenerateLayers.value) {
+    void runGenerateLayerPlan({ preserveOverrides: false });
+  } else {
+    scheduleAutoSave();
+  }
+}
+
+async function runGenerateLayerPlan(options?: {
+  preserveOverrides?: boolean;
+  overrides?: LayerOverrideInput[];
+}): Promise<void> {
+  const res = contourResult.value;
+  if (!res || res.base_contour.polyline_mm.length < 3) {
+    layerError.value = "请先完成取型轮廓提取，再生成分层方案。";
+    return;
+  }
+  const hMm = Number(artifactHeightMm.value);
+  const tMm = Number(sheetThicknessMm.value);
+  if (!Number.isFinite(hMm) || hMm <= 0) {
+    layerError.value = "请输入大于 0 的器物高度（mm）。";
+    return;
+  }
+  if (!Number.isFinite(tMm) || tMm <= 0) {
+    layerError.value = "请选择或输入大于 0 的材料板厚（mm）。";
+    return;
+  }
+
+  generatingLayers.value = true;
+  layerError.value = null;
+  try {
+    let overrides: LayerOverrideInput[] | null = null;
+    if (options?.overrides) {
+      overrides = options.overrides;
+    } else if (options?.preserveOverrides && layerPlan.value) {
+      overrides = layerPlan.value.layers.map((l) => ({
+        layer_index: l.layer_index,
+        scale_ratio: l.scale_ratio,
+        offset_mm: l.offset_mm,
+      }));
+    }
+
+    const plan = await generateLayerPlan({
+      basePolylineMm: res.base_contour.polyline_mm,
+      artifactHeightMm: hMm,
+      sheetThicknessMm: tMm,
+      defaultOffsetMm: normalizedOffsetMm(),
+      toleranceMm: normalizedToleranceMm(),
+      layerOverrides: overrides,
+    });
+    layerPlan.value = plan;
+    layerPlanBaseSignature.value = buildBaseContourSignature(res);
+    syncLayerDraftValues(plan);
+    if (
+      selectedLayerIndex.value === null ||
+      !plan.layers.some((l) => l.layer_index === selectedLayerIndex.value)
+    ) {
+      selectedLayerIndex.value = plan.layers[0]?.layer_index ?? null;
+    }
+    showLayerPreview.value = true;
+    await persistProjectNow();
+  } catch (err) {
+    layerError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    generatingLayers.value = false;
+  }
+}
+
+function collectCurrentLayerOverrides(): LayerOverrideInput[] {
+  const plan = layerPlan.value;
+  if (!plan) return [];
+  return plan.layers.map((l) => {
+    const draft = layerDraftValues.value[l.layer_index];
+    const scalePct = draft ? Number(draft.scalePct) : l.scale_ratio * 100;
+    const offVal = draft ? Number(draft.offsetMm) : l.offset_mm;
+    const safeScale =
+      Number.isFinite(scalePct) && scalePct >= 10 && scalePct <= 500
+        ? scalePct / 100
+        : l.scale_ratio;
+    const safeOffset =
+      Number.isFinite(offVal) && offVal >= 0 && offVal <= 200 ? offVal : l.offset_mm;
+    return {
+      layer_index: l.layer_index,
+      scale_ratio: Math.round(safeScale * 10000) / 10000,
+      offset_mm: Math.round(safeOffset * 1000) / 1000,
+    };
+  });
+}
+
+function onLayerParamInput(layerIndex: number): void {
+  selectedLayerIndex.value = layerIndex;
+  if (layerEditTimer !== null) {
+    clearTimeout(layerEditTimer);
+  }
+  layerEditTimer = setTimeout(() => {
+    layerEditTimer = null;
+    void runGenerateLayerPlan({ overrides: collectCurrentLayerOverrides() });
+  }, 350);
+}
+
+function onLayerParamCommit(layerIndex: number): void {
+  selectedLayerIndex.value = layerIndex;
+  if (layerEditTimer !== null) {
+    clearTimeout(layerEditTimer);
+    layerEditTimer = null;
+  }
+  void runGenerateLayerPlan({ overrides: collectCurrentLayerOverrides() });
+}
+
+function resetLayersToDefaultOffset(): void {
+  void runGenerateLayerPlan({ preserveOverrides: false });
 }
 
 async function handleExportDxf(): Promise<void> {
@@ -875,6 +1234,9 @@ async function handleExportDxf(): Promise<void> {
       taskCode: effectiveTask,
       offsetMm: res.offset_mm,
       toleranceMm: res.tolerance_mm,
+      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+      materialName: selectedMaterial.value?.name ?? null,
+      materialStatus: selectedMaterial.value?.status ?? null,
     });
 
     lastExportResult.value = exported;
@@ -889,11 +1251,68 @@ async function handleExportDxf(): Promise<void> {
   }
 }
 
-async function copyExportedPath(): Promise<void> {
-  const path = lastExportResult.value?.file_path;
-  if (!path) return;
+async function handleExportLayeredDxf(): Promise<void> {
+  if (!layerPlan.value || layerPlan.value.layers.length === 0 || exportingDxf.value) return;
+  if (layerEditTimer !== null) {
+    clearTimeout(layerEditTimer);
+    layerEditTimer = null;
+    await runGenerateLayerPlan({ overrides: collectCurrentLayerOverrides() });
+  }
+
+  const plan = layerPlan.value;
+  if (!plan || plan.layers.length === 0) return;
+
+  exportError.value = null;
+  const effectiveProject = projectName.value.trim() || "未命名取型项目";
+  const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
+  taskCode.value = effectiveTask;
+
+  const matName = selectedMaterial.value?.name ?? "EPE-DEFAULT";
+  const matStatus = selectedMaterial.value?.status ?? "draft";
+  const safePrefix = `${effectiveTask}_${effectiveProject}`.replace(/[\\/:*?"<>|\r\n]+/g, "_");
+
+  exportingDxf.value = true;
   try {
-    await navigator.clipboard.writeText(path);
+    let chosenPath: string | null = null;
+    if (layerExportMode.value === "per_file") {
+      chosenPath = await pickDxfExportDirectory();
+    } else {
+      const defaultFilename = buildDefaultDxfFilename(effectiveTask, effectiveProject, "_分层");
+      chosenPath = await pickDxfSavePath(defaultFilename);
+    }
+
+    if (!chosenPath) return;
+
+    const exported = await exportLayeredDxf({
+      outputPath: chosenPath,
+      exportMode: layerExportMode.value,
+      layers: plan.layers,
+      projectName: effectiveProject,
+      taskCode: effectiveTask,
+      artifactHeightMm: plan.artifact_height_mm,
+      sheetThicknessMm: plan.sheet_thickness_mm,
+      toleranceMm: plan.tolerance_mm,
+      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+      materialName: matName,
+      materialStatus: matStatus,
+      filenamePrefix: safePrefix,
+    });
+
+    lastLayeredExportResult.value = exported;
+    copiedExportPath.value = false;
+    await nextTick();
+    exportPanelRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (err) {
+    exportError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    exportingDxf.value = false;
+  }
+}
+
+async function copyTextToClipboard(text: string | undefined): Promise<void> {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
     copiedExportPath.value = true;
     if (copiedPathTimer !== null) clearTimeout(copiedPathTimer);
     copiedPathTimer = setTimeout(() => {
@@ -903,6 +1322,17 @@ async function copyExportedPath(): Promise<void> {
   } catch {
     // Clipboard API may be unavailable in restricted contexts; path remains selectable.
   }
+}
+
+async function copyExportedPath(): Promise<void> {
+  await copyTextToClipboard(lastExportResult.value?.file_path);
+}
+
+async function copyLayeredExportPath(): Promise<void> {
+  const res = lastLayeredExportResult.value;
+  if (!res) return;
+  const text = res.output_files.length > 1 ? res.output_files.join("\n") : res.primary_path;
+  await copyTextToClipboard(text);
 }
 
 function scheduleAutoSave(): void {
@@ -1577,7 +2007,13 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
   exportError.value = null;
   lastExportResult.value = null;
   lastExportSignature.value = null;
+  lastLayeredExportResult.value = null;
   copiedExportPath.value = false;
+  layerError.value = null;
+  if (layerEditTimer !== null) {
+    clearTimeout(layerEditTimer);
+    layerEditTimer = null;
+  }
   photoFilename.value = project.photo_filename;
   origPhotoWidthPx.value = project.photo_width_px ?? 0;
   origPhotoHeightPx.value = project.photo_height_px ?? 0;
@@ -1641,6 +2077,55 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     }
   } else {
     contourResult.value = null;
+  }
+
+  // Restore persisted layered liner design if present.
+  let restoredLayerDesign: StoredLayerDesign | null = null;
+  if (project.layer_design_json) {
+    try {
+      restoredLayerDesign = JSON.parse(project.layer_design_json) as StoredLayerDesign;
+    } catch {
+      restoredLayerDesign = null;
+    }
+  }
+  if (restoredLayerDesign) {
+    artifactHeightMm.value =
+      Number.isFinite(restoredLayerDesign.artifact_height_mm) &&
+      restoredLayerDesign.artifact_height_mm > 0
+        ? restoredLayerDesign.artifact_height_mm
+        : 90;
+    if (
+      restoredLayerDesign.material_id !== null &&
+      materials.value.some((m) => m.id === restoredLayerDesign.material_id)
+    ) {
+      selectedMaterialId.value = restoredLayerDesign.material_id;
+    } else {
+      const defMat = chooseDefaultMaterial(materials.value);
+      selectedMaterialId.value = defMat ? defMat.id : null;
+    }
+    sheetThicknessMm.value =
+      Number.isFinite(restoredLayerDesign.sheet_thickness_mm) &&
+      restoredLayerDesign.sheet_thickness_mm > 0
+        ? restoredLayerDesign.sheet_thickness_mm
+        : 30;
+    layerExportMode.value =
+      restoredLayerDesign.export_mode === "per_file" ? "per_file" : "multi_layer";
+    layerPlan.value = restoredLayerDesign.plan ?? null;
+    layerPlanBaseSignature.value = restoredLayerDesign.plan
+      ? buildBaseContourSignature(contourResult.value)
+      : null;
+    syncLayerDraftValues(layerPlan.value);
+    selectedLayerIndex.value = layerPlan.value?.layers[0]?.layer_index ?? null;
+  } else {
+    artifactHeightMm.value = 90;
+    const defMat = chooseDefaultMaterial(materials.value);
+    selectedMaterialId.value = defMat ? defMat.id : null;
+    alignThicknessWithMaterial(defMat, 30);
+    layerExportMode.value = "multi_layer";
+    layerPlan.value = null;
+    layerPlanBaseSignature.value = null;
+    syncLayerDraftValues(null);
+    selectedLayerIndex.value = null;
   }
 
   calibratingMode.value =
@@ -1717,6 +2202,7 @@ async function handleDeleteProject(): Promise<void> {
 
 async function initProjects(): Promise<void> {
   try {
+    await loadMaterialsCatalog();
     let list = await listCaptureProjects();
     if (list.length === 0) {
       const created = await createCaptureProject("默认取型项目");
@@ -1730,6 +2216,10 @@ async function initProjects(): Promise<void> {
 }
 
 watch(projectName, () => {
+  scheduleAutoSave();
+});
+
+watch(layerExportMode, () => {
   scheduleAutoSave();
 });
 
@@ -1748,6 +2238,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", fitToViewport);
   window.removeEventListener("keydown", handleGlobalKeydown);
   cancelPendingCompute();
+  if (layerEditTimer !== null) clearTimeout(layerEditTimer);
   if (saveTimer !== null) clearTimeout(saveTimer);
   if (copiedPathTimer !== null) clearTimeout(copiedPathTimer);
   revokeCurrentPhotoUrl();
@@ -1842,11 +2333,21 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-accent-outline"
-            :disabled="!canExportDxf"
-            title="把当前外扩后的闭合轮廓导出为毫米单位 DXF"
-            @click="handleExportDxf"
+            :disabled="layerPlan ? !canExportLayeredDxf : !canExportDxf"
+            :title="
+              layerPlan
+                ? '导出当前分层方案 DXF（毫米单位）'
+                : '把当前外扩后的闭合轮廓导出为毫米单位 DXF'
+            "
+            @click="layerPlan ? handleExportLayeredDxf() : handleExportDxf()"
           >
-            {{ exportingDxf ? "导出中…" : "导出 DXF" }}
+            {{
+              exportingDxf
+                ? "导出中…"
+                : layerPlan
+                  ? `导出分层 DXF (${layerPlan.layer_count}层)`
+                  : "导出 DXF"
+            }}
           </button>
 
           <div v-if="hasPhoto" class="zoom-controls">
@@ -2013,6 +2514,40 @@ onBeforeUnmount(() => {
                 />
               </g>
 
+              <!-- Layered liner contours overlay (purple: selected layer highlighted, other layers faint) -->
+              <g v-if="layerSvgPaths.length > 0 && !draggingNodePointsMm">
+                <template v-for="item in layerSvgPaths" :key="`layer-svg-${item.layerIndex}`">
+                  <path
+                    v-if="!item.isSelected"
+                    :d="item.path"
+                    fill="none"
+                    stroke="rgba(124, 58, 237, 0.35)"
+                    stroke-width="1.5"
+                    stroke-dasharray="4 3"
+                    vector-effect="non-scaling-stroke"
+                  />
+                </template>
+                <template v-for="item in layerSvgPaths" :key="`layer-svg-active-${item.layerIndex}`">
+                  <g v-if="item.isSelected">
+                    <path
+                      :d="item.path"
+                      fill="rgba(124, 58, 237, 0.08)"
+                      stroke="rgba(255, 255, 255, 0.88)"
+                      stroke-width="4.4"
+                      vector-effect="non-scaling-stroke"
+                    />
+                    <path
+                      :d="item.path"
+                      fill="none"
+                      stroke="#7c3aed"
+                      stroke-width="2.4"
+                      stroke-dasharray="9 4"
+                      vector-effect="non-scaling-stroke"
+                    />
+                  </g>
+                </template>
+              </g>
+
               <!-- Calibration ruler line (manual mode only) -->
               <g v-if="calibrationMode === 'manual' && p1Px && p2Px">
                 <line
@@ -2157,6 +2692,29 @@ onBeforeUnmount(() => {
                 外扩高 {{ offsetBboxScreen.heightMm.toFixed(2) }} mm
               </div>
             </template>
+
+            <!-- Active layer contour callout pill -->
+            <div
+              v-if="activeLayerCalloutScreen && !draggingNodePointsMm"
+              class="dim-pill dim-pill-layer"
+              :style="{
+                left: `${activeLayerCalloutScreen.left}px`,
+                top: `${activeLayerCalloutScreen.top}px`,
+              }"
+            >
+              {{ activeLayerCalloutScreen.layerCode }} · {{ activeLayerCalloutScreen.widthMm.toFixed(2) }} ×
+              {{ activeLayerCalloutScreen.heightMm.toFixed(2) }} mm (缩放
+              {{ activeLayerCalloutScreen.scalePct }}% / 间隙 +{{ activeLayerCalloutScreen.offsetMm.toFixed(1) }}mm)
+            </div>
+          </div>
+
+          <!-- Top-right unfinalized material watermark pill -->
+          <div
+            v-if="isSelectedMaterialUnfinalized && selectedMaterial"
+            class="hud-material-warn"
+            title="当前选用的材料档案为未定版状态，界面与导出 DXF 文件将自动携带「材料未定版」标记"
+          >
+            ⚠ 材料未定版 · {{ selectedMaterial.name }}
           </div>
 
           <!-- Top-left guidance & quality alert banner -->
@@ -2228,6 +2786,11 @@ onBeforeUnmount(() => {
             <label class="legend-item">
               <input v-model="editNodesMode" type="checkbox" />
               <span>拖动节点</span>
+            </label>
+            <label v-if="layerPlan" class="legend-item">
+              <input v-model="showLayerPreview" type="checkbox" />
+              <span class="swatch swatch-layer"></span>
+              <span>分层轮廓 ({{ activeLayerSlice?.layer_code ?? "L1" }})</span>
             </label>
           </div>
 
@@ -2931,13 +3494,219 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- Step 5: DXF Export (mm, CUT / MARK / DIM) -->
+      <!-- Step 5: Layered Liner Design (mm) -->
+      <section class="panel">
+        <div class="panel-header">
+          <h3>5. 分层内衬方案（mm）</h3>
+          <div class="panel-pills">
+            <span v-if="isSelectedMaterialUnfinalized" class="pill-unfinalized">材料未定版</span>
+            <span v-if="generatingLayers" class="pill-neutral">计算中…</span>
+            <span v-else-if="layerPlan" class="pill-ok">{{ layerPlan.layer_count }} 层</span>
+            <span v-else class="pill-neutral">未生成</span>
+          </div>
+        </div>
+
+        <div class="layer-form-field">
+          <label class="field-label" for="layer-material-select">选用材料档案</label>
+          <select
+            id="layer-material-select"
+            class="select-input"
+            :value="selectedMaterial?.id ?? ''"
+            :disabled="materials.length === 0 || generatingLayers"
+            @change="handleMaterialChange"
+          >
+            <option
+              v-for="mat in materials"
+              :key="mat.id"
+              :value="mat.id"
+              :disabled="mat.status === 'retired'"
+            >
+              {{ mat.name }} [{{ MATERIAL_TYPE_LABELS[mat.material_type] }} ·
+              {{ MATERIAL_STATUS_LABELS[mat.status] }}] ({{ mat.thickness_specs_mm.join("/") }}mm)
+            </option>
+          </select>
+        </div>
+
+        <div v-if="isSelectedMaterialUnfinalized && selectedMaterial" class="unfinalized-banner">
+          <strong>【材料未定版】</strong>
+          当前选用「{{ selectedMaterial.name }}」（未定版占位档案），界面与导出 DXF 文件均将自动附带「材料未定版」标记。
+        </div>
+
+        <div class="spacing-grid">
+          <div class="spacing-field">
+            <label class="field-label" for="artifact-height-mm">器物高度</label>
+            <div class="unit-input unit-input-sm">
+              <input
+                id="artifact-height-mm"
+                v-model.number="artifactHeightMm"
+                type="number"
+                min="1"
+                max="5000"
+                step="1"
+                :disabled="generatingLayers"
+                @change="scheduleAutoSave"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </div>
+
+          <div class="spacing-field">
+            <label class="field-label" for="sheet-thickness-mm">材料板厚</label>
+            <div class="unit-input unit-input-sm">
+              <input
+                id="sheet-thickness-mm"
+                v-model.number="sheetThicknessMm"
+                type="number"
+                min="1"
+                max="500"
+                step="1"
+                :disabled="generatingLayers"
+                @change="scheduleAutoSave"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="chip-row">
+          <button
+            v-for="specMm in availableThicknessSpecsMm"
+            :key="`thick-${specMm}`"
+            type="button"
+            class="chip-btn"
+            :class="{ active: Math.abs(sheetThicknessMm - specMm) < 1e-6 }"
+            :disabled="generatingLayers"
+            @click="selectSheetThicknessSpec(specMm)"
+          >
+            {{ specMm }} mm
+          </button>
+        </div>
+
+        <p v-if="predictedLayerSummary.valid" class="hint-line">
+          自动算层：<strong>{{ artifactHeightMm }} mm ÷ {{ sheetThicknessMm }} mm = {{ predictedLayerSummary.layerCount }} 层</strong>
+          （总内衬高 {{ predictedLayerSummary.totalHeightMm.toFixed(1) }} mm，余量
+          +{{ predictedLayerSummary.excessMm.toFixed(1) }} mm）
+        </p>
+
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn btn-primary btn-grow"
+            :disabled="!canGenerateLayers"
+            @click="runGenerateLayerPlan({ preserveOverrides: false })"
+          >
+            {{ generatingLayers ? "正在生成分层…" : layerPlan ? "重新生成分层方案" : "生成分层方案" }}
+          </button>
+          <button
+            v-if="layerPlan"
+            type="button"
+            class="btn btn-subtle"
+            :disabled="!canGenerateLayers"
+            title="将所有层恢复为 100% 缩放与当前全局外扩间隙"
+            @click="resetLayersToDefaultOffset"
+          >
+            重置各层
+          </button>
+        </div>
+
+        <div v-if="isLayerPlanStale" class="quality-alert quality-alert-warn">
+          <span>取型基准轮廓已更新，建议点击同步更新各层几何。</span>
+          <button
+            type="button"
+            class="btn btn-xs btn-primary"
+            :disabled="!canGenerateLayers"
+            @click="runGenerateLayerPlan({ preserveOverrides: true })"
+          >
+            同步最新取型轮廓（保留逐层参数）
+          </button>
+        </div>
+
+        <div v-if="layerError" class="alert-err">
+          分层计算失败：{{ layerError }}
+        </div>
+
+        <!-- Per-layer editable table -->
+        <div v-if="layerPlan && layerPlan.layers.length > 0" class="layer-table-box">
+          <div class="layer-table-header">
+            <span>分层表（点击某层可在画布高亮预览）</span>
+            <span class="layer-table-sub">默认同外扩轮廓，可逐层改缩放与间隙</span>
+          </div>
+
+          <div class="layer-rows">
+            <div
+              v-for="layer in layerPlan.layers"
+              :key="layer.layer_index"
+              class="layer-row-card"
+              :class="{ 'is-active': activeLayerSlice?.layer_index === layer.layer_index }"
+              @click="selectedLayerIndex = layer.layer_index"
+            >
+              <div class="layer-row-top">
+                <div class="layer-row-id">
+                  <span class="layer-code-badge">{{ layer.layer_code }}</span>
+                  <span class="layer-z-range">
+                    Z {{ layer.z_start_mm.toFixed(0) }}–{{ layer.z_end_mm.toFixed(0) }} mm（厚
+                    {{ layer.thickness_mm.toFixed(0) }} mm）
+                  </span>
+                </div>
+                <span class="layer-dims-pill">
+                  {{ layer.bbox_mm.width_mm.toFixed(2) }} × {{ layer.bbox_mm.height_mm.toFixed(2) }} mm
+                </span>
+              </div>
+
+              <div class="layer-row-controls" @click.stop>
+                <label class="layer-mini-field">
+                  <span>缩放</span>
+                  <div class="mini-unit-box">
+                    <input
+                      v-if="layerDraftValues[layer.layer_index]"
+                      v-model.number="layerDraftValues[layer.layer_index].scalePct"
+                      type="number"
+                      min="10"
+                      max="300"
+                      step="1"
+                      :disabled="generatingLayers"
+                      @input="onLayerParamInput(layer.layer_index)"
+                      @blur="onLayerParamCommit(layer.layer_index)"
+                      @keydown.enter="onLayerParamCommit(layer.layer_index)"
+                    />
+                    <span>%</span>
+                  </div>
+                </label>
+
+                <label class="layer-mini-field">
+                  <span>间隙</span>
+                  <div class="mini-unit-box">
+                    <input
+                      v-if="layerDraftValues[layer.layer_index]"
+                      v-model.number="layerDraftValues[layer.layer_index].offsetMm"
+                      type="number"
+                      min="0"
+                      max="200"
+                      step="0.5"
+                      :disabled="generatingLayers"
+                      @input="onLayerParamInput(layer.layer_index)"
+                      @blur="onLayerParamCommit(layer.layer_index)"
+                      @keydown.enter="onLayerParamCommit(layer.layer_index)"
+                    />
+                    <span>mm</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 6: DXF Export (mm, CUT / MARK / DIM + Layered Export + 0.1mm Decimation) -->
       <section ref="exportPanelRef" class="panel">
         <div class="panel-header">
-          <h3>5. 导出 DXF（mm）</h3>
-          <span v-if="lastExportResult && isExportStale" class="pill-warn">参数已变更</span>
-          <span v-else-if="lastExportResult" class="pill-ok">已导出</span>
-          <span v-else class="pill-neutral">待导出</span>
+          <h3>6. 导出 DXF（mm）</h3>
+          <div class="panel-pills">
+            <span v-if="isSelectedMaterialUnfinalized" class="pill-unfinalized">材料未定版</span>
+            <span v-if="lastExportResult && isExportStale" class="pill-warn">参数已变更</span>
+            <span v-else-if="lastLayeredExportResult || lastExportResult" class="pill-ok">已导出</span>
+            <span v-else class="pill-neutral">待导出</span>
+          </div>
         </div>
 
         <div class="field-row">
@@ -2953,34 +3722,184 @@ onBeforeUnmount(() => {
         </div>
 
         <p class="hint-line">
-          固定图层：<strong>CUT</strong>（闭合切割多段线）· <strong>MARK</strong>（中心十字、任务编号与参数）·
-          <strong>DIM</strong>（包围盒 mm 标注）。
+          CUT 轮廓导出自动抽稀：弦高误差 <strong>≤ {{ DXF_CHORD_TOLERANCE_MM }} mm</strong>，尺寸误差
+          <strong>≤ {{ DXF_CHORD_TOLERANCE_MM }} mm</strong>，每层均带层号标记。
         </p>
 
-        <p v-if="contourResult" class="hint-line">
-          导出目标：{{
-            contourResult.offset_contour
-              ? `外扩轮廓（+${contourResult.offset_mm.toFixed(2)} mm）`
-              : "原始拟合轮廓（间隙 +0.00 mm）"
-          }}
-        </p>
+        <!-- Layered DXF export mode selector when layer plan is ready -->
+        <template v-if="layerPlan && layerPlan.layers.length > 0">
+          <div class="segmented segmented-2" role="group" aria-label="分层 DXF 导出方式">
+            <button
+              type="button"
+              :class="['seg-btn', { active: layerExportMode === 'multi_layer' }]"
+              :disabled="exportingDxf"
+              @click="layerExportMode = 'multi_layer'"
+            >
+              一文件多图层
+            </button>
+            <button
+              type="button"
+              :class="['seg-btn', { active: layerExportMode === 'per_file' }]"
+              :disabled="exportingDxf"
+              @click="layerExportMode = 'per_file'"
+            >
+              一层一个文件
+            </button>
+          </div>
 
-        <button
-          type="button"
-          class="btn btn-full btn-primary"
-          :disabled="!canExportDxf"
-          @click="handleExportDxf"
-        >
-          {{ exportingDxf ? "正在生成 DXF…" : "导出 DXF 文件…" }}
-        </button>
+          <p class="hint-line">
+            {{
+              layerExportMode === "multi_layer"
+                ? `生成 1 个 DXF 文件，含 L1_CUT / L1_MARK / L1_DIM … L${layerPlan.layer_count}_CUT 等独立图层。`
+                : `选择导出目录，自动生成 ${layerPlan.layer_count} 个 DXF 文件（*_L1.dxf … *_L${layerPlan.layer_count}.dxf）。`
+            }}
+          </p>
+
+          <button
+            type="button"
+            class="btn btn-full btn-primary"
+            :disabled="!canExportLayeredDxf"
+            @click="handleExportLayeredDxf"
+          >
+            {{
+              exportingDxf
+                ? "正在导出分层 DXF…"
+                : layerExportMode === "multi_layer"
+                  ? `导出分层 DXF（一文件 ${layerPlan.layer_count} 图层）…`
+                  : `导出分层 DXF（${layerPlan.layer_count} 个独立文件）…`
+            }}
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-full btn-subtle"
+            :disabled="!canExportDxf"
+            @click="handleExportDxf"
+          >
+            仅导出单层取型轮廓 DXF…
+          </button>
+        </template>
+
+        <template v-else>
+          <p v-if="contourResult" class="hint-line">
+            导出目标：{{
+              contourResult.offset_contour
+                ? `外扩轮廓（+${contourResult.offset_mm.toFixed(2)} mm）`
+                : "原始拟合轮廓（间隙 +0.00 mm）"
+            }}
+          </p>
+
+          <button
+            type="button"
+            class="btn btn-full btn-primary"
+            :disabled="!canExportDxf"
+            @click="handleExportDxf"
+          >
+            {{ exportingDxf ? "正在生成 DXF…" : "导出 DXF 文件…" }}
+          </button>
+        </template>
 
         <div v-if="exportError" class="alert-err">
           DXF 导出失败：{{ exportError }}
         </div>
 
+        <!-- Layered DXF export summary card -->
+        <div v-if="lastLayeredExportResult" class="export-result-card">
+          <div class="export-result-header">
+            <div class="export-title-wrap">
+              <span class="export-result-title">
+                分层 DXF 已导出（{{
+                  lastLayeredExportResult.export_mode === "per_file"
+                    ? `${lastLayeredExportResult.output_files.length} 个文件`
+                    : "一文件多图层"
+                }}）
+              </span>
+              <span
+                v-if="lastLayeredExportResult.material_unfinalized"
+                class="pill-unfinalized"
+              >
+                材料未定版
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              @click="copyLayeredExportPath"
+            >
+              {{ copiedExportPath ? "已复制" : "复制路径" }}
+            </button>
+          </div>
+
+          <div class="export-path-box" :title="lastLayeredExportResult.primary_path">
+            <div
+              v-for="filePath in lastLayeredExportResult.output_files"
+              :key="filePath"
+            >
+              {{ filePath }}
+            </div>
+          </div>
+
+          <div class="kv-grid metric-kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">抽稀前后顶点数（合计）</span>
+              <span class="kv-val kv-strong">
+                {{ lastLayeredExportResult.total_raw_vertex_count }} →
+                {{ lastLayeredExportResult.total_decimated_vertex_count }}
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">抽稀最大弦高 / 尺寸误差</span>
+              <span class="kv-val text-ok">
+                {{ lastLayeredExportResult.max_chord_error_mm.toFixed(4) }} /
+                {{ lastLayeredExportResult.max_bbox_error_mm.toFixed(4) }} mm
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">材料 / 状态</span>
+              <span class="kv-val kv-strong">
+                {{ lastLayeredExportResult.material_name }}
+                {{ lastLayeredExportResult.material_unfinalized ? "（材料未定版）" : "" }}
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">高度 / 板厚 / 层数</span>
+              <span class="kv-val">
+                {{ lastLayeredExportResult.artifact_height_mm }} /
+                {{ lastLayeredExportResult.sheet_thickness_mm }} mm ·
+                {{ lastLayeredExportResult.layer_count }} 层
+              </span>
+            </div>
+          </div>
+
+          <div class="layered-summary-list">
+            <div
+              v-for="item in lastLayeredExportResult.layers"
+              :key="`exp-layer-${item.layer_index}`"
+              class="layered-summary-row"
+            >
+              <span class="layer-code-badge">{{ item.layer_code }}</span>
+              <span class="layered-summary-dims">
+                {{ item.bbox_mm.width_mm.toFixed(2) }} × {{ item.bbox_mm.height_mm.toFixed(2) }} mm
+              </span>
+              <span class="layered-summary-meta">
+                +{{ item.offset_mm.toFixed(1) }}mm · {{ (item.scale_ratio * 100).toFixed(0) }}%
+              </span>
+              <span class="layered-summary-verts">
+                {{ item.raw_vertex_count }}→{{ item.decimated_vertex_count }}点
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Single-contour DXF export summary card -->
         <div v-if="lastExportResult" class="export-result-card">
           <div class="export-result-header">
-            <span class="export-result-title">最近导出结果</span>
+            <div class="export-title-wrap">
+              <span class="export-result-title">单层 DXF 导出结果</span>
+              <span v-if="lastExportResult.material_unfinalized" class="pill-unfinalized">
+                材料未定版
+              </span>
+            </div>
             <button
               type="button"
               class="btn btn-xs btn-subtle"
@@ -3009,17 +3928,24 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="kv-item">
-              <span class="kv-label">轮廓周长</span>
-              <span class="kv-val">{{ lastExportResult.perimeter_mm.toFixed(2) }} mm</span>
+              <span class="kv-label">抽稀前后顶点数</span>
+              <span class="kv-val kv-strong">
+                {{ lastExportResult.raw_vertex_count }} →
+                {{ lastExportResult.decimated_vertex_count }}
+              </span>
             </div>
             <div class="kv-item">
-              <span class="kv-label">轮廓面积</span>
-              <span class="kv-val">{{ lastExportResult.area_mm2.toFixed(2) }} mm²</span>
+              <span class="kv-label">弦高 / 尺寸误差</span>
+              <span class="kv-val text-ok">
+                {{ lastExportResult.max_chord_error_mm.toFixed(4) }} /
+                {{ lastExportResult.bbox_error_mm.toFixed(4) }} mm
+              </span>
             </div>
             <div class="kv-item">
-              <span class="kv-label">闭合多段线</span>
+              <span class="kv-label">轮廓周长 / 面积</span>
               <span class="kv-val">
-                {{ lastExportResult.vertex_count }} 顶点（{{ lastExportResult.layers.join(" / ") }}）
+                {{ lastExportResult.perimeter_mm.toFixed(2) }} mm ·
+                {{ lastExportResult.area_mm2.toFixed(2) }} mm²
               </span>
             </div>
             <div class="kv-item">
@@ -4048,5 +4974,246 @@ onBeforeUnmount(() => {
 .pill-mode-manual {
   background: #fef3c7;
   color: #92400e;
+}
+
+.panel-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pill-unfinalized {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+  white-space: nowrap;
+}
+
+.unfinalized-banner {
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.hud-material-warn {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 6;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(146, 64, 14, 0.94);
+  color: #fef3c7;
+  border: 1px solid #f59e0b;
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+
+.dim-pill-layer {
+  background: rgba(109, 40, 217, 0.93);
+  color: #ffffff;
+}
+
+.swatch-layer {
+  background: #7c3aed;
+}
+
+.layer-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.select-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.btn-grow {
+  flex: 1;
+}
+
+.layer-table-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.layer-table-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.layer-table-sub {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.layer-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.layer-row-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.layer-row-card:hover {
+  border-color: #a78bfa;
+}
+
+.layer-row-card.is-active {
+  border-color: #7c3aed;
+  background: #f5f3ff;
+}
+
+.layer-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.layer-row-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.layer-code-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #7c3aed;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.layer-z-range {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.layer-dims-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: #5b21b6;
+  font-variant-numeric: tabular-nums;
+}
+
+.layer-row-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.layer-mini-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.mini-unit-box {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-surface);
+}
+
+.mini-unit-box input {
+  width: 56px;
+  border: 0;
+  outline: none;
+  font-size: 11.5px;
+  text-align: right;
+  color: var(--text-primary);
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+}
+
+.export-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.layered-summary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid #d1fae5;
+}
+
+.layered-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.layered-summary-dims {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.layered-summary-meta {
+  color: var(--text-secondary);
+}
+
+.layered-summary-verts {
+  color: var(--ok);
+  font-weight: 600;
 }
 </style>

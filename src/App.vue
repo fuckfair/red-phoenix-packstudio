@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import CaptureWorkspace from "./components/CaptureWorkspace.vue";
+import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
 import {
   fetchDatabaseStatus,
   fetchSidecarVersion,
@@ -33,8 +34,8 @@ const tabs: TabItem[] = [
   {
     key: "materials",
     label: "材料库",
-    emptyTitle: "暂无材料库条目",
-    emptyDescription: "EPE 内衬与包装材料规格（单位：mm）将在后续切片接入。",
+    emptyTitle: "材料档案库",
+    emptyDescription: "维护表面/缓冲/阻隔/箱体材料档案、板厚规格（mm）、检测报告及定版状态。",
   },
 ];
 
@@ -138,11 +139,15 @@ onMounted(() => {
 
     <main
       class="workspace"
-      :class="{ 'workspace-capture': activeTab === 'capture' }"
+      :class="{ 'workspace-capture': activeTab === 'capture' || activeTab === 'materials' }"
       role="tabpanel"
     >
       <CaptureWorkspace
         v-if="activeTab === 'capture'"
+        @db-updated="loadDatabaseStatus"
+      />
+      <MaterialsWorkspace
+        v-else-if="activeTab === 'materials'"
         @db-updated="loadDatabaseStatus"
       />
       <section v-else class="empty-card">

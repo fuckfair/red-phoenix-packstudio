@@ -1,7 +1,10 @@
 mod db;
 mod sidecar;
 
-use db::{CaptureProject, DatabaseState, DatabaseStatus, SaveCaptureProjectInput};
+use db::{
+    CaptureProject, DatabaseState, DatabaseStatus, MaterialInput, MaterialProfile,
+    SaveCaptureProjectInput,
+};
 use serde::Serialize;
 use serde_json::Value;
 use sidecar::{resolve_sidecar_dir, SidecarManager, SidecarVersionInfo};
@@ -490,6 +493,83 @@ async fn pick_dxf_save_path(
 }
 
 #[tauri::command]
+fn list_materials(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<MaterialProfile>, String> {
+    database.list_materials()
+}
+
+#[tauri::command]
+fn create_material(
+    input: MaterialInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<MaterialProfile, String> {
+    database.create_material(&input)
+}
+
+#[tauri::command]
+fn update_material(
+    id: i64,
+    input: MaterialInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<MaterialProfile, String> {
+    database.update_material(id, &input)
+}
+
+#[tauri::command]
+fn delete_material(
+    id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    database.delete_material(id)
+}
+
+#[tauri::command]
+fn generate_layer_plan(
+    base_polyline_mm: Vec<[f64; 2]>,
+    artifact_height_mm: f64,
+    sheet_thickness_mm: f64,
+    default_offset_mm: f64,
+    tolerance_mm: f64,
+    layer_overrides: Option<Value>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.generate_layer_plan(
+        &base_polyline_mm,
+        artifact_height_mm,
+        sheet_thickness_mm,
+        default_offset_mm,
+        tolerance_mm,
+        layer_overrides.as_ref(),
+    )
+}
+
+#[tauri::command]
+async fn pick_dxf_export_directory(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("选择分层 DXF 导出目录（一层一个文件）")
+        .set_can_create_directories(true)
+        .blocking_pick_folder();
+
+    match selected {
+        None => Ok(None),
+        Some(dir_path) => {
+            let path = dir_path
+                .into_path()
+                .map_err(|err| format!("所选目录不是有效的本地路径: {err}"))?;
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn export_capture_dxf(
     output_path: String,
     polyline_mm: Vec<[f64; 2]>,
@@ -497,6 +577,9 @@ fn export_capture_dxf(
     task_code: String,
     offset_mm: f64,
     tolerance_mm: f64,
+    chord_tolerance_mm: Option<f64>,
+    material_name: Option<String>,
+    material_status: Option<String>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     sidecar.export_dxf(
@@ -506,6 +589,42 @@ fn export_capture_dxf(
         &task_code,
         offset_mm,
         tolerance_mm,
+        chord_tolerance_mm,
+        material_name.as_deref(),
+        material_status.as_deref(),
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn export_layered_dxf(
+    output_path: String,
+    export_mode: String,
+    layers: Value,
+    project_name: String,
+    task_code: String,
+    artifact_height_mm: f64,
+    sheet_thickness_mm: f64,
+    tolerance_mm: f64,
+    chord_tolerance_mm: Option<f64>,
+    material_name: String,
+    material_status: String,
+    filename_prefix: Option<String>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.export_layered_dxf(
+        &output_path,
+        &export_mode,
+        &layers,
+        &project_name,
+        &task_code,
+        artifact_height_mm,
+        sheet_thickness_mm,
+        tolerance_mm,
+        chord_tolerance_mm,
+        &material_name,
+        &material_status,
+        filename_prefix.as_deref(),
     )
 }
 
@@ -628,7 +747,14 @@ pub fn run() {
             extract_capture_contour,
             refit_capture_manual_contour,
             pick_dxf_save_path,
-            export_capture_dxf
+            pick_dxf_export_directory,
+            export_capture_dxf,
+            list_materials,
+            create_material,
+            update_material,
+            delete_material,
+            generate_layer_plan,
+            export_layered_dxf
         ])
         .build(tauri::generate_context!())
         .expect("error while building PackStudio Tauri application");

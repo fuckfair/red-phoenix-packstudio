@@ -25,7 +25,12 @@ from .contour import (
     process_photo_contour,
     refit_manual_contour,
 )
-from .dxf_export import export_contour_dxf
+from .dxf_export import (
+    DEFAULT_DXF_CHORD_TOLERANCE_MM,
+    export_contour_dxf,
+    export_layered_dxf,
+)
+from .layers import generate_layer_plan
 
 
 def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
@@ -140,6 +145,10 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             params = _require_params(request)
             raw_exported_at = params.get("exported_at")
             exported_at = str(raw_exported_at) if raw_exported_at is not None else None
+            raw_material_name = params.get("material_name")
+            material_name = str(raw_material_name) if raw_material_name is not None else None
+            raw_material_status = params.get("material_status")
+            material_status = str(raw_material_status) if raw_material_status is not None else None
             result = export_contour_dxf(
                 output_path=str(params["output_path"]),
                 polyline_mm=params["polyline_mm"],
@@ -147,6 +156,48 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 task_code=str(params.get("task_code", "")),
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                exported_at=exported_at,
+                chord_tolerance_mm=float(
+                    params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
+                ),
+                material_name=material_name,
+                material_status=material_status,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "generate_layer_plan":
+            params = _require_params(request)
+            result = generate_layer_plan(
+                base_polyline_mm=params["base_polyline_mm"],
+                artifact_height_mm=float(params["artifact_height_mm"]),
+                sheet_thickness_mm=float(params["sheet_thickness_mm"]),
+                default_offset_mm=float(params.get("default_offset_mm", 0.0)),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                layer_overrides=params.get("layer_overrides"),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "export_layered_dxf":
+            params = _require_params(request)
+            raw_exported_at = params.get("exported_at")
+            exported_at = str(raw_exported_at) if raw_exported_at is not None else None
+            raw_prefix = params.get("filename_prefix")
+            filename_prefix = str(raw_prefix) if raw_prefix is not None else None
+            result = export_layered_dxf(
+                output_path=str(params["output_path"]),
+                export_mode=str(params.get("export_mode", "multi_layer")),
+                layers=params["layers"],
+                project_name=str(params.get("project_name", "")),
+                task_code=str(params.get("task_code", "")),
+                artifact_height_mm=float(params["artifact_height_mm"]),
+                sheet_thickness_mm=float(params["sheet_thickness_mm"]),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                chord_tolerance_mm=float(
+                    params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
+                ),
+                material_name=str(params.get("material_name", "EPE-DEFAULT")),
+                material_status=str(params.get("material_status", "draft")),
+                filename_prefix=filename_prefix,
                 exported_at=exported_at,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)

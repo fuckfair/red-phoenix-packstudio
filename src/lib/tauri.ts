@@ -19,6 +19,126 @@ export interface DatabaseStatus {
 export type ForegroundMode = "auto" | "dark" | "light";
 export type CalibrationMode = "auto" | "manual";
 export type BoardPreset = "A4" | "A3" | "custom";
+export type MaterialType = "surface" | "cushion" | "barrier" | "case";
+export type MaterialStatus = "active" | "draft" | "retired";
+export type LayerExportMode = "multi_layer" | "per_file";
+
+export interface MaterialProfile {
+  id: number;
+  name: string;
+  material_type: MaterialType;
+  grade: string;
+  supplier: string;
+  density_kg_m3: number | null;
+  thickness_specs_mm: number[];
+  ph_value: number | null;
+  test_report_no: string;
+  test_report_valid_until: string;
+  status: MaterialStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MaterialInput {
+  name: string;
+  material_type: MaterialType;
+  grade: string;
+  supplier: string;
+  density_kg_m3: number | null;
+  thickness_specs_mm: number[];
+  ph_value: number | null;
+  test_report_no: string;
+  test_report_valid_until: string;
+  status: MaterialStatus;
+}
+
+export interface LayerOverrideInput {
+  layer_index: number;
+  scale_ratio: number;
+  offset_mm: number;
+}
+
+export interface LayerSliceMm {
+  layer_index: number;
+  layer_code: string;
+  z_start_mm: number;
+  z_end_mm: number;
+  thickness_mm: number;
+  scale_ratio: number;
+  offset_mm: number;
+  bbox_mm: BoundingBoxMm;
+  area_mm2: number;
+  perimeter_mm: number;
+  raw_vertex_count: number;
+  polyline_mm: [number, number][];
+  bezier_segments_mm: BezierSegmentMm[];
+}
+
+export interface LayerPlanResult {
+  unit: "mm";
+  artifact_height_mm: number;
+  sheet_thickness_mm: number;
+  layer_count: number;
+  total_liner_height_mm: number;
+  height_excess_mm: number;
+  default_offset_mm: number;
+  tolerance_mm: number;
+  layers: LayerSliceMm[];
+}
+
+export interface StoredLayerDesign {
+  artifact_height_mm: number;
+  material_id: number | null;
+  sheet_thickness_mm: number;
+  export_mode: LayerExportMode;
+  plan: LayerPlanResult | null;
+}
+
+export interface LayeredDxfLayerSummary {
+  layer_index: number;
+  layer_code: string;
+  cut_layer: string;
+  mark_layer: string;
+  dim_layer: string;
+  file_path: string;
+  z_start_mm: number;
+  z_end_mm: number;
+  thickness_mm: number;
+  scale_ratio: number;
+  offset_mm: number;
+  bbox_mm: BoundingBoxMm;
+  area_mm2: number;
+  perimeter_mm: number;
+  raw_vertex_count: number;
+  decimated_vertex_count: number;
+  max_chord_error_mm: number;
+  bbox_error_mm: number;
+  is_closed: boolean;
+}
+
+export interface LayeredDxfExportResult {
+  export_mode: LayerExportMode;
+  unit: "mm";
+  dxf_version: string;
+  primary_path: string;
+  output_files: string[];
+  dxf_layers?: string[];
+  project_name: string;
+  task_code: string;
+  exported_at: string;
+  artifact_height_mm: number;
+  sheet_thickness_mm: number;
+  layer_count: number;
+  material_name: string;
+  material_status: string;
+  material_unfinalized: boolean;
+  chord_tolerance_mm: number;
+  total_raw_vertex_count: number;
+  total_decimated_vertex_count: number;
+  max_chord_error_mm: number;
+  max_bbox_error_mm: number;
+  layers: LayeredDxfLayerSummary[];
+}
 
 export interface DetectedArucoMarker {
   id: number;
@@ -147,6 +267,7 @@ export interface CaptureProject {
   rectified_width_px: number | null;
   rectified_height_px: number | null;
   calibration_params_json: string | null;
+  layer_design_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -175,6 +296,7 @@ export interface SaveCaptureProjectInput {
   marker_center_dx_mm: number;
   marker_center_dy_mm: number;
   calibration_params_json: string | null;
+  layer_design_json: string | null;
 }
 
 export interface ImageInspectResult {
@@ -263,7 +385,16 @@ export interface DxfExportResult {
   exported_at: string;
   offset_mm: number;
   tolerance_mm: number;
+  chord_tolerance_mm: number;
+  raw_vertex_count: number;
+  decimated_vertex_count: number;
   vertex_count: number;
+  max_chord_error_mm: number;
+  bbox_error_mm: number;
+  material_name: string | null;
+  material_status: string | null;
+  material_unfinalized: boolean;
+  layer_code: string | null;
   is_closed: boolean;
   bbox_mm: BoundingBoxMm;
   center_mm: [number, number];
@@ -415,6 +546,10 @@ export async function pickDxfSavePath(defaultFilename: string): Promise<string |
   return invoke<string | null>("pick_dxf_save_path", { defaultFilename });
 }
 
+export async function pickDxfExportDirectory(): Promise<string | null> {
+  return invoke<string | null>("pick_dxf_export_directory");
+}
+
 export async function exportCaptureDxf(params: {
   outputPath: string;
   polylineMm: [number, number][];
@@ -422,6 +557,86 @@ export async function exportCaptureDxf(params: {
   taskCode: string;
   offsetMm: number;
   toleranceMm: number;
+  chordToleranceMm?: number | null;
+  materialName?: string | null;
+  materialStatus?: string | null;
 }): Promise<DxfExportResult> {
-  return invoke<DxfExportResult>("export_capture_dxf", params);
+  return invoke<DxfExportResult>("export_capture_dxf", {
+    outputPath: params.outputPath,
+    polylineMm: params.polylineMm,
+    projectName: params.projectName,
+    taskCode: params.taskCode,
+    offsetMm: params.offsetMm,
+    toleranceMm: params.toleranceMm,
+    chordToleranceMm: params.chordToleranceMm ?? null,
+    materialName: params.materialName ?? null,
+    materialStatus: params.materialStatus ?? null,
+  });
+}
+
+export async function listMaterials(): Promise<MaterialProfile[]> {
+  return invoke<MaterialProfile[]>("list_materials");
+}
+
+export async function createMaterial(input: MaterialInput): Promise<MaterialProfile> {
+  return invoke<MaterialProfile>("create_material", { input });
+}
+
+export async function updateMaterial(
+  id: number,
+  input: MaterialInput
+): Promise<MaterialProfile> {
+  return invoke<MaterialProfile>("update_material", { id, input });
+}
+
+export async function deleteMaterial(id: number): Promise<void> {
+  return invoke<void>("delete_material", { id });
+}
+
+export async function generateLayerPlan(params: {
+  basePolylineMm: [number, number][];
+  artifactHeightMm: number;
+  sheetThicknessMm: number;
+  defaultOffsetMm: number;
+  toleranceMm: number;
+  layerOverrides?: LayerOverrideInput[] | null;
+}): Promise<LayerPlanResult> {
+  return invoke<LayerPlanResult>("generate_layer_plan", {
+    basePolylineMm: params.basePolylineMm,
+    artifactHeightMm: params.artifactHeightMm,
+    sheetThicknessMm: params.sheetThicknessMm,
+    defaultOffsetMm: params.defaultOffsetMm,
+    toleranceMm: params.toleranceMm,
+    layerOverrides: params.layerOverrides ?? null,
+  });
+}
+
+export async function exportLayeredDxf(params: {
+  outputPath: string;
+  exportMode: LayerExportMode;
+  layers: LayerSliceMm[];
+  projectName: string;
+  taskCode: string;
+  artifactHeightMm: number;
+  sheetThicknessMm: number;
+  toleranceMm: number;
+  chordToleranceMm?: number | null;
+  materialName: string;
+  materialStatus: string;
+  filenamePrefix?: string | null;
+}): Promise<LayeredDxfExportResult> {
+  return invoke<LayeredDxfExportResult>("export_layered_dxf", {
+    outputPath: params.outputPath,
+    exportMode: params.exportMode,
+    layers: params.layers,
+    projectName: params.projectName,
+    taskCode: params.taskCode,
+    artifactHeightMm: params.artifactHeightMm,
+    sheetThicknessMm: params.sheetThicknessMm,
+    toleranceMm: params.toleranceMm,
+    chordToleranceMm: params.chordToleranceMm ?? null,
+    materialName: params.materialName,
+    materialStatus: params.materialStatus,
+    filenamePrefix: params.filenamePrefix ?? null,
+  });
 }
