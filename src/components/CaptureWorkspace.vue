@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import ResizableRightPane from "./ResizableRightPane.vue";
 import {
   autoCalibrateCapturePhoto,
   calibrateCaptureScale,
@@ -7,16 +8,23 @@ import {
   deleteCaptureProject,
   exportCaptureDxf,
   exportLayeredDxf,
+  exportNestedDxf,
+  exportOutsourcePackage,
   extractCaptureContour,
   generateCalibrationBoardPdf,
+  generateJobSheetPdf,
   generateLayerPlan,
   importCapturePhoto,
   inspectCapturePhoto,
   listCaptureProjects,
+  listEquipment,
   listMaterials,
+  nestLayers,
   pickCalibrationBoardPdfPath,
   pickDxfExportDirectory,
   pickDxfSavePath,
+  pickJobSheetPdfPath,
+  pickOutsourceZipPath,
   readCapturePhotoObjectUrl,
   refitCaptureManualContour,
   saveCaptureProject,
@@ -27,8 +35,13 @@ import {
   type CaptureProject,
   type ContourExtractionResult,
   type DxfExportResult,
+  type EquipmentOutputFormat,
+  type EquipmentProfile,
+  type EquipmentStatus,
+  type EquipmentType,
   type FittedContourMm,
   type ForegroundMode,
+  type JobSheetPdfResult,
   type LayerExportMode,
   type LayerOverrideInput,
   type LayerPlanResult,
@@ -37,10 +50,16 @@ import {
   type MaterialProfile,
   type MaterialStatus,
   type MaterialType,
+  type NestedDxfExportResult,
+  type NestedPartMm,
+  type NestedSheetMm,
+  type NestingResult,
+  type OutsourcePackageResult,
   type PhotoQualityIssue,
   type PhotoQualityReport,
   type StoredCalibrationParams,
   type StoredLayerDesign,
+  type StoredNestingDesign,
 } from "../lib/tauri";
 
 const PREVIEW_MAX_DIM_PX = 1200;
@@ -62,6 +81,34 @@ const MATERIAL_STATUS_LABELS: Record<MaterialStatus, string> = {
   draft: "未定版",
   retired: "停用",
 };
+
+const EQUIPMENT_TYPE_LABELS: Record<EquipmentType, string> = {
+  oscillating_knife: "振动刀",
+  cnc_mill: "数控铣",
+  laser: "激光",
+  outsource: "外协",
+};
+
+const EQUIPMENT_OUTPUT_LABELS: Record<EquipmentOutputFormat, string> = {
+  dxf: "DXF 输出",
+  outsource_zip: "导出外协包",
+  none: "仅建档案（不生成刀路）",
+};
+
+const EQUIPMENT_STATUS_LABELS: Record<EquipmentStatus, string> = {
+  active: "在用",
+  draft: "占位",
+  retired: "停用",
+};
+
+const NESTING_PART_COLORS = [
+  { fill: "rgba(37, 99, 235, 0.16)", stroke: "#2563eb" },
+  { fill: "rgba(124, 58, 237, 0.16)", stroke: "#7c3aed" },
+  { fill: "rgba(5, 150, 105, 0.16)", stroke: "#059669" },
+  { fill: "rgba(217, 119, 6, 0.16)", stroke: "#d97706" },
+  { fill: "rgba(220, 38, 38, 0.16)", stroke: "#dc2626" },
+  { fill: "rgba(8, 145, 178, 0.16)", stroke: "#0891b2" },
+];
 
 const BOARD_PRESET_SPECS: Record<"A4" | "A3", { dxMm: number; dyMm: number }> = {
   A4: { dxMm: 240, dyMm: 150 },
@@ -149,6 +196,28 @@ const layerError = ref<string | null>(null);
 const layerDraftValues = ref<Record<number, { scalePct: number; offsetMm: number }>>({});
 let layerEditTimer: ReturnType<typeof setTimeout> | null = null;
 let layerPlanBaseSignature = ref<string | null>(null);
+
+// Equipment, sheet nesting, job sheet PDF & outsource ZIP state (all dimensions in mm)
+const equipmentList = ref<EquipmentProfile[]>([]);
+const selectedEquipmentId = ref<number | null>(null);
+const sheetLengthMm = ref<number>(1200);
+const sheetWidthMm = ref<number>(1000);
+const sheetMarginMm = ref<number>(10);
+const sheetPartGapMm = ref<number>(10);
+const allowNestingRotation = ref<boolean>(true);
+const nestingResult = ref<NestingResult | null>(null);
+const activeSheetIndex = ref<number>(1);
+const nestingBusy = ref<boolean>(false);
+const nestingError = ref<string | null>(null);
+
+const exportingNestedDxf = ref<boolean>(false);
+const lastNestedDxfResult = ref<NestedDxfExportResult | null>(null);
+const generatingJobSheet = ref<boolean>(false);
+const jobSheetError = ref<string | null>(null);
+const lastJobSheetResult = ref<JobSheetPdfResult | null>(null);
+const exportingOutsourceZip = ref<boolean>(false);
+const outsourceZipError = ref<string | null>(null);
+const lastOutsourceZipResult = ref<OutsourcePackageResult | null>(null);
 
 // Manual contour node editing state (all coordinates in mm)
 interface NodeHistoryEntry {
@@ -348,6 +417,82 @@ const selectedMaterial = computed<MaterialProfile | null>(() => {
 
 const isSelectedMaterialUnfinalized = computed<boolean>(
   () => selectedMaterial.value?.status === "draft"
+);
+
+const selectedEquipment = computed<EquipmentProfile | null>(() => {
+  if (selectedEquipmentId.value !== null) {
+    const exact = equipmentList.value.find((e) => e.id === selectedEquipmentId.value);
+    if (exact) return exact;
+  }
+  return equipmentList.value[0] ?? null;
+});
+
+const isSelectedMaterialEpe = computed<boolean>(() => {
+  const mat = selectedMaterial.value;
+  if (!mat) return false;
+  const hay = `${mat.name} ${mat.grade} ${mat.supplier}`.toLowerCase();
+  return (
+    hay.includes("epe") ||
+    hay.includes("聚乙烯") ||
+    hay.includes("珍珠棉") ||
+    hay.includes("polyethylene")
+  );
+});
+
+const hasLaserEpeWarning = computed<boolean>(
+  () => selectedEquipment.value?.equipment_type === "laser" && isSelectedMaterialEpe.value
+);
+
+const isSelectedEquipmentCnc = computed<boolean>(
+  () => selectedEquipment.value?.equipment_type === "cnc_mill"
+);
+
+const exceedsEquipmentMaxThickness = computed<boolean>(() => {
+  const eq = selectedEquipment.value;
+  if (!eq) return false;
+  const reqT = Number(sheetThicknessMm.value);
+  return Number.isFinite(reqT) && reqT > eq.max_thickness_mm + 1e-6;
+});
+
+const canRunNesting = computed<boolean>(() =>
+  Boolean(
+    layerPlan.value &&
+      layerPlan.value.layers.length > 0 &&
+      Number(sheetLengthMm.value) > 0 &&
+      Number(sheetWidthMm.value) > 0 &&
+      !nestingBusy.value &&
+      !generatingLayers.value
+  )
+);
+
+const activeNestedSheet = computed<NestedSheetMm | null>(() => {
+  const res = nestingResult.value;
+  if (!res || res.sheets.length === 0) return null;
+  return res.sheets.find((s) => s.sheet_index === activeSheetIndex.value) ?? res.sheets[0];
+});
+
+function nestedPartSvgPoints(part: NestedPartMm, sheetWidth: number): string {
+  // Flip CAD +Y up to SVG +Y down inside sheet [0, sheetLength] x [0, sheetWidth]
+  return part.placed_polyline_mm
+    .map(([x, y]) => `${x.toFixed(2)},${(sheetWidth - y).toFixed(2)}`)
+    .join(" ");
+}
+
+function partColorForLayer(layerIndex: number): { fill: string; stroke: string } {
+  return NESTING_PART_COLORS[(Math.max(1, layerIndex) - 1) % NESTING_PART_COLORS.length];
+}
+
+const canGenerateJobSheet = computed<boolean>(() =>
+  Boolean(contourResult.value && !generatingJobSheet.value && !extracting.value)
+);
+
+const canExportOutsourceZip = computed<boolean>(() =>
+  Boolean(
+    contourResult.value &&
+      !exportingOutsourceZip.value &&
+      !extracting.value &&
+      !isSelectedEquipmentCnc.value
+  )
 );
 
 const availableThicknessSpecsMm = computed<number[]>(() => {
@@ -962,6 +1107,7 @@ async function persistProjectNow(): Promise<void> {
         ? JSON.stringify(calibrationParams.value)
         : null,
       layer_design_json: serializeLayerDesign(),
+      nesting_design_json: serializeNestingDesign(),
     });
     upsertProjectInList(saved);
     saveState.value = "saved";
@@ -1027,6 +1173,250 @@ function serializeLayerDesign(): string | null {
     plan: layerPlan.value,
   };
   return JSON.stringify(payload);
+}
+
+function serializeNestingDesign(): string | null {
+  const payload: StoredNestingDesign = {
+    equipment_id: selectedEquipment.value?.id ?? selectedEquipmentId.value,
+    sheet_length_mm:
+      Number.isFinite(Number(sheetLengthMm.value)) && Number(sheetLengthMm.value) > 0
+        ? Number(sheetLengthMm.value)
+        : 1200,
+    sheet_width_mm:
+      Number.isFinite(Number(sheetWidthMm.value)) && Number(sheetWidthMm.value) > 0
+        ? Number(sheetWidthMm.value)
+        : 1000,
+    margin_mm:
+      Number.isFinite(Number(sheetMarginMm.value)) && Number(sheetMarginMm.value) >= 0
+        ? Number(sheetMarginMm.value)
+        : 10,
+    part_gap_mm:
+      Number.isFinite(Number(sheetPartGapMm.value)) && Number(sheetPartGapMm.value) >= 0
+        ? Number(sheetPartGapMm.value)
+        : 10,
+    allow_rotation: allowNestingRotation.value,
+    result: nestingResult.value,
+  };
+  return JSON.stringify(payload);
+}
+
+function chooseDefaultEquipment(list: EquipmentProfile[]): EquipmentProfile | null {
+  if (list.length === 0) return null;
+  const knife = list.find((e) => e.name === "振动刀-默认");
+  if (knife) return knife;
+  const active = list.find((e) => e.status !== "retired");
+  return active ?? list[0];
+}
+
+async function loadEquipmentCatalog(): Promise<void> {
+  try {
+    const list = await listEquipment();
+    equipmentList.value = list;
+    if (
+      selectedEquipmentId.value === null ||
+      !list.some((e) => e.id === selectedEquipmentId.value)
+    ) {
+      const defEq = chooseDefaultEquipment(list);
+      selectedEquipmentId.value = defEq ? defEq.id : null;
+    }
+  } catch (err) {
+    nestingError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function handleEquipmentChange(event: Event): void {
+  const select = event.target as HTMLSelectElement;
+  const nextId = Number(select.value);
+  selectedEquipmentId.value = Number.isFinite(nextId) ? nextId : null;
+  scheduleAutoSave();
+}
+
+function fillSheetSizeFromEquipment(): void {
+  const eq = selectedEquipment.value;
+  if (!eq) return;
+  sheetLengthMm.value = eq.bed_length_mm;
+  sheetWidthMm.value = eq.bed_width_mm;
+  scheduleAutoSave();
+}
+
+function applySheetPreset(lengthMm: number, widthMm: number): void {
+  sheetLengthMm.value = lengthMm;
+  sheetWidthMm.value = widthMm;
+  scheduleAutoSave();
+}
+
+async function runNestingLayout(): Promise<void> {
+  if (!layerPlan.value || layerPlan.value.layers.length === 0) {
+    nestingError.value = "请先在步骤 5 生成分层方案，再执行整板排版。";
+    return;
+  }
+  const sLen = Number(sheetLengthMm.value);
+  const sWid = Number(sheetWidthMm.value);
+  const margin = Number(sheetMarginMm.value);
+  const gap = Number(sheetPartGapMm.value);
+  if (!Number.isFinite(sLen) || sLen <= 0 || !Number.isFinite(sWid) || sWid <= 0) {
+    nestingError.value = "板材长宽必须为大于 0 的毫米（mm）数值。";
+    return;
+  }
+  if (!Number.isFinite(margin) || margin < 0 || !Number.isFinite(gap) || gap < 0) {
+    nestingError.value = "留边与件间间距必须为非负毫米（mm）数值。";
+    return;
+  }
+
+  nestingBusy.value = true;
+  nestingError.value = null;
+  try {
+    const kerf = selectedEquipment.value?.kerf_mm ?? 0;
+    const res = await nestLayers({
+      layers: layerPlan.value.layers,
+      sheetLengthMm: sLen,
+      sheetWidthMm: sWid,
+      marginMm: margin,
+      partGapMm: gap,
+      kerfMm: kerf,
+      allowRotation: allowNestingRotation.value,
+    });
+    nestingResult.value = res;
+    activeSheetIndex.value = res.sheets[0]?.sheet_index ?? 1;
+    await persistProjectNow();
+  } catch (err) {
+    nestingError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    nestingBusy.value = false;
+  }
+}
+
+async function handleExportNestedDxf(): Promise<void> {
+  if (!nestingResult.value || nestingResult.value.sheets.length === 0 || exportingNestedDxf.value) {
+    return;
+  }
+  if (isSelectedEquipmentCnc.value) {
+    nestingError.value = "数控铣设备当前仅建档案，不生成刀路/排版切割文件。";
+    return;
+  }
+  nestingError.value = null;
+  const effectiveProject = projectName.value.trim() || "未命名取型项目";
+  const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
+  taskCode.value = effectiveTask;
+
+  exportingNestedDxf.value = true;
+  try {
+    let chosenPath: string | null = null;
+    if (nestingResult.value.sheet_count > 1) {
+      chosenPath = await pickDxfExportDirectory();
+    } else {
+      const defName = buildDefaultDxfFilename(effectiveTask, effectiveProject, "_排版");
+      chosenPath = await pickDxfSavePath(defName);
+    }
+    if (!chosenPath) return;
+
+    const res = await exportNestedDxf({
+      outputPath: chosenPath,
+      nestingResult: nestingResult.value,
+      projectName: effectiveProject,
+      taskCode: effectiveTask,
+      materialName: selectedMaterial.value?.name ?? "EPE-DEFAULT",
+      materialStatus: selectedMaterial.value?.status ?? "draft",
+      equipmentName: selectedEquipment.value?.name ?? "",
+      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+    });
+    lastNestedDxfResult.value = res;
+  } catch (err) {
+    nestingError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    exportingNestedDxf.value = false;
+  }
+}
+
+function buildDefaultNamedFile(
+  effectiveTask: string,
+  effectiveProject: string,
+  suffix: string,
+  ext: string
+): string {
+  const safeTask = effectiveTask.replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+  const safeProj = effectiveProject.replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+  const unfinalizedSuffix = isSelectedMaterialUnfinalized.value ? "_材料未定版" : "";
+  const stem = [safeTask, safeProj].filter(Boolean).join("_") || "packstudio_task";
+  return `${stem}${suffix}${unfinalizedSuffix}.${ext}`;
+}
+
+async function handleGenerateJobSheetPdf(): Promise<void> {
+  if (!contourResult.value || generatingJobSheet.value) return;
+  jobSheetError.value = null;
+  const effectiveProject = projectName.value.trim() || "未命名取型项目";
+  const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
+  taskCode.value = effectiveTask;
+
+  generatingJobSheet.value = true;
+  try {
+    const defaultName = buildDefaultNamedFile(effectiveTask, effectiveProject, "_作业单", "pdf");
+    const chosenPath = await pickJobSheetPdfPath(defaultName);
+    if (!chosenPath) return;
+
+    const res = await generateJobSheetPdf({
+      outputPath: chosenPath,
+      projectId: activeProjectId.value,
+      taskCode: effectiveTask,
+      projectName: effectiveProject,
+      contourSummary: contourResult.value,
+      material: selectedMaterial.value,
+      equipment: selectedEquipment.value,
+      layerPlan: layerPlan.value,
+      nestingResult: nestingResult.value,
+      offsetMm: normalizedOffsetMm(),
+      toleranceMm: normalizedToleranceMm(),
+      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+      calibrationMode: calibrationMode.value,
+      pxPerMm: pxPerMm.value,
+    });
+    lastJobSheetResult.value = res;
+  } catch (err) {
+    jobSheetError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    generatingJobSheet.value = false;
+  }
+}
+
+async function handleExportOutsourceZip(): Promise<void> {
+  if (!contourResult.value || exportingOutsourceZip.value) return;
+  if (isSelectedEquipmentCnc.value) {
+    outsourceZipError.value = "数控铣设备仅建档案、不生成刀路，请切换至「外协-默认」或「振动刀-默认」后导出外协包。";
+    return;
+  }
+  outsourceZipError.value = null;
+  const effectiveProject = projectName.value.trim() || "未命名取型项目";
+  const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
+  taskCode.value = effectiveTask;
+
+  exportingOutsourceZip.value = true;
+  try {
+    const defaultName = buildDefaultNamedFile(effectiveTask, effectiveProject, "_外协包", "zip");
+    const chosenPath = await pickOutsourceZipPath(defaultName);
+    if (!chosenPath) return;
+
+    const res = await exportOutsourcePackage({
+      outputPath: chosenPath,
+      projectId: activeProjectId.value,
+      taskCode: effectiveTask,
+      projectName: effectiveProject,
+      contourSummary: contourResult.value,
+      material: selectedMaterial.value,
+      equipment: selectedEquipment.value,
+      layerPlan: layerPlan.value,
+      nestingResult: nestingResult.value,
+      offsetMm: normalizedOffsetMm(),
+      toleranceMm: normalizedToleranceMm(),
+      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+      calibrationMode: calibrationMode.value,
+      pxPerMm: pxPerMm.value,
+    });
+    lastOutsourceZipResult.value = res;
+  } catch (err) {
+    outsourceZipError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    exportingOutsourceZip.value = false;
+  }
 }
 
 function chooseDefaultMaterial(list: MaterialProfile[]): MaterialProfile | null {
@@ -2008,6 +2398,12 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
   lastExportResult.value = null;
   lastExportSignature.value = null;
   lastLayeredExportResult.value = null;
+  lastNestedDxfResult.value = null;
+  lastJobSheetResult.value = null;
+  lastOutsourceZipResult.value = null;
+  nestingError.value = null;
+  jobSheetError.value = null;
+  outsourceZipError.value = null;
   copiedExportPath.value = false;
   layerError.value = null;
   if (layerEditTimer !== null) {
@@ -2128,6 +2524,58 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     selectedLayerIndex.value = null;
   }
 
+  // Restore persisted equipment & nesting design if present.
+  let restoredNestingDesign: StoredNestingDesign | null = null;
+  if (project.nesting_design_json) {
+    try {
+      restoredNestingDesign = JSON.parse(project.nesting_design_json) as StoredNestingDesign;
+    } catch {
+      restoredNestingDesign = null;
+    }
+  }
+  if (restoredNestingDesign) {
+    if (
+      restoredNestingDesign.equipment_id !== null &&
+      equipmentList.value.some((e) => e.id === restoredNestingDesign!.equipment_id)
+    ) {
+      selectedEquipmentId.value = restoredNestingDesign.equipment_id;
+    } else {
+      const defEq = chooseDefaultEquipment(equipmentList.value);
+      selectedEquipmentId.value = defEq ? defEq.id : null;
+    }
+    sheetLengthMm.value =
+      Number.isFinite(restoredNestingDesign.sheet_length_mm) &&
+      restoredNestingDesign.sheet_length_mm > 0
+        ? restoredNestingDesign.sheet_length_mm
+        : 1200;
+    sheetWidthMm.value =
+      Number.isFinite(restoredNestingDesign.sheet_width_mm) &&
+      restoredNestingDesign.sheet_width_mm > 0
+        ? restoredNestingDesign.sheet_width_mm
+        : 1000;
+    sheetMarginMm.value =
+      Number.isFinite(restoredNestingDesign.margin_mm) && restoredNestingDesign.margin_mm >= 0
+        ? restoredNestingDesign.margin_mm
+        : 10;
+    sheetPartGapMm.value =
+      Number.isFinite(restoredNestingDesign.part_gap_mm) && restoredNestingDesign.part_gap_mm >= 0
+        ? restoredNestingDesign.part_gap_mm
+        : 10;
+    allowNestingRotation.value = restoredNestingDesign.allow_rotation ?? true;
+    nestingResult.value = restoredNestingDesign.result ?? null;
+    activeSheetIndex.value = restoredNestingDesign.result?.sheets[0]?.sheet_index ?? 1;
+  } else {
+    const defEq = chooseDefaultEquipment(equipmentList.value);
+    selectedEquipmentId.value = defEq ? defEq.id : null;
+    sheetLengthMm.value = 1200;
+    sheetWidthMm.value = 1000;
+    sheetMarginMm.value = 10;
+    sheetPartGapMm.value = 10;
+    allowNestingRotation.value = true;
+    nestingResult.value = null;
+    activeSheetIndex.value = 1;
+  }
+
   calibratingMode.value =
     calibrationMode.value === "manual" &&
     Boolean(project.photo_path) &&
@@ -2202,7 +2650,7 @@ async function handleDeleteProject(): Promise<void> {
 
 async function initProjects(): Promise<void> {
   try {
-    await loadMaterialsCatalog();
+    await Promise.all([loadMaterialsCatalog(), loadEquipmentCatalog()]);
     let list = await listCaptureProjects();
     if (list.length === 0) {
       const created = await createCaptureProject("默认取型项目");
@@ -2809,8 +3257,14 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Right parameter & measurement inspector -->
-    <aside class="inspector">
+    <!-- Right resizable & collapsible parameter & measurement inspector -->
+    <ResizableRightPane
+      storage-key="capture"
+      title="参数与导出"
+      :default-width="380"
+      :min-width="320"
+      :max-width="720"
+    >
       <div v-if="errorMessage" class="alert-err">
         {{ errorMessage }}
       </div>
@@ -3697,14 +4151,418 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- Step 6: DXF Export (mm, CUT / MARK / DIM + Layered Export + 0.1mm Decimation) -->
+      <!-- Step 6: Equipment Selection & 2D Sheet Nesting (mm) -->
+      <section class="panel">
+        <div class="panel-header">
+          <h3>6. 设备与整板排版（mm）</h3>
+          <div class="panel-pills">
+            <span v-if="hasLaserEpeWarning" class="pill-err">激光+EPE警告</span>
+            <span v-if="nestingBusy" class="pill-neutral">排版中…</span>
+            <span
+              v-else-if="nestingResult && nestingResult.collision_check.passed"
+              class="pill-ok"
+            >
+              {{ nestingResult.sheet_count }} 板 · {{ nestingResult.overall_utilization_pct.toFixed(1) }}%
+            </span>
+            <span v-else-if="nestingResult" class="pill-warn">待调整</span>
+            <span v-else class="pill-neutral">未排版</span>
+          </div>
+        </div>
+
+        <div class="layer-form-field">
+          <label class="field-label" for="workshop-equipment-select">选用设备档案</label>
+          <select
+            id="workshop-equipment-select"
+            class="select-input"
+            :value="selectedEquipment?.id ?? ''"
+            :disabled="equipmentList.length === 0 || nestingBusy"
+            @change="handleEquipmentChange"
+          >
+            <option
+              v-for="eq in equipmentList"
+              :key="eq.id"
+              :value="eq.id"
+              :disabled="eq.status === 'retired'"
+            >
+              {{ eq.name }} [{{ EQUIPMENT_TYPE_LABELS[eq.equipment_type] }} ·
+              {{ EQUIPMENT_OUTPUT_LABELS[eq.output_format] }} ·
+              {{ EQUIPMENT_STATUS_LABELS[eq.status] }}]
+            </option>
+          </select>
+        </div>
+
+        <div v-if="selectedEquipment" class="kv-grid">
+          <div class="kv-item">
+            <span class="kv-label">台面尺寸</span>
+            <span class="kv-val">
+              {{ selectedEquipment.bed_length_mm.toFixed(0) }} ×
+              {{ selectedEquipment.bed_width_mm.toFixed(0) }} mm
+            </span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">最大切厚 / 刀宽补偿</span>
+            <span class="kv-val">
+              {{ selectedEquipment.max_thickness_mm.toFixed(1) }} mm /
+              {{ selectedEquipment.kerf_mm.toFixed(2) }} mm
+            </span>
+          </div>
+        </div>
+
+        <!-- Mandatory safety & craft warnings -->
+        <div v-if="hasLaserEpeWarning" class="laser-epe-banner">
+          <strong>【激光切割 EPE 安全警告】</strong>
+          当前选用激光设备「{{ selectedEquipment?.name }}」切割 EPE 材料「{{
+            selectedMaterial?.name
+          }}」，热切割 EPE 易产生熔边变形、烟尘与起火风险，请改用振动刀或外协加工！
+        </div>
+
+        <div v-if="isSelectedEquipmentCnc" class="cnc-info-banner">
+          <strong>【数控铣仅建档案】</strong>
+          数控铣设备当前只维护档案及排版/作业单参考，不生成 CNC 刀路（G-code）。
+        </div>
+
+        <div v-if="exceedsEquipmentMaxThickness && selectedEquipment" class="unfinalized-banner">
+          <strong>【超出最大切厚】</strong>
+          当前板厚 {{ sheetThicknessMm }} mm 大于设备「{{ selectedEquipment.name }}」最大切厚
+          {{ selectedEquipment.max_thickness_mm }} mm。
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- Sheet dimensions & spacing inputs (mm) -->
+        <div class="spacing-grid">
+          <div class="spacing-field">
+            <label class="field-label" for="sheet-length-mm">板材长 (X)</label>
+            <div class="unit-input unit-input-sm">
+              <input
+                id="sheet-length-mm"
+                v-model.number="sheetLengthMm"
+                type="number"
+                min="50"
+                max="10000"
+                step="10"
+                :disabled="nestingBusy"
+                @change="scheduleAutoSave"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </div>
+
+          <div class="spacing-field">
+            <label class="field-label" for="sheet-width-mm">板材宽 (Y)</label>
+            <div class="unit-input unit-input-sm">
+              <input
+                id="sheet-width-mm"
+                v-model.number="sheetWidthMm"
+                type="number"
+                min="50"
+                max="10000"
+                step="10"
+                :disabled="nestingBusy"
+                @change="scheduleAutoSave"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="chip-row">
+          <button
+            type="button"
+            class="chip-btn"
+            :disabled="nestingBusy"
+            @click="applySheetPreset(2000, 1200)"
+          >
+            2000×1200 mm
+          </button>
+          <button
+            type="button"
+            class="chip-btn"
+            :disabled="nestingBusy"
+            @click="applySheetPreset(1200, 1000)"
+          >
+            1200×1000 mm
+          </button>
+          <button
+            type="button"
+            class="chip-btn"
+            :disabled="nestingBusy"
+            @click="applySheetPreset(600, 400)"
+          >
+            600×400 mm
+          </button>
+          <button
+            v-if="selectedEquipment"
+            type="button"
+            class="chip-btn"
+            :disabled="nestingBusy"
+            @click="fillSheetSizeFromEquipment"
+          >
+            按设备台面填入
+          </button>
+        </div>
+
+        <div class="spacing-grid">
+          <div class="spacing-field">
+            <label class="field-label" for="sheet-margin-mm">板材留边</label>
+            <div class="unit-input unit-input-sm">
+              <input
+                id="sheet-margin-mm"
+                v-model.number="sheetMarginMm"
+                type="number"
+                min="0"
+                max="200"
+                step="1"
+                :disabled="nestingBusy"
+                @change="scheduleAutoSave"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </div>
+
+          <div class="spacing-field">
+            <label class="field-label" for="sheet-gap-mm">件间间距</label>
+            <div class="unit-input unit-input-sm">
+              <input
+                id="sheet-gap-mm"
+                v-model.number="sheetPartGapMm"
+                type="number"
+                min="0"
+                max="200"
+                step="1"
+                :disabled="nestingBusy"
+                @change="scheduleAutoSave"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input
+            v-model="allowNestingRotation"
+            type="checkbox"
+            :disabled="nestingBusy"
+            @change="scheduleAutoSave"
+          />
+          <span>
+            允许 90° 旋转排版（自动叠加刀宽补偿 +{{
+              (selectedEquipment?.kerf_mm ?? 0).toFixed(2)
+            }} mm）
+          </span>
+        </label>
+
+        <button
+          type="button"
+          class="btn btn-full btn-primary"
+          :disabled="!canRunNesting"
+          @click="runNestingLayout"
+        >
+          {{
+            nestingBusy
+              ? "正在排版并执行轮廓碰撞校验…"
+              : nestingResult
+                ? "重新排版与碰撞校验"
+                : "执行整板排版（包围盒 + 轮廓碰撞校验）"
+          }}
+        </button>
+
+        <div v-if="nestingError" class="alert-err">
+          排版失败：{{ nestingError }}
+        </div>
+
+        <!-- Nesting result readout, split alerts & interactive SVG sheet preview -->
+        <div v-if="nestingResult" class="nesting-result-box">
+          <div
+            v-for="(msg, idx) in nestingResult.messages"
+            :key="`nest-msg-${idx}`"
+            :class="[
+              'nesting-msg',
+              nestingResult.has_unplaced
+                ? 'nesting-msg-err'
+                : nestingResult.split_required
+                  ? 'nesting-msg-warn'
+                  : 'nesting-msg-ok',
+            ]"
+          >
+            {{ msg }}
+          </div>
+
+          <div class="kv-grid metric-kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">板数 / 已排件数</span>
+              <span class="kv-val kv-strong">
+                {{ nestingResult.sheet_count }} 张板 · {{ nestingResult.placed_count }}/{{
+                  nestingResult.total_layers
+                }}
+                层
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">材料利用率（净轮廓 / 包围盒）</span>
+              <span class="kv-val kv-strong">
+                {{ nestingResult.overall_utilization_pct.toFixed(2) }}% /
+                {{ nestingResult.overall_bbox_utilization_pct.toFixed(2) }}%
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">轮廓碰撞校验</span>
+              <span
+                :class="[
+                  'kv-val kv-strong',
+                  nestingResult.collision_check.passed ? 'text-ok' : 'text-err',
+                ]"
+              >
+                {{
+                  nestingResult.collision_check.passed
+                    ? "通过（0 重叠 · 0 越界）"
+                    : `异常（重叠 ${nestingResult.collision_check.overlap_pair_count} / 越界 ${nestingResult.collision_check.out_of_bounds_count}）`
+                }}
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">实测最小轮廓间距</span>
+              <span class="kv-val">
+                {{
+                  nestingResult.collision_check.min_clearance_mm !== null
+                    ? `${nestingResult.collision_check.min_clearance_mm.toFixed(2)} mm`
+                    : "单件"
+                }}
+              </span>
+            </div>
+          </div>
+
+          <!-- Sheet switcher when split into multiple sheets -->
+          <div v-if="nestingResult.sheets.length > 1" class="sheet-tabs">
+            <button
+              v-for="sheet in nestingResult.sheets"
+              :key="`sheet-tab-${sheet.sheet_index}`"
+              type="button"
+              :class="[
+                'chip-btn',
+                { active: activeNestedSheet?.sheet_index === sheet.sheet_index },
+              ]"
+              @click="activeSheetIndex = sheet.sheet_index"
+            >
+              {{ sheet.sheet_code }}（{{ sheet.part_count }}件 · {{ sheet.utilization_pct.toFixed(1) }}%）
+            </button>
+          </div>
+
+          <!-- Vector SVG Sheet Preview -->
+          <div v-if="activeNestedSheet" class="sheet-preview-card">
+            <div class="sheet-preview-meta">
+              <span>
+                {{ activeNestedSheet.sheet_code }} ·
+                {{ activeNestedSheet.sheet_length_mm.toFixed(0) }} ×
+                {{ activeNestedSheet.sheet_width_mm.toFixed(0) }} mm
+              </span>
+              <span>利用率 {{ activeNestedSheet.utilization_pct.toFixed(2) }}%</span>
+            </div>
+
+            <svg
+              class="sheet-preview-svg"
+              :viewBox="`0 0 ${activeNestedSheet.sheet_length_mm} ${activeNestedSheet.sheet_width_mm}`"
+              preserveAspectRatio="xMidYMid meet"
+            >
+              <rect
+                x="0"
+                y="0"
+                :width="activeNestedSheet.sheet_length_mm"
+                :height="activeNestedSheet.sheet_width_mm"
+                fill="#ffffff"
+                stroke="#64748b"
+                :stroke-width="Math.max(2, activeNestedSheet.sheet_length_mm * 0.004)"
+              />
+              <rect
+                v-if="nestingResult.margin_mm > 0"
+                :x="nestingResult.margin_mm"
+                :y="nestingResult.margin_mm"
+                :width="Math.max(0, activeNestedSheet.sheet_length_mm - 2 * nestingResult.margin_mm)"
+                :height="Math.max(0, activeNestedSheet.sheet_width_mm - 2 * nestingResult.margin_mm)"
+                fill="none"
+                stroke="#cbd5e1"
+                :stroke-width="Math.max(1, activeNestedSheet.sheet_length_mm * 0.002)"
+                stroke-dasharray="10 6"
+              />
+
+              <g
+                v-for="part in activeNestedSheet.parts"
+                :key="`svg-part-${activeNestedSheet.sheet_index}-${part.layer_index}`"
+              >
+                <rect
+                  :x="part.bbox_mm.min_x_mm"
+                  :y="activeNestedSheet.sheet_width_mm - part.bbox_mm.max_y_mm"
+                  :width="part.placed_width_mm"
+                  :height="part.placed_height_mm"
+                  fill="none"
+                  stroke="#94a3b8"
+                  :stroke-width="Math.max(1, activeNestedSheet.sheet_length_mm * 0.0018)"
+                  stroke-dasharray="6 4"
+                />
+                <polygon
+                  :points="nestedPartSvgPoints(part, activeNestedSheet.sheet_width_mm)"
+                  :fill="partColorForLayer(part.layer_index).fill"
+                  :stroke="partColorForLayer(part.layer_index).stroke"
+                  :stroke-width="Math.max(1.5, activeNestedSheet.sheet_length_mm * 0.003)"
+                />
+                <text
+                  :x="part.bbox_mm.min_x_mm + part.placed_width_mm * 0.5"
+                  :y="activeNestedSheet.sheet_width_mm - (part.bbox_mm.min_y_mm + part.placed_height_mm * 0.5)"
+                  text-anchor="middle"
+                  dominant-baseline="middle"
+                  :font-size="Math.max(12, Math.min(40, Math.min(part.placed_width_mm, part.placed_height_mm) * 0.22))"
+                  font-weight="700"
+                  :fill="partColorForLayer(part.layer_index).stroke"
+                >
+                  {{ part.layer_code }}{{ part.rotation_deg ? ` R${part.rotation_deg}°` : "" }}
+                </text>
+              </g>
+            </svg>
+          </div>
+
+          <button
+            v-if="nestingResult.sheets.length > 0 && !isSelectedEquipmentCnc"
+            type="button"
+            class="btn btn-full btn-subtle"
+            :disabled="exportingNestedDxf"
+            @click="handleExportNestedDxf"
+          >
+            {{
+              exportingNestedDxf
+                ? "正在导出排版 DXF…"
+                : nestingResult.sheet_count > 1
+                  ? `导出整板排版 DXF（${nestingResult.sheet_count} 张板材）…`
+                  : "导出整板排版 DXF…"
+            }}
+          </button>
+
+          <div v-if="lastNestedDxfResult" class="board-pdf-saved">
+            <div>已导出排版 DXF（{{ lastNestedDxfResult.sheet_count }} 张板）</div>
+            <div class="board-pdf-path" :title="lastNestedDxfResult.primary_path">
+              {{ lastNestedDxfResult.output_files.join("\n") }}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 7: DXF, Job Sheet PDF & Outsource Package ZIP Export (mm) -->
       <section ref="exportPanelRef" class="panel">
         <div class="panel-header">
-          <h3>6. 导出 DXF（mm）</h3>
+          <h3>7. 导出 DXF / 作业单 / 外协包（mm）</h3>
           <div class="panel-pills">
             <span v-if="isSelectedMaterialUnfinalized" class="pill-unfinalized">材料未定版</span>
             <span v-if="lastExportResult && isExportStale" class="pill-warn">参数已变更</span>
-            <span v-else-if="lastLayeredExportResult || lastExportResult" class="pill-ok">已导出</span>
+            <span
+              v-else-if="
+                lastLayeredExportResult ||
+                lastExportResult ||
+                lastJobSheetResult ||
+                lastOutsourceZipResult
+              "
+              class="pill-ok"
+            >
+              已导出
+            </span>
             <span v-else class="pill-neutral">待导出</span>
           </div>
         </div>
@@ -3956,8 +4814,117 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <div class="divider"></div>
+
+        <!-- Job Sheet PDF (one page per task) & Outsource Package ZIP -->
+        <div class="workshop-export-group">
+          <div class="workshop-export-title">生产作业单 PDF 与外协包（ZIP）</div>
+          <p class="hint-line">
+            作业单 PDF（一页 A4）：含样品照片、轮廓图与关键尺寸、材料表、分层表、间隙参数、设备档案名、试装验收勾选栏与任务二维码。
+          </p>
+
+          <button
+            type="button"
+            class="btn btn-full btn-accent-outline"
+            :disabled="!canGenerateJobSheet"
+            @click="handleGenerateJobSheetPdf"
+          >
+            {{ generatingJobSheet ? "正在生成作业单 PDF…" : "导出作业单 PDF（一页一任务）…" }}
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-full btn-primary"
+            :disabled="!canExportOutsourceZip"
+            @click="handleExportOutsourceZip"
+          >
+            {{
+              exportingOutsourceZip
+                ? "正在打包外协 ZIP…"
+                : isSelectedEquipmentCnc
+                  ? "数控铣仅建档案（不导出外协刀路包）"
+                  : "导出外协包 ZIP（DXF + 作业单 PDF + 材料表）…"
+            }}
+          </button>
+
+          <div v-if="jobSheetError" class="alert-err">
+            作业单 PDF 生成失败：{{ jobSheetError }}
+          </div>
+          <div v-if="outsourceZipError" class="alert-err">
+            外协包导出失败：{{ outsourceZipError }}
+          </div>
+
+          <div v-if="lastJobSheetResult" class="export-result-card">
+            <div class="export-result-header">
+              <div class="export-title-wrap">
+                <span class="export-result-title">
+                  作业单 PDF 已生成（{{ lastJobSheetResult.page_count }} 页 A4）
+                </span>
+                <span v-if="lastJobSheetResult.material_unfinalized" class="pill-unfinalized">
+                  材料未定版
+                </span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-xs btn-subtle"
+                @click="copyTextToClipboard(lastJobSheetResult.file_path)"
+              >
+                复制路径
+              </button>
+            </div>
+            <div class="export-path-box" :title="lastJobSheetResult.file_path">
+              {{ lastJobSheetResult.file_path }}
+            </div>
+            <div class="kv-grid metric-kv-grid">
+              <div class="kv-item">
+                <span class="kv-label">任务二维码内容</span>
+                <span class="kv-val kv-strong">{{ lastJobSheetResult.qr_content }}</span>
+              </div>
+              <div class="kv-item">
+                <span class="kv-label">设备档案 / 样品照片</span>
+                <span class="kv-val">
+                  {{ lastJobSheetResult.equipment_name }} ·
+                  {{ lastJobSheetResult.has_sample_photo ? "已嵌入照片" : "无照片" }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="lastOutsourceZipResult" class="export-result-card">
+            <div class="export-result-header">
+              <div class="export-title-wrap">
+                <span class="export-result-title">
+                  外协包 ZIP 已导出（{{ lastOutsourceZipResult.archive_entries.length }} 个文件）
+                </span>
+                <span v-if="lastOutsourceZipResult.material_unfinalized" class="pill-unfinalized">
+                  材料未定版
+                </span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-xs btn-subtle"
+                @click="copyTextToClipboard(lastOutsourceZipResult.file_path)"
+              >
+                复制路径
+              </button>
+            </div>
+            <div class="export-path-box" :title="lastOutsourceZipResult.file_path">
+              {{ lastOutsourceZipResult.file_path }}
+            </div>
+            <div class="zip-entries-list">
+              <div
+                v-for="entry in lastOutsourceZipResult.archive_entries"
+                :key="entry"
+                class="zip-entry-item"
+              >
+                • {{ entry }}
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
-    </aside>
+    </ResizableRightPane>
   </div>
 </template>
 
@@ -4331,19 +5298,7 @@ onBeforeUnmount(() => {
   height: 0;
 }
 
-/* Right inspector panel */
-.inspector {
-  width: 344px;
-  flex-shrink: 0;
-  background: var(--bg-surface);
-  border-left: 1px solid var(--border);
-  overflow-y: auto;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
+/* Right inspector panel cards (hosted inside ResizableRightPane) */
 .alert-err {
   padding: 8px 10px;
   border-radius: 8px;
@@ -4354,6 +5309,8 @@ onBeforeUnmount(() => {
 }
 
 .panel {
+  width: 100%;
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 12px;
@@ -4361,19 +5318,23 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  box-sizing: border-box;
 }
 
 .panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .panel-header h3 {
   margin: 0;
   font-size: 13px;
   font-weight: 600;
+  min-width: 0;
 }
 
 .pill-ok,
@@ -4471,15 +5432,24 @@ onBeforeUnmount(() => {
 
 .btn-full {
   width: 100%;
+  white-space: normal;
+  line-height: 1.35;
+  text-align: center;
 }
 
 .btn-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .btn-row .btn {
-  flex: 1;
+  flex: 1 1 110px;
+  min-width: 0;
+  white-space: normal;
+  line-height: 1.35;
+  text-align: center;
 }
 
 .field-row,
@@ -4488,6 +5458,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .field-label {
@@ -4498,14 +5470,18 @@ onBeforeUnmount(() => {
 .unit-input {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
   background: var(--bg-surface);
+  box-sizing: border-box;
 }
 
 .unit-input input {
   width: 82px;
+  min-width: 0;
   height: 28px;
   border: 0;
   padding: 0 8px;
@@ -4531,6 +5507,7 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
   background: var(--bg-subtle);
   border-left: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .kv-grid {
@@ -4540,13 +5517,17 @@ onBeforeUnmount(() => {
   padding: 8px;
   border-radius: 8px;
   background: var(--bg-subtle);
+  min-width: 0;
 }
 
 .kv-item {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px;
+  min-width: 0;
 }
 
 .kv-label {
@@ -4555,6 +5536,9 @@ onBeforeUnmount(() => {
 
 .kv-val {
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+  word-break: break-word;
+  text-align: right;
 }
 
 .kv-strong {
@@ -4564,11 +5548,14 @@ onBeforeUnmount(() => {
 
 .segmented {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   padding: 3px;
   border-radius: 8px;
   background: var(--bg-subtle);
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .seg-btn {
@@ -4577,9 +5564,13 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--text-secondary);
   border-radius: 6px;
-  padding: 5px 6px;
-  font-size: 12px;
+  padding: 5px 4px;
+  font-size: 11.5px;
   cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .seg-btn.active {
@@ -4619,11 +5610,14 @@ onBeforeUnmount(() => {
 
 .chip-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 
 .chip-btn {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   appearance: none;
   border: 1px solid var(--border);
   background: var(--bg-surface);
@@ -4632,6 +5626,7 @@ onBeforeUnmount(() => {
   padding: 3px 6px;
   font-size: 11px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .chip-btn.active {
@@ -4756,7 +5751,9 @@ onBeforeUnmount(() => {
 }
 
 .task-code-input {
-  width: 136px;
+  flex: 1 1 110px;
+  max-width: 170px;
+  min-width: 0;
   height: 28px;
   padding: 0 8px;
   border: 1px solid var(--border);
@@ -4765,6 +5762,7 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
 }
 
 .export-result-card {
@@ -4878,19 +5876,28 @@ onBeforeUnmount(() => {
 }
 
 .segmented-2 {
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .spacing-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+@container (max-width: 300px) {
+  .spacing-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .spacing-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .spacing-field .unit-input {
@@ -5032,10 +6039,15 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  width: 100%;
+  min-width: 0;
 }
 
 .select-input {
+  display: block;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 32px;
   padding: 0 8px;
   border: 1px solid var(--border);
@@ -5043,6 +6055,7 @@ onBeforeUnmount(() => {
   background: var(--bg-surface);
   color: var(--text-primary);
   font-size: 12px;
+  box-sizing: border-box;
 }
 
 .btn-grow {
@@ -5145,8 +6158,16 @@ onBeforeUnmount(() => {
 
 .layer-row-controls {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+@container (max-width: 310px) {
+  .layer-row-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .layer-mini-field {
@@ -5156,20 +6177,27 @@ onBeforeUnmount(() => {
   gap: 5px;
   font-size: 11px;
   color: var(--text-secondary);
+  min-width: 0;
 }
 
 .mini-unit-box {
   display: flex;
   align-items: center;
   gap: 3px;
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
   padding: 2px 6px;
   border: 1px solid var(--border);
   border-radius: 5px;
   background: var(--bg-surface);
+  box-sizing: border-box;
 }
 
 .mini-unit-box input {
-  width: 56px;
+  width: 0;
+  flex: 1;
+  min-width: 28px;
   border: 0;
   outline: none;
   font-size: 11.5px;
@@ -5215,5 +6243,117 @@ onBeforeUnmount(() => {
 .layered-summary-verts {
   color: var(--ok);
   font-weight: 600;
+}
+
+.laser-epe-banner {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #fef2f2;
+  border: 1px solid #fca5a5;
+  color: #991b1b;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.cnc-info-banner {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  color: #075985;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.nesting-result-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nesting-msg {
+  padding: 7px 9px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.nesting-msg-ok {
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+}
+
+.nesting-msg-warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.nesting-msg-err {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.sheet-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sheet-preview-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sheet-preview-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-preview-svg {
+  width: 100%;
+  max-height: 190px;
+  display: block;
+  background: #ffffff;
+  border-radius: 4px;
+}
+
+.workshop-export-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workshop-export-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.zip-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+  border-top: 1px solid #d1fae5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.zip-entry-item {
+  word-break: break-all;
 }
 </style>

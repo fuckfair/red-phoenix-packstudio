@@ -23,6 +23,7 @@ from packstudio_sidecar.calibration import (
     get_calibration_board_presets,
 )
 from packstudio_sidecar.contour import calibrate_scale, process_photo_contour
+from packstudio_sidecar.pdf_fonts import extract_pdf_embedded_text
 from packstudio_sidecar.server import handle_request
 
 
@@ -117,12 +118,23 @@ class ArucoCalibrationTest(unittest.TestCase):
             expected_box = f"/MediaBox [0 0 {expected_w_pt:.4f} {expected_h_pt:.4f}]".encode("ascii")
             self.assertIn(expected_box, raw)
 
-            # Verify printed text markers (100% scale instruction, 100 mm ruler, center spacing)
-            self.assertIn(b"100%", raw)
-            self.assertIn(b"100 mm", raw)
-            self.assertIn(f"{spec.marker_center_dx_mm:.1f} mm".encode("ascii"), raw)
-            self.assertIn(f"{spec.marker_center_dy_mm:.1f} mm".encode("ascii"), raw)
-            self.assertIn(b"DICT_4X4_50", raw)
+            # Verify embedded TrueType CJK font subset (no unembedded STSong-Light)
+            self.assertNotIn(b"/STSong-Light", raw)
+            self.assertIn(b"/Subtype /CIDFontType2", raw)
+            self.assertIn(b"/FontFile2", raw)
+            self.assertIn(b"/ToUnicode", raw)
+            self.assertTrue(res["embedded_fonts"])
+
+            # Verify extracted Unicode text (Chinese + ASCII) via ToUnicode CMap
+            extracted_text = extract_pdf_embedded_text(raw)
+            self.assertIn("100%", extracted_text)
+            self.assertIn("100 mm", extracted_text)
+            self.assertIn("100 mm 校验尺", extracted_text)
+            self.assertIn("标定板", extracted_text)
+            self.assertIn("打印说明", extracted_text)
+            self.assertIn(f"{spec.marker_center_dx_mm:.1f} mm", extracted_text)
+            self.assertIn(f"{spec.marker_center_dy_mm:.1f} mm", extracted_text)
+            self.assertIn("DICT_4X4_50", extracted_text)
 
             # On macOS with sips available, rasterize PDF and confirm all 4 ArUco markers detect cleanly.
             if shutil.which("sips") is not None:

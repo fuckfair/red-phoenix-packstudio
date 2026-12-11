@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import ResizableRightPane from "./ResizableRightPane.vue";
 import {
   createMaterial,
   deleteMaterial,
@@ -417,8 +418,14 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- Right column: Create / Edit material profile form -->
-    <aside class="editor-column">
+    <!-- Right column: Resizable & collapsible Create / Edit material profile form -->
+    <ResizableRightPane
+      storage-key="materials"
+      title="材料档案编辑"
+      :default-width="420"
+      :min-width="320"
+      :max-width="720"
+    >
       <div class="editor-header">
         <div>
           <h3 class="editor-title">
@@ -636,7 +643,7 @@ onMounted(() => {
           </template>
         </div>
       </form>
-    </aside>
+    </ResizableRightPane>
   </div>
 </template>
 
@@ -656,7 +663,6 @@ onMounted(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--border);
   background: var(--bg-app);
 }
 
@@ -858,17 +864,6 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 
-.editor-column {
-  width: 390px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 16px 18px;
-  background: var(--bg-surface);
-  overflow-y: auto;
-}
-
 .editor-header {
   display: flex;
   align-items: flex-start;
@@ -876,6 +871,13 @@ onMounted(() => {
   gap: 10px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--border);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.editor-header > div {
+  min-width: 0;
+  flex: 1;
 }
 
 .editor-title {
@@ -920,18 +922,30 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  width: 100%;
+  min-width: 0;
 }
 
 .form-grid-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+@container (max-width: 340px) {
+  .form-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .form-field {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .field-label {
@@ -941,7 +955,10 @@ onMounted(() => {
 }
 
 .text-input {
+  display: block;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 34px;
   padding: 0 10px;
   border: 1px solid var(--border);
@@ -949,6 +966,7 @@ onMounted(() => {
   background: var(--bg-surface);
   color: var(--text-primary);
   font-size: 13px;
+  box-sizing: border-box;
 }
 
 .text-input:focus {
@@ -989,6 +1007,7 @@ onMounted(() => {
 
 .form-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   padding-top: 4px;
 }

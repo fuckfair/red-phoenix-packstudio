@@ -407,6 +407,140 @@ impl SidecarManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn nest_layers(
+        &self,
+        layers: &Value,
+        sheet_length_mm: f64,
+        sheet_width_mm: f64,
+        margin_mm: f64,
+        part_gap_mm: f64,
+        kerf_mm: f64,
+        allow_rotation: bool,
+    ) -> Result<Value, String> {
+        self.call(
+            "nest_layers",
+            Some(json!({
+                "layers": layers,
+                "sheet_length_mm": sheet_length_mm,
+                "sheet_width_mm": sheet_width_mm,
+                "margin_mm": margin_mm,
+                "part_gap_mm": part_gap_mm,
+                "kerf_mm": kerf_mm,
+                "allow_rotation": allow_rotation,
+            })),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_nested_dxf(
+        &self,
+        output_path: &str,
+        nesting_result: &Value,
+        project_name: &str,
+        task_code: &str,
+        material_name: &str,
+        material_status: &str,
+        equipment_name: &str,
+        chord_tolerance_mm: Option<f64>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "output_path": output_path,
+            "nesting_result": nesting_result,
+            "project_name": project_name,
+            "task_code": task_code,
+            "material_name": material_name,
+            "material_status": material_status,
+            "equipment_name": equipment_name,
+        });
+        if let (Some(obj), Some(ct)) = (payload.as_object_mut(), chord_tolerance_mm) {
+            obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+        }
+        self.call("export_nested_dxf", Some(payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_job_sheet_pdf(
+        &self,
+        output_path: &str,
+        task_code: &str,
+        project_name: &str,
+        photo_path: Option<&str>,
+        photo_filename: Option<&str>,
+        contour_summary: Option<&Value>,
+        material: Option<&Value>,
+        equipment: Option<&Value>,
+        layer_plan: Option<&Value>,
+        nesting_result: Option<&Value>,
+        offset_mm: f64,
+        tolerance_mm: f64,
+        chord_tolerance_mm: Option<f64>,
+        calibration_mode: &str,
+        px_per_mm: Option<f64>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "output_path": output_path,
+            "task_code": task_code,
+            "project_name": project_name,
+            "photo_path": photo_path,
+            "photo_filename": photo_filename,
+            "contour_summary": contour_summary,
+            "material": material,
+            "equipment": equipment,
+            "layer_plan": layer_plan,
+            "nesting_result": nesting_result,
+            "offset_mm": offset_mm,
+            "tolerance_mm": tolerance_mm,
+            "calibration_mode": calibration_mode,
+            "px_per_mm": px_per_mm,
+        });
+        if let (Some(obj), Some(ct)) = (payload.as_object_mut(), chord_tolerance_mm) {
+            obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+        }
+        self.call("generate_job_sheet_pdf", Some(payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_outsource_package(
+        &self,
+        output_path: &str,
+        task_code: &str,
+        project_name: &str,
+        photo_path: Option<&str>,
+        photo_filename: Option<&str>,
+        contour_summary: Option<&Value>,
+        material: Option<&Value>,
+        equipment: Option<&Value>,
+        layer_plan: Option<&Value>,
+        nesting_result: Option<&Value>,
+        offset_mm: f64,
+        tolerance_mm: f64,
+        chord_tolerance_mm: Option<f64>,
+        calibration_mode: &str,
+        px_per_mm: Option<f64>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "output_path": output_path,
+            "task_code": task_code,
+            "project_name": project_name,
+            "photo_path": photo_path,
+            "photo_filename": photo_filename,
+            "contour_summary": contour_summary,
+            "material": material,
+            "equipment": equipment,
+            "layer_plan": layer_plan,
+            "nesting_result": nesting_result,
+            "offset_mm": offset_mm,
+            "tolerance_mm": tolerance_mm,
+            "calibration_mode": calibration_mode,
+            "px_per_mm": px_per_mm,
+        });
+        if let (Some(obj), Some(ct)) = (payload.as_object_mut(), chord_tolerance_mm) {
+            obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+        }
+        self.call("export_outsource_package", Some(payload))
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.process.lock() {
             if let Some(mut proc) = guard.take() {
@@ -697,6 +831,97 @@ mod tests {
         assert_eq!(pdf_res["paper_size"].as_str(), Some("A4"));
         assert_eq!(pdf_res["unit"].as_str(), Some("mm"));
         let _ = std::fs::remove_file(&pdf_path);
+
+        // Verify 3-layer nesting + job sheet PDF + outsource ZIP over live Rust <-> Python RPC.
+        let nested = manager
+            .nest_layers(&layer_plan["layers"], 600.0, 400.0, 10.0, 10.0, 0.2, true)
+            .expect("nest_layers should succeed");
+        assert_eq!(nested["sheet_count"].as_u64(), Some(1));
+        assert_eq!(nested["placed_count"].as_u64(), Some(3));
+        assert_eq!(nested["collision_check"]["passed"].as_bool(), Some(true));
+        assert_eq!(
+            nested["collision_check"]["overlap_pair_count"].as_u64(),
+            Some(0)
+        );
+
+        let mat_val = json!({
+            "name": "EPE-DEFAULT",
+            "material_type": "cushion",
+            "grade": "EPE-DEFAULT",
+            "supplier": "内置占位",
+            "density_kg_m3": 25.0,
+            "thickness_specs_mm": [10.0, 20.0, 30.0, 50.0],
+            "ph_value": 7.0,
+            "status": "draft",
+        });
+        let eq_val = json!({
+            "name": "外协-默认",
+            "equipment_type": "outsource",
+            "model": "内置占位",
+            "bed_length_mm": 2000.0,
+            "bed_width_mm": 1200.0,
+            "max_thickness_mm": 100.0,
+            "kerf_mm": 0.0,
+            "output_format": "outsource_zip",
+            "status": "draft",
+        });
+
+        let job_pdf_path = std::env::temp_dir().join(format!(
+            "packstudio_test_jobsheet_{}.pdf",
+            std::process::id()
+        ));
+        let job_pdf_res = manager
+            .generate_job_sheet_pdf(
+                &job_pdf_path.display().to_string(),
+                "PS-0001",
+                "青铜器作业单测试",
+                None,
+                None,
+                Some(&extracted),
+                Some(&mat_val),
+                Some(&eq_val),
+                Some(&layer_plan),
+                Some(&nested),
+                5.0,
+                0.5,
+                Some(0.1),
+                "auto",
+                Some(2.0),
+            )
+            .expect("generate_job_sheet_pdf should succeed");
+        assert!(job_pdf_path.is_file(), "job sheet PDF should exist");
+        assert_eq!(job_pdf_res["page_count"].as_u64(), Some(1));
+        assert_eq!(job_pdf_res["qr_content"].as_str(), Some("PS-0001"));
+        let _ = std::fs::remove_file(&job_pdf_path);
+
+        let zip_path = std::env::temp_dir().join(format!(
+            "packstudio_test_outsource_{}.zip",
+            std::process::id()
+        ));
+        let zip_res = manager
+            .export_outsource_package(
+                &zip_path.display().to_string(),
+                "PS-0001",
+                "青铜器外协包测试",
+                None,
+                None,
+                Some(&extracted),
+                Some(&mat_val),
+                Some(&eq_val),
+                Some(&layer_plan),
+                Some(&nested),
+                5.0,
+                0.5,
+                Some(0.1),
+                "auto",
+                Some(2.0),
+            )
+            .expect("export_outsource_package should succeed");
+        assert!(zip_path.is_file(), "outsource zip should exist");
+        assert!(!zip_res["dxf_files"].as_array().unwrap().is_empty());
+        assert!(zip_res["pdf_file"].as_str().unwrap().ends_with(".pdf"));
+        assert!(!zip_res["bom_files"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_file(&zip_path);
 
         manager.shutdown();
     }

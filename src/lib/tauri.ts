@@ -22,6 +22,182 @@ export type BoardPreset = "A4" | "A3" | "custom";
 export type MaterialType = "surface" | "cushion" | "barrier" | "case";
 export type MaterialStatus = "active" | "draft" | "retired";
 export type LayerExportMode = "multi_layer" | "per_file";
+export type EquipmentType = "oscillating_knife" | "cnc_mill" | "laser" | "outsource";
+export type EquipmentOutputFormat = "dxf" | "outsource_zip" | "none";
+export type EquipmentStatus = "active" | "draft" | "retired";
+
+export interface EquipmentProfile {
+  id: number;
+  name: string;
+  equipment_type: EquipmentType;
+  model: string;
+  bed_length_mm: number;
+  bed_width_mm: number;
+  max_thickness_mm: number;
+  kerf_mm: number;
+  output_format: EquipmentOutputFormat;
+  status: EquipmentStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentInput {
+  name: string;
+  equipment_type: EquipmentType;
+  model: string;
+  bed_length_mm: number;
+  bed_width_mm: number;
+  max_thickness_mm: number;
+  kerf_mm: number;
+  output_format: EquipmentOutputFormat;
+  status: EquipmentStatus;
+}
+
+export interface ProcessWarning {
+  code: string;
+  level: "danger" | "warning" | "info";
+  title: string;
+  message: string;
+}
+
+export interface NestedPartMm {
+  layer_index: number;
+  layer_code: string;
+  sheet_index: number;
+  x_mm: number;
+  y_mm: number;
+  placed_width_mm: number;
+  placed_height_mm: number;
+  rotation_deg: number;
+  thickness_mm: number;
+  offset_mm: number;
+  scale_ratio: number;
+  z_start_mm: number;
+  z_end_mm: number;
+  area_mm2: number;
+  perimeter_mm: number;
+  bbox_mm: BoundingBoxMm;
+  placed_polyline_mm: [number, number][];
+}
+
+export interface NestedSheetCollisionReport {
+  passed: boolean;
+  overlap_pair_count: number;
+  out_of_bounds_count: number;
+  min_clearance_mm: number | null;
+}
+
+export interface NestedSheetMm {
+  sheet_index: number;
+  sheet_code: string;
+  sheet_length_mm: number;
+  sheet_width_mm: number;
+  sheet_area_mm2: number;
+  part_count: number;
+  used_contour_area_mm2: number;
+  used_bbox_area_mm2: number;
+  utilization_pct: number;
+  bbox_utilization_pct: number;
+  collision_check: NestedSheetCollisionReport;
+  parts: NestedPartMm[];
+}
+
+export interface UnplacedLayerReport {
+  layer_index: number;
+  layer_code: string;
+  width_mm: number;
+  height_mm: number;
+  usable_length_mm: number;
+  usable_width_mm: number;
+  reason: string;
+}
+
+export interface NestingResult {
+  unit: "mm";
+  sheet_length_mm: number;
+  sheet_width_mm: number;
+  margin_mm: number;
+  part_gap_mm: number;
+  kerf_mm: number;
+  effective_gap_mm: number;
+  allow_rotation: boolean;
+  total_layers: number;
+  placed_count: number;
+  unplaced_count: number;
+  sheet_count: number;
+  split_required: boolean;
+  has_unplaced: boolean;
+  total_sheet_area_mm2: number;
+  total_contour_area_mm2: number;
+  total_bbox_area_mm2: number;
+  overall_utilization_pct: number;
+  overall_bbox_utilization_pct: number;
+  collision_check: NestedSheetCollisionReport;
+  messages: string[];
+  unplaced_layers: UnplacedLayerReport[];
+  sheets: NestedSheetMm[];
+}
+
+export interface StoredNestingDesign {
+  equipment_id: number | null;
+  sheet_length_mm: number;
+  sheet_width_mm: number;
+  margin_mm: number;
+  part_gap_mm: number;
+  allow_rotation: boolean;
+  result: NestingResult | null;
+}
+
+export interface NestedDxfExportResult {
+  unit: "mm";
+  dxf_version: string;
+  sheet_count: number;
+  primary_path: string;
+  output_files: string[];
+  total_raw_vertex_count: number;
+  total_decimated_vertex_count: number;
+  max_chord_error_mm: number;
+  material_unfinalized: boolean;
+}
+
+export interface JobSheetPdfResult {
+  file_path: string;
+  unit: "mm";
+  page_count: number;
+  page_width_mm: number;
+  page_height_mm: number;
+  file_size_bytes: number;
+  task_code: string;
+  project_name: string;
+  qr_content: string;
+  qr_module_count: number;
+  has_sample_photo: boolean;
+  equipment_name: string;
+  material_name: string;
+  material_unfinalized: boolean;
+  layer_count: number;
+  sheet_count: number;
+  warnings: ProcessWarning[];
+  generated_at: string;
+}
+
+export interface OutsourcePackageResult {
+  file_path: string;
+  unit: "mm";
+  file_size_bytes: number;
+  task_code: string;
+  project_name: string;
+  exported_at: string;
+  material_name: string;
+  material_unfinalized: boolean;
+  equipment_name: string;
+  dxf_files: string[];
+  pdf_file: string;
+  pdf_page_count: number;
+  bom_files: string[];
+  archive_entries: string[];
+  warnings: ProcessWarning[];
+}
 
 export interface MaterialProfile {
   id: number;
@@ -268,6 +444,7 @@ export interface CaptureProject {
   rectified_height_px: number | null;
   calibration_params_json: string | null;
   layer_design_json: string | null;
+  nesting_design_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -297,6 +474,7 @@ export interface SaveCaptureProjectInput {
   marker_center_dy_mm: number;
   calibration_params_json: string | null;
   layer_design_json: string | null;
+  nesting_design_json: string | null;
 }
 
 export interface ImageInspectResult {
@@ -591,6 +769,143 @@ export async function updateMaterial(
 
 export async function deleteMaterial(id: number): Promise<void> {
   return invoke<void>("delete_material", { id });
+}
+
+export async function listEquipment(): Promise<EquipmentProfile[]> {
+  return invoke<EquipmentProfile[]>("list_equipment");
+}
+
+export async function createEquipment(input: EquipmentInput): Promise<EquipmentProfile> {
+  return invoke<EquipmentProfile>("create_equipment", { input });
+}
+
+export async function updateEquipment(
+  id: number,
+  input: EquipmentInput
+): Promise<EquipmentProfile> {
+  return invoke<EquipmentProfile>("update_equipment", { id, input });
+}
+
+export async function deleteEquipment(id: number): Promise<void> {
+  return invoke<void>("delete_equipment", { id });
+}
+
+export async function nestLayers(params: {
+  layers: LayerSliceMm[];
+  sheetLengthMm: number;
+  sheetWidthMm: number;
+  marginMm: number;
+  partGapMm: number;
+  kerfMm: number;
+  allowRotation: boolean;
+}): Promise<NestingResult> {
+  return invoke<NestingResult>("nest_layers", {
+    layers: params.layers,
+    sheetLengthMm: params.sheetLengthMm,
+    sheetWidthMm: params.sheetWidthMm,
+    marginMm: params.marginMm,
+    partGapMm: params.partGapMm,
+    kerfMm: params.kerfMm,
+    allowRotation: params.allowRotation,
+  });
+}
+
+export async function exportNestedDxf(params: {
+  outputPath: string;
+  nestingResult: NestingResult;
+  projectName: string;
+  taskCode: string;
+  materialName: string;
+  materialStatus: string;
+  equipmentName: string;
+  chordToleranceMm?: number | null;
+}): Promise<NestedDxfExportResult> {
+  return invoke<NestedDxfExportResult>("export_nested_dxf", {
+    outputPath: params.outputPath,
+    nestingResult: params.nestingResult,
+    projectName: params.projectName,
+    taskCode: params.taskCode,
+    materialName: params.materialName,
+    materialStatus: params.materialStatus,
+    equipmentName: params.equipmentName,
+    chordToleranceMm: params.chordToleranceMm ?? null,
+  });
+}
+
+export async function pickJobSheetPdfPath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_job_sheet_pdf_path", { defaultFilename });
+}
+
+export async function pickOutsourceZipPath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_outsource_zip_path", { defaultFilename });
+}
+
+export async function generateJobSheetPdf(params: {
+  outputPath: string;
+  projectId: number | null;
+  taskCode: string;
+  projectName: string;
+  contourSummary: ContourExtractionResult | null;
+  material: MaterialProfile | null;
+  equipment: EquipmentProfile | null;
+  layerPlan: LayerPlanResult | null;
+  nestingResult: NestingResult | null;
+  offsetMm: number;
+  toleranceMm: number;
+  chordToleranceMm?: number | null;
+  calibrationMode: CalibrationMode;
+  pxPerMm: number | null;
+}): Promise<JobSheetPdfResult> {
+  return invoke<JobSheetPdfResult>("generate_job_sheet_pdf", {
+    outputPath: params.outputPath,
+    projectId: params.projectId,
+    taskCode: params.taskCode,
+    projectName: params.projectName,
+    contourSummary: params.contourSummary,
+    material: params.material,
+    equipment: params.equipment,
+    layerPlan: params.layerPlan,
+    nestingResult: params.nestingResult,
+    offsetMm: params.offsetMm,
+    toleranceMm: params.toleranceMm,
+    chordToleranceMm: params.chordToleranceMm ?? null,
+    calibrationMode: params.calibrationMode,
+    pxPerMm: params.pxPerMm,
+  });
+}
+
+export async function exportOutsourcePackage(params: {
+  outputPath: string;
+  projectId: number | null;
+  taskCode: string;
+  projectName: string;
+  contourSummary: ContourExtractionResult | null;
+  material: MaterialProfile | null;
+  equipment: EquipmentProfile | null;
+  layerPlan: LayerPlanResult | null;
+  nestingResult: NestingResult | null;
+  offsetMm: number;
+  toleranceMm: number;
+  chordToleranceMm?: number | null;
+  calibrationMode: CalibrationMode;
+  pxPerMm: number | null;
+}): Promise<OutsourcePackageResult> {
+  return invoke<OutsourcePackageResult>("export_outsource_package", {
+    outputPath: params.outputPath,
+    projectId: params.projectId,
+    taskCode: params.taskCode,
+    projectName: params.projectName,
+    contourSummary: params.contourSummary,
+    material: params.material,
+    equipment: params.equipment,
+    layerPlan: params.layerPlan,
+    nestingResult: params.nestingResult,
+    offsetMm: params.offsetMm,
+    toleranceMm: params.toleranceMm,
+    chordToleranceMm: params.chordToleranceMm ?? null,
+    calibrationMode: params.calibrationMode,
+    pxPerMm: params.pxPerMm,
+  });
 }
 
 export async function generateLayerPlan(params: {

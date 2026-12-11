@@ -45,7 +45,7 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 
 | 组件 | 锁定版本 | 用途 |
 | --- | --- | --- |
-| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合与 DXF 导出） |
+| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合、分层、整板排版与碰撞校验、作业单 PDF、外协包 ZIP 与 DXF 导出） |
 | `ezdxf` | `1.4.5` | R2010 DXF 毫米图纸生成（`CUT` 闭合多段线 / `MARK` 标记 / `DIM` 尺寸标注） |
 | `opencv-python-headless` | `5.1.0.95` | 图像读取、ArUco 标记生成与检测（`cv2.aruco`）、透视校正、阈值分割、轮廓提取与距离变换 |
 | `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合与误差验证 |
@@ -55,8 +55,11 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 
 ```text
 red-phoenix-packstudio/
+├── .github/
+│   └── workflows/
+│       └── ci.yml                    # GitHub Actions CI：PR 自动运行前端 build、cargo test、Python unittest
 ├── AGENTS.md                         # Agent / 协作者工作约定（WIP=1、不提交、单位 mm）
-├── README.md                         # 项目说明、锁定版本、目录结构与本地启动指南
+├── README.md                         # 项目说明、锁定版本、目录结构、本地启动与 CI 验证命令
 ├── index.html                        # Vite 入口页面（标题 PackStudio）
 ├── package.json                      # 前端精确锁定依赖与 npm scripts
 ├── package-lock.json                 # npm 锁文件
@@ -65,14 +68,16 @@ red-phoenix-packstudio/
 ├── vite.config.ts                    # Vite 开发端口（1420）与构建配置
 ├── src/                              # Vue 3 + TypeScript 桌面界面
 │   ├── main.ts                       # 应用挂载入口
-│   ├── App.vue                       # 主界面：任务 / 取型 / 材料库三页签 + 侧车版本展示
+│   ├── App.vue                       # 主界面：任务 / 取型 / 材料库 / 设备库四页签 + 侧车版本展示
 │   ├── style.css                     # 基础样式（无第三方 CSS 框架）
 │   ├── env.d.ts                      # Vite 类型声明
 │   ├── components/
-│   │   ├── CaptureWorkspace.vue      # 取型工作区：ArUco 标定板 PDF、自动透视校正与质量检查、轮廓提取、分层内衬方案与 DXF 导出
-│   │   └── MaterialsWorkspace.vue    # 材料库页签：材料档案增删改、板厚规格（mm）、检测报告及定版状态管理
+│   │   ├── ResizableRightPane.vue    # 统一右侧可调宽（320–720px）/可收起持久化侧栏容器（双击恢复默认宽度）
+│   │   ├── CaptureWorkspace.vue      # 取型工作区：ArUco 标定、轮廓提取、分层内衬、整板排版、DXF/作业单 PDF/外协包 ZIP 导出
+│   │   ├── MaterialsWorkspace.vue    # 材料库页签：材料档案增删改、板厚规格（mm）、检测报告及定版状态管理
+│   │   └── EquipmentWorkspace.vue    # 设备库页签：振动刀/数控铣/激光/外协设备档案增删改（台面/切厚/刀宽 mm、输出格式与工艺约束）
 │   └── lib/
-│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目与材料库、ArUco 标定、轮廓、分层与 DXF 导出接口）
+│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目/材料/设备、标定、轮廓、分层、排版、作业单与外协包接口）
 ├── src-tauri/                        # Tauri 2 Rust 桌面壳
 │   ├── Cargo.toml                    # Rust 精确锁定依赖
 │   ├── Cargo.lock                    # Cargo 锁文件
@@ -87,11 +92,12 @@ red-phoenix-packstudio/
 │   │   ├── 0003_manual_contour_nodes.sql # 手动修正轮廓节点（mm）持久化字段
 │   │   ├── 0004_display_toggles.sql  # 画布图层显示开关持久化字段
 │   │   ├── 0005_aruco_calibration.sql # ArUco 自动标定方式、标记中心距（mm）与透视校正参数持久化字段
-│   │   └── 0006_materials_and_layers.sql # 材料库表（内置 EPE-DEFAULT 未定版占位档案）与分层方案持久化字段
+│   │   ├── 0006_materials_and_layers.sql # 材料库表（内置 EPE-DEFAULT 未定版占位档案）与分层方案持久化字段
+│   │   └── 0007_equipment_and_nesting.sql # 设备档案表（内置振动刀-默认、外协-默认）与排版持久化字段
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
-│       ├── lib.rs                    # Tauri 初始化、取型/材料库/分层/DXF 命令注册与退出清理
-│       ├── db.rs                     # SQLite 建库、顺序事务迁移、取型项目与材料档案 CRUD 与单元测试
+│       ├── lib.rs                    # Tauri 初始化、取型/材料库/设备库/分层/排版/作业单/外协包/DXF 命令注册与退出清理
+│       ├── db.rs                     # SQLite 建库、顺序事务迁移、取型项目/材料/设备 CRUD 与单元测试
 │       └── sidecar.rs                # Python 侧车进程生命周期管理与 stdio JSON-RPC
 └── sidecar/                          # Python 几何计算侧车进程
     ├── .python-version               # 锁定 Python 3.13.17
@@ -103,14 +109,20 @@ red-phoenix-packstudio/
     │   ├── calibration.py            # ArUco 标定板 PDF 生成、拍摄质量检查与四角透视正射校正
     │   ├── contour.py                # OpenCV 分割、像素-毫米标定、精确外扩与误差受控样条拟合
     │   ├── layers.py                 # 分层内衬自动算层与逐层独立缩放/外扩间隙几何计算（mm）
+    │   ├── nesting.py                # 矩形包围盒整板排版、自动分板、精确轮廓碰撞校验、工艺警示与排版 DXF 导出（mm）
+    │   ├── qrcode_gen.py             # 纯 Python ISO/IEC 18004 任务二维码生成器（Byte 模式，ECC-M）
+    │   ├── pdf_fonts.py              # TrueType 中文字体子集嵌入与 /ToUnicode CMap 生成（作业单与标定板 PDF 共用）
+    │   ├── job_sheet.py              # 一页一任务 A4 作业单 PDF 生成（含样品照片、矢量轮廓、材料表、分层表、验收勾选与二维码）
+    │   ├── outsource_pack.py         # 外协包 ZIP 打包（分层/排版 DXF + 作业单 PDF + 材料表 CSV/JSON + 清单说明）
     │   ├── dxf_export.py             # ezdxf 毫米 DXF 导出（0.1mm 弦高抽稀、单层/一层一文件/一文件多图层、层号与材料未定版标记）
-    │   └── server.py                 # stdio JSON-Lines 服务（含标定、轮廓、分层与 DXF 导出方法）
+    │   └── server.py                 # stdio JSON-Lines 服务（含标定、轮廓、分层、排版、作业单、外协包与 DXF 导出方法）
     └── tests/
         ├── test_server.py            # 侧车协议单元测试
         ├── test_calibration.py       # A4/A3 标定板 PDF、透视校正精度（≤2mm）与拍摄质量检查单元测试
         ├── test_contour.py           # 标定、轮廓精度、+5mm 外扩与样条误差单元测试
         ├── test_dxf_export.py        # DXF 图层、毫米单位、方向一致性与尺寸精度单元测试
-        └── test_layers.py            # 分层算层、逐层改间隙/缩放、两种分层 DXF 导出、材料未定版标记与 0.1mm 抽稀单元测试
+        ├── test_layers.py            # 分层算层、逐层改间隙/缩放、两种分层 DXF 导出、材料未定版标记与 0.1mm 抽稀单元测试
+        └── test_workshop.py          # 整板排版不重叠/自动分板、激光+EPE警告、QR解码、作业单 PDF 信息完整度与外协包 ZIP 单元测试
 ```
 
 ## 本地启动（macOS）
@@ -138,10 +150,14 @@ npm run tauri dev
 ```
 
 启动后将打开标题为 **PackStudio** 的 macOS 桌面窗口（默认进入 **取型** 页签）：
-- 顶部显示三个页签：**任务**（占位）、**取型**（正射照片轮廓提取与分层内衬设计）、**材料库**（本地 SQLite 材料档案管理）。
+- 顶部显示四个页签：**任务**（占位）、**取型**（正射照片轮廓提取、分层内衬、整板排版与导出）、**材料库**（本地 SQLite 材料档案管理）、**设备库**（本地 SQLite 设备档案管理）。
 - 在 **材料库** 页签中可完成：
   1. 维护材料档案（增删改、按类型/状态筛选与关键字搜索），涵盖名称、类型（表面 / 缓冲 / 阻隔 / 箱体）、牌号、供应商、密度（`kg/m³`）、板厚规格（`mm`）、pH、检测报告编号与有效期、状态（在用 / 未定版 / 停用）。
   2. 系统内置占位档案 `EPE-DEFAULT`（类型：缓冲，状态：未定版，板厚规格：`10 / 20 / 30 / 50 mm`）。
+- 在 **设备库** 页签中可完成：
+  1. 维护设备档案（增删改、按类型/状态筛选与关键字搜索），涵盖名称、类型（振动刀 / 数控铣 / 激光 / 外协）、型号、台面尺寸（`长 × 宽 mm`）、最大切厚（`mm`）、刀宽补偿（`mm`）、输出格式、状态。
+  2. 系统内置两个占位档案：`振动刀-默认`（DXF 输出）与 `外协-默认`（导出外协包 ZIP）。
+  3. 工艺约束：激光设备选用 EPE 材料时在工作区与作业单自动给出安全警告；数控铣仅建档案不生成刀路（输出格式锁定为「仅建档案」）。
 - 在 **取型** 页签中可完成：
   1. 在 **标定与透视校正** 面板生成可打印 **A4 / A3 ArUco 标定板 PDF**（`DICT_4X4_50`，四角 `ID 0/1/2/3`，印明标记中心距 `mm`、100 mm 校验尺、朝向十字线与 100% 实际大小打印说明）。
   2. 导入照片（JPG / PNG，支持点击导入或拖拽到画布）后自动检测四角 ArUco 标记并执行拍摄质量检查：识别成功则自动计算透视变换生成正射校正图、由标记中心距自动算出 `px/mm` 并直接进入轮廓分割管线；识别失败或质量异常时明确提示不合格项，并支持一键切回 **手动两点标定** 兜底。
@@ -149,8 +165,12 @@ npm run tauri dev
   4. 输入外扩间隙（`mm`）实时计算并叠加显示外扩轮廓（蓝色实线为原始拟合轮廓，红色虚线为外扩轮廓，并显示外扩包围盒及长宽增量）。
   5. 调整简化与样条拟合容差（默认 `0.5 mm`），右侧面板实时显示节点压缩比与实际最大拟合误差（`mm`），并支持手动拖动/删除轮廓节点。
   6. 在 **分层内衬方案（mm）** 面板选用材料档案（默认 `EPE-DEFAULT`）、输入器物高度（`mm`）与材料板厚（`mm`），自动计算层数（例如高度 `90 mm`、板厚 `30 mm` 自动生成 `3` 层 `L1/L2/L3`）并生成分层表；每层默认同外扩轮廓，支持逐层独立修改缩放比例（`%`）与间隙（`mm`），点击层行可在画布叠加高亮预览。选用「未定版」材料时，界面与导出文件自动附带 **「材料未定版」** 标记。
-  7. 点击 **导出 DXF**，支持导出分层方案（界面可选 **一文件多图层** `L1_CUT/L1_MARK/L1_DIM…` 或 **一层一个文件** `*_L1.dxf…`，每层带层号标记）或单层轮廓；所有 `CUT` 闭合多段线自动抽稀至弦高误差 `≤ 0.1 mm` 且尺寸误差 `≤ 0.1 mm`，导出结果明确显示抽稀前后顶点数、误差、文件路径与各层尺寸。
-- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v6`），标定、轮廓、分层方案及材料档案均持久化至本地 SQLite，重启自动恢复。
+  7. 在 **设备与整板排版（mm）** 面板选用设备档案、输入板材长宽与留边/间距（`mm`），将多层轮廓排到整张板材上（矩形包围盒排版 + 精确轮廓碰撞校验），实时预览排版图并显示利用率与最小间距；单板排不下时明确提示并自动分板，支持导出整板排版 DXF。
+  8. 在 **导出 DXF / 作业单 / 外协包（mm）** 面板支持：
+     - 导出分层/单层 DXF（**一文件多图层** `L1_CUT/L1_MARK/L1_DIM…` 或 **一层一个文件** `*_L1.dxf…`，弦高误差 `≤ 0.1 mm`）；
+     - 导出 **作业单 PDF（一页一任务 A4）**：含样品照片、矢量轮廓图与关键尺寸、材料表、分层表、间隙参数、设备档案名、试装验收勾选栏与任务二维码（内容为任务编号文本）；
+     - 导出 **外协包 ZIP**：将分层/排版 DXF + 作业单 PDF + 材料表（CSV / JSON）及清单说明打包为 `.zip`。
+- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v7`），标定、轮廓、分层方案、排版与材料/设备档案均持久化至本地 SQLite，重启自动恢复。
 
 ## ArUco 标定板规格与拍摄质量检查阈值
 
@@ -178,17 +198,22 @@ npm run tauri dev
 > 可选环境变量覆盖：
 > - `PACKSTUDIO_SIDECAR_PYTHON`：指定 Python 解释器路径（默认自动使用 `sidecar/.venv/bin/python`）
 > - `PACKSTUDIO_DB_PATH`：指定本地 SQLite 数据库文件路径
+> - `PACKSTUDIO_PDF_CJK_FONT`：可选覆盖 PDF 嵌入中文字体的 TrueType（`.ttf`/`.ttc`）路径（默认自动选用系统 TrueType 中文字体并做子集嵌入）
 
-## 验证与自检命令
+## 验证与 CI 自检命令（本地与 GitHub Actions 一致）
+
+GitHub Actions 工作流定义在 [.github/workflows/ci.yml](.github/workflows/ci.yml)（2026-12-11 定）：所有 PR 自动运行以下三项检查，任一失败（红灯）禁止合并。建议在仓库 `Settings → Branches → Branch protection rules`（`main`）中将 `Frontend Build`、`Rust Cargo Test`、`Python Sidecar Unittest` 设为必过状态检查（Required status checks）。
+
+本地自检请先安装锁定依赖（`npm ci` 与 `(cd sidecar && uv sync --frozen)`），再执行与 CI 完全一致的三条命令：
 
 ```bash
-# 前端 TypeScript 检查与构建
+# 1. 前端 TypeScript 检查与 Vite 构建（CI Job: Frontend Build）
 npm run build
 
-# Rust SQLite 迁移 + Rust↔Python 侧车双进程通信单元测试
+# 2. Rust SQLite 迁移、CRUD 与 Rust↔Python 侧车双进程通信测试（CI Job: Rust Cargo Test）
 source "$HOME/.cargo/env"
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# Python 侧车单元测试
+# 3. Python 几何/排版/作业单/外协包侧车单元测试（CI Job: Python Sidecar Unittest）
 (cd sidecar && .venv/bin/python -m unittest discover -s tests -v)
 ```

@@ -2,8 +2,8 @@ mod db;
 mod sidecar;
 
 use db::{
-    CaptureProject, DatabaseState, DatabaseStatus, MaterialInput, MaterialProfile,
-    SaveCaptureProjectInput,
+    CaptureProject, DatabaseState, DatabaseStatus, EquipmentInput, EquipmentProfile,
+    MaterialInput, MaterialProfile, SaveCaptureProjectInput,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -525,6 +525,259 @@ fn delete_material(
 }
 
 #[tauri::command]
+fn list_equipment(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<EquipmentProfile>, String> {
+    database.list_equipment()
+}
+
+#[tauri::command]
+fn create_equipment(
+    input: EquipmentInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<EquipmentProfile, String> {
+    database.create_equipment(&input)
+}
+
+#[tauri::command]
+fn update_equipment(
+    id: i64,
+    input: EquipmentInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<EquipmentProfile, String> {
+    database.update_equipment(id, &input)
+}
+
+#[tauri::command]
+fn delete_equipment(
+    id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    database.delete_equipment(id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn nest_layers(
+    layers: Value,
+    sheet_length_mm: f64,
+    sheet_width_mm: f64,
+    margin_mm: f64,
+    part_gap_mm: f64,
+    kerf_mm: f64,
+    allow_rotation: bool,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.nest_layers(
+        &layers,
+        sheet_length_mm,
+        sheet_width_mm,
+        margin_mm,
+        part_gap_mm,
+        kerf_mm,
+        allow_rotation,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn export_nested_dxf(
+    output_path: String,
+    nesting_result: Value,
+    project_name: String,
+    task_code: String,
+    material_name: String,
+    material_status: String,
+    equipment_name: String,
+    chord_tolerance_mm: Option<f64>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.export_nested_dxf(
+        &output_path,
+        &nesting_result,
+        &project_name,
+        &task_code,
+        &material_name,
+        &material_status,
+        &equipment_name,
+        chord_tolerance_mm,
+    )
+}
+
+#[tauri::command]
+async fn pick_job_sheet_pdf_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    let safe_name =
+        sanitize_default_filename_with_ext(&default_filename, "pdf", "packstudio_jobsheet.pdf");
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("保存作业单 PDF")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("PDF 文档", &["pdf"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_pdf_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            if !has_pdf_ext {
+                path.set_extension("pdf");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+async fn pick_outsource_zip_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    let safe_name =
+        sanitize_default_filename_with_ext(&default_filename, "zip", "packstudio_outsource.zip");
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导出外协包 (ZIP)")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("ZIP 压缩包", &["zip"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_zip_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false);
+            if !has_zip_ext {
+                path.set_extension("zip");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+fn resolve_optional_photo_for_report(
+    project_id: Option<i64>,
+    database: &DatabaseState,
+) -> (Option<String>, Option<String>) {
+    let Some(pid) = project_id else {
+        return (None, None);
+    };
+    let Ok(project) = database.get_capture_project(pid) else {
+        return (None, None);
+    };
+    let photo_path = if project.calibration_mode == "auto" && project.rectified_photo_path.is_some()
+    {
+        project.rectified_photo_path.or(project.photo_path)
+    } else {
+        project.photo_path
+    };
+    (photo_path, project.photo_filename)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn generate_job_sheet_pdf(
+    output_path: String,
+    project_id: Option<i64>,
+    task_code: String,
+    project_name: String,
+    contour_summary: Option<Value>,
+    material: Option<Value>,
+    equipment: Option<Value>,
+    layer_plan: Option<Value>,
+    nesting_result: Option<Value>,
+    offset_mm: f64,
+    tolerance_mm: f64,
+    chord_tolerance_mm: Option<f64>,
+    calibration_mode: String,
+    px_per_mm: Option<f64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
+    sidecar.generate_job_sheet_pdf(
+        &output_path,
+        &task_code,
+        &project_name,
+        photo_path.as_deref(),
+        photo_filename.as_deref(),
+        contour_summary.as_ref(),
+        material.as_ref(),
+        equipment.as_ref(),
+        layer_plan.as_ref(),
+        nesting_result.as_ref(),
+        offset_mm,
+        tolerance_mm,
+        chord_tolerance_mm,
+        &calibration_mode,
+        px_per_mm,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn export_outsource_package(
+    output_path: String,
+    project_id: Option<i64>,
+    task_code: String,
+    project_name: String,
+    contour_summary: Option<Value>,
+    material: Option<Value>,
+    equipment: Option<Value>,
+    layer_plan: Option<Value>,
+    nesting_result: Option<Value>,
+    offset_mm: f64,
+    tolerance_mm: f64,
+    chord_tolerance_mm: Option<f64>,
+    calibration_mode: String,
+    px_per_mm: Option<f64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
+    sidecar.export_outsource_package(
+        &output_path,
+        &task_code,
+        &project_name,
+        photo_path.as_deref(),
+        photo_filename.as_deref(),
+        contour_summary.as_ref(),
+        material.as_ref(),
+        equipment.as_ref(),
+        layer_plan.as_ref(),
+        nesting_result.as_ref(),
+        offset_mm,
+        tolerance_mm,
+        chord_tolerance_mm,
+        &calibration_mode,
+        px_per_mm,
+    )
+}
+
+#[tauri::command]
 fn generate_layer_plan(
     base_polyline_mm: Vec<[f64; 2]>,
     artifact_height_mm: f64,
@@ -753,8 +1006,18 @@ pub fn run() {
             create_material,
             update_material,
             delete_material,
+            list_equipment,
+            create_equipment,
+            update_equipment,
+            delete_equipment,
             generate_layer_plan,
-            export_layered_dxf
+            export_layered_dxf,
+            nest_layers,
+            export_nested_dxf,
+            pick_job_sheet_pdf_path,
+            pick_outsource_zip_path,
+            generate_job_sheet_pdf,
+            export_outsource_package
         ])
         .build(tauri::generate_context!())
         .expect("error while building PackStudio Tauri application");
