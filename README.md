@@ -45,9 +45,9 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 
 | 组件 | 锁定版本 | 用途 |
 | --- | --- | --- |
-| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（正射照片标定、OpenCV 分割、外扩、样条拟合与 DXF 导出） |
+| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合与 DXF 导出） |
 | `ezdxf` | `1.4.5` | R2010 DXF 毫米图纸生成（`CUT` 闭合多段线 / `MARK` 标记 / `DIM` 尺寸标注） |
-| `opencv-python-headless` | `5.1.0.95` | 图像读取、阈值分割、轮廓提取、距离变换与简化 |
+| `opencv-python-headless` | `5.1.0.95` | 图像读取、ArUco 标记生成与检测（`cv2.aruco`）、透视校正、阈值分割、轮廓提取与距离变换 |
 | `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合与误差验证 |
 | `hatchling`（build-system） | `1.29.0` | Python 包构建后端 |
 
@@ -69,9 +69,9 @@ red-phoenix-packstudio/
 │   ├── style.css                     # 基础样式（无第三方 CSS 框架）
 │   ├── env.d.ts                      # Vite 类型声明
 │   ├── components/
-│   │   └── CaptureWorkspace.vue      # 取型工作区：照片导入、标定尺选点、毫米轮廓与外扩叠加、参数保存、DXF 导出
+│   │   └── CaptureWorkspace.vue      # 取型工作区：ArUco 标定板 PDF、自动透视校正与质量检查、手动两点兜底、毫米轮廓与 DXF 导出
 │   └── lib/
-│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目、轮廓与 DXF 导出接口）
+│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目、ArUco 标定/PDF、轮廓与 DXF 导出接口）
 ├── src-tauri/                        # Tauri 2 Rust 桌面壳
 │   ├── Cargo.toml                    # Rust 精确锁定依赖
 │   ├── Cargo.lock                    # Cargo 锁文件
@@ -84,7 +84,8 @@ red-phoenix-packstudio/
 │   │   ├── 0001_init.sql             # 初始迁移
 │   │   ├── 0002_capture_projects.sql # 取型项目与标定/阈值/外扩/容差参数持久化表
 │   │   ├── 0003_manual_contour_nodes.sql # 手动修正轮廓节点（mm）持久化字段
-│   │   └── 0004_display_toggles.sql  # 画布图层显示开关持久化字段
+│   │   ├── 0004_display_toggles.sql  # 画布图层显示开关持久化字段
+│   │   └── 0005_aruco_calibration.sql # ArUco 自动标定方式、标记中心距（mm）与透视校正参数持久化字段
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
 │       ├── lib.rs                    # Tauri 初始化、取型命令注册与退出清理
@@ -97,11 +98,13 @@ red-phoenix-packstudio/
     ├── packstudio_sidecar/
     │   ├── __init__.py               # 服务名与版本号（0.1.0）
     │   ├── __main__.py               # `python -m packstudio_sidecar` 入口
+    │   ├── calibration.py            # ArUco 标定板 PDF 生成、拍摄质量检查与四角透视正射校正
     │   ├── contour.py                # OpenCV 分割、像素-毫米标定、精确外扩与误差受控样条拟合
     │   ├── dxf_export.py             # ezdxf 毫米 DXF 导出（CUT 闭合多段线 / MARK / DIM）
-    │   └── server.py                 # stdio JSON-Lines 服务（version / inspect_image / calibrate_scale / extract_contour / refit_manual_contour / export_dxf）
+    │   └── server.py                 # stdio JSON-Lines 服务（含标定板 PDF、ArUco 自动标定、轮廓与 DXF 方法）
     └── tests/
         ├── test_server.py            # 侧车协议单元测试
+        ├── test_calibration.py       # A4/A3 标定板 PDF、透视校正精度（≤2mm）与拍摄质量检查单元测试
         ├── test_contour.py           # 标定、轮廓精度、+5mm 外扩与样条误差单元测试
         └── test_dxf_export.py        # DXF 图层、毫米单位、方向一致性与尺寸精度单元测试
 ```
@@ -133,13 +136,36 @@ npm run tauri dev
 启动后将打开标题为 **PackStudio** 的 macOS 桌面窗口（默认进入 **取型** 页签）：
 - 顶部显示三个页签：**任务**（占位）、**取型**（正射照片轮廓提取）、**材料库**（占位）。
 - 在 **取型** 页签中可完成：
-  1. 导入正射照片（JPG / PNG，支持点击导入或拖拽到画布，照片与项目参数自动保存到本地应用数据目录与 SQLite）。
-  2. 点击 **点选标定尺端点** 在照片上选取标定尺两个端点（支持滚轮缩放、拖动画布、拖动端点微调），输入实际长度（`mm`），由 Python 侧车计算并显示 `px/mm` 换算比例。
-  3. 使用 OpenCV 背景分割提取主体轮廓（支持自动/暗主体/亮主体极性、阈值滑杆与自动 Otsu），以毫米坐标叠加显示原始拟合轮廓与包围盒长宽（`mm`）。
+  1. 在 **标定与透视校正** 面板生成可打印 **A4 / A3 ArUco 标定板 PDF**（`DICT_4X4_50`，四角 `ID 0/1/2/3`，印明标记中心距 `mm`、100 mm 校验尺、朝向十字线与 100% 实际大小打印说明）。
+  2. 导入照片（JPG / PNG，支持点击导入或拖拽到画布）后自动检测四角 ArUco 标记并执行拍摄质量检查：识别成功则自动计算透视变换生成正射校正图、由标记中心距自动算出 `px/mm` 并直接进入轮廓分割管线；识别失败或质量异常时明确提示不合格项，并支持一键切回 **手动两点标定** 兜底。
+  3. 使用 OpenCV 背景分割提取主体轮廓（支持自动/暗主体/亮主体极性、阈值滑杆与自动 Otsu），以毫米坐标叠加显示原始拟合轮廓与包围盒长宽（`mm`），测量区同步显示当前标定方式（自动校正 / 手动两点）。
   4. 输入外扩间隙（`mm`）实时计算并叠加显示外扩轮廓（蓝色实线为原始拟合轮廓，红色虚线为外扩轮廓，并显示外扩包围盒及长宽增量）。
-  5. 调整简化与样条拟合容差（默认 `0.5 mm`），右侧面板实时显示节点压缩比与实际最大拟合误差（`mm`）。
+  5. 调整简化与样条拟合容差（默认 `0.5 mm`），右侧面板实时显示节点压缩比与实际最大拟合误差（`mm`），并支持手动拖动/删除轮廓节点。
   6. 点击 **导出 DXF**，通过系统保存对话框选择路径生成毫米单位 DXF（固定 `CUT` 闭合切割多段线、`MARK` 中心十字/任务编号/项目名/导出时间/间隙参数、`DIM` 包围盒尺寸标注），导出后界面展示文件路径与轮廓关键尺寸。
-- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v4`）。
+- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v5`），标定方式、标记中心距、校正参数与轮廓结果均随项目持久化，重启自动恢复。
+
+## ArUco 标定板规格与拍摄质量检查阈值
+
+### 标定板规格（单位：mm）
+
+| 规格 | 纸张尺寸（横向） | ArUco 字典与 ID | 单个标记边长 | 标记中心距（水平 × 垂直） | 校验与朝向元素 |
+| --- | --- | --- | --- | --- | --- |
+| `A4` | `297.0 × 210.0 mm` | `DICT_4X4_50`（`0` 左上 / `1` 右上 / `2` 右下 / `3` 左下） | `30.0 mm` | `240.0 × 150.0 mm` | `100 mm` 校验尺 + 中心朝向十字线（`TOP / 上`） |
+| `A3` | `420.0 × 297.0 mm` | `DICT_4X4_50`（`0` 左上 / `1` 右上 / `2` 右下 / `3` 左下） | `40.0 mm` | `340.0 × 220.0 mm` | `100 mm` 校验尺 + 中心朝向十字线（`TOP / 上`） |
+
+> 打印时务必选择 **100% 实际大小（关闭缩放/适配页面）**，打印完成后用钢尺实测板面 `100 mm` 校验尺确认无缩放误差；若以屏幕显示拍摄，可在界面将标定板设为 **自定义** 并填入实测标记中心距（`mm`）。
+
+### 拍摄质量检查阈值常量
+
+以下阈值以常量形式定义在 [sidecar/packstudio_sidecar/calibration.py](sidecar/packstudio_sidecar/calibration.py) 中，任一项超阈值即在界面提示重拍并标明具体不合格项：
+
+| 检查项 | 常量名 | 默认阈值 | 判定规则 |
+| --- | --- | --- | --- |
+| 清晰度归一化最大边长 | `QUALITY_EVAL_MAX_DIM_PX` | `1200`（px） | 计算拉普拉斯方差前若图像长边大于 `1200 px`，先等比缩放至 `1200 px`，确保不同像素相机阈值一致 |
+| 画面模糊（拉普拉斯方差） | `QUALITY_MIN_LAPLACIAN_VAR` | `60.0` | `cv2.Laplacian(gray_eval, CV_64F).var() < 60.0` 判定为 **画面模糊**，提示重新对焦拍摄 |
+| 过曝像素灰度阈值 | `QUALITY_OVEREXPOSED_GRAY_THRESHOLD` | `250`（0–255） | 灰度值 `≥ 250` 的像素计为过曝/强反光像素 |
+| 强反光（过曝像素占比） | `QUALITY_MAX_OVEREXPOSED_RATIO` | `0.15`（15.0%） | 过曝像素占比 `> 15.0%` 判定为 **强反光/过曝**，提示调整灯光角度或降低曝光后重拍 |
+| 标记缺角（四角完整度） | `QUALITY_REQUIRED_MARKER_COUNT` | `4`（`ID 0/1/2/3`） | 有效识别的 `DICT_4X4_50` 四角标记数量 `< 4` 判定为 **标记缺角**，列出缺失角标 ID，提示消除遮挡重拍并支持一键切回手动两点标定 |
 
 > 可选环境变量覆盖：
 > - `PACKSTUDIO_SIDECAR_PYTHON`：指定 Python 解释器路径（默认自动使用 `sidecar/.venv/bin/python`）

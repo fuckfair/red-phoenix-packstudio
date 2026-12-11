@@ -1,24 +1,33 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
+  autoCalibrateCapturePhoto,
   calibrateCaptureScale,
   createCaptureProject,
   deleteCaptureProject,
   exportCaptureDxf,
   extractCaptureContour,
+  generateCalibrationBoardPdf,
   importCapturePhoto,
   inspectCapturePhoto,
   listCaptureProjects,
+  pickCalibrationBoardPdfPath,
   pickDxfSavePath,
   readCapturePhotoObjectUrl,
   refitCaptureManualContour,
   saveCaptureProject,
   type BezierSegmentMm,
+  type BoardPreset,
+  type CalibrationBoardPdfResult,
+  type CalibrationMode,
   type CaptureProject,
   type ContourExtractionResult,
   type DxfExportResult,
   type FittedContourMm,
   type ForegroundMode,
+  type PhotoQualityIssue,
+  type PhotoQualityReport,
+  type StoredCalibrationParams,
 } from "../lib/tauri";
 
 const PREVIEW_MAX_DIM_PX = 1200;
@@ -26,6 +35,11 @@ const SLIDER_DEBOUNCE_MS = 150;
 const NUMBER_FINALIZE_MS = 500;
 const DOUBLE_CLICK_MS = 380;
 const MAX_NODE_HISTORY = 50;
+
+const BOARD_PRESET_SPECS: Record<"A4" | "A3", { dxMm: number; dyMm: number }> = {
+  A4: { dxMm: 240, dyMm: 150 },
+  A3: { dxMm: 340, dyMm: 220 },
+};
 
 const emit = defineEmits<{
   (e: "db-updated"): void;
@@ -38,16 +52,32 @@ const projectName = ref<string>("默认取型项目");
 const saveState = ref<"idle" | "saving" | "saved" | "error">("idle");
 const saveError = ref<string | null>(null);
 
-// Photo state
+// Photo state (original photo + optional perspective-rectified orthophoto)
 const photoFilename = ref<string | null>(null);
-const photoWidthPx = ref<number>(0);
-const photoHeightPx = ref<number>(0);
+const origPhotoWidthPx = ref<number>(0);
+const origPhotoHeightPx = ref<number>(0);
+const rectifiedPhotoPath = ref<string | null>(null);
+const rectifiedWidthPx = ref<number>(0);
+const rectifiedHeightPx = ref<number>(0);
 const photoUrl = ref<string | null>(null);
 const photoLoading = ref<boolean>(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dragOverCanvas = ref<boolean>(false);
 
-// Calibration state (pixel endpoints + actual length in mm -> px_per_mm from Python sidecar)
+// Calibration state: ArUco auto-calibration (default) + manual two-point fallback
+const calibrationMode = ref<CalibrationMode>("auto");
+const boardPreset = ref<BoardPreset>("A4");
+const markerCenterDxMm = ref<number>(240);
+const markerCenterDyMm = ref<number>(150);
+const calibrationParams = ref<StoredCalibrationParams | null>(null);
+const autoCalibratingBusy = ref<boolean>(false);
+
+// Printable ArUco calibration board PDF export state
+const generatingBoardPdf = ref<boolean>(false);
+const boardPdfError = ref<string | null>(null);
+const lastBoardPdfResult = ref<CalibrationBoardPdfResult | null>(null);
+
+// Manual calibration state (pixel endpoints + actual length in mm -> px_per_mm from Python sidecar)
 const calibratingMode = ref<boolean>(false);
 const p1Px = ref<[number, number] | null>(null);
 const p2Px = ref<[number, number] | null>(null);
@@ -142,12 +172,56 @@ let lastPreviewKey: string | null = null;
 let lastFullResKey: string | null = null;
 let lastManualKey: string | null = null;
 
+const isUsingRectifiedPhoto = computed<boolean>(
+  () =>
+    calibrationMode.value === "auto" &&
+    rectifiedPhotoPath.value !== null &&
+    rectifiedWidthPx.value > 0 &&
+    rectifiedHeightPx.value > 0
+);
+
+const photoWidthPx = computed<number>(() =>
+  isUsingRectifiedPhoto.value ? rectifiedWidthPx.value : origPhotoWidthPx.value
+);
+
+const photoHeightPx = computed<number>(() =>
+  isUsingRectifiedPhoto.value ? rectifiedHeightPx.value : origPhotoHeightPx.value
+);
+
 const hasPhoto = computed<boolean>(
   () => photoUrl.value !== null && photoWidthPx.value > 0 && photoHeightPx.value > 0
 );
 
 const isCalibrated = computed<boolean>(
   () => pxPerMm.value !== null && Number.isFinite(pxPerMm.value) && pxPerMm.value > 0
+);
+
+const qualityReport = computed<PhotoQualityReport | null>(
+  () => calibrationParams.value?.quality ?? null
+);
+
+const qualityIssues = computed<PhotoQualityIssue[]>(() => qualityReport.value?.issues ?? []);
+
+const hasQualityWarning = computed<boolean>(() => qualityIssues.value.length > 0);
+
+const autoCalibrationFailed = computed<boolean>(
+  () =>
+    calibrationMode.value === "auto" &&
+    calibrationParams.value !== null &&
+    !calibrationParams.value.success
+);
+
+const detectedMarkersOverlay = computed(() => {
+  if (calibrationMode.value !== "auto" || isUsingRectifiedPhoto.value) return [];
+  return calibrationParams.value?.detected_markers ?? [];
+});
+
+const calibrationMethodLabel = computed<string>(() =>
+  calibrationMode.value === "auto" ? "ArUco 自动标定（透视校正）" : "手动两点标定"
+);
+
+const calibrationMethodShort = computed<string>(() =>
+  calibrationMode.value === "auto" ? "ArUco 自动标定" : "手动两点标定"
 );
 
 const mmPerPx = computed<number | null>(() => {
@@ -266,6 +340,9 @@ function normalizedToleranceMm(): number {
 function buildAutoParamKey(): string {
   return JSON.stringify({
     projectId: activeProjectId.value,
+    calibrationMode: calibrationMode.value,
+    useRectified: isUsingRectifiedPhoto.value,
+    rectifiedPhotoPath: rectifiedPhotoPath.value,
     pxPerMm: pxPerMm.value,
     threshold: normalizedThreshold(),
     foregroundMode: foregroundMode.value,
@@ -385,17 +462,32 @@ const offsetBboxScreen = computed(() => {
 });
 
 const calibrationLabelScreen = computed(() => {
-  if (!p1Px.value || !p2Px.value) return null;
+  if (calibrationMode.value !== "manual" || !p1Px.value || !p2Px.value) return null;
   const midX = (p1Px.value[0] + p2Px.value[0]) / 2;
   const midY = (p1Px.value[1] + p2Px.value[1]) / 2;
   return imageToViewport(midX, midY);
 });
 
 const p1Screen = computed(() =>
-  p1Px.value ? imageToViewport(p1Px.value[0], p1Px.value[1]) : null
+  calibrationMode.value === "manual" && p1Px.value
+    ? imageToViewport(p1Px.value[0], p1Px.value[1])
+    : null
 );
 const p2Screen = computed(() =>
-  p2Px.value ? imageToViewport(p2Px.value[0], p2Px.value[1]) : null
+  calibrationMode.value === "manual" && p2Px.value
+    ? imageToViewport(p2Px.value[0], p2Px.value[1])
+    : null
+);
+
+const detectedMarkersScreen = computed(() =>
+  detectedMarkersOverlay.value.map((marker) => {
+    const center = imageToViewport(marker.center_px[0], marker.center_px[1]);
+    return {
+      ...marker,
+      left: center.left,
+      top: center.top,
+    };
+  })
 );
 
 function revokeCurrentPhotoUrl(): void {
@@ -703,6 +795,13 @@ async function persistProjectNow(): Promise<void> {
       show_offset_contour: showOffsetContour.value,
       show_bbox: showBbox.value,
       edit_nodes_mode: editNodesMode.value,
+      calibration_mode: calibrationMode.value,
+      board_preset: boardPreset.value,
+      marker_center_dx_mm: normalizedMarkerDxMm(),
+      marker_center_dy_mm: normalizedMarkerDyMm(),
+      calibration_params_json: calibrationParams.value
+        ? JSON.stringify(calibrationParams.value)
+        : null,
     });
     upsertProjectInList(saved);
     saveState.value = "saved";
@@ -825,6 +924,195 @@ function upsertProjectInList(project: CaptureProject): void {
   }
 }
 
+function normalizedMarkerDxMm(): number {
+  const val = Number(markerCenterDxMm.value);
+  return Number.isFinite(val) && val > 0 ? val : 240;
+}
+
+function normalizedMarkerDyMm(): number {
+  const val = Number(markerCenterDyMm.value);
+  return Number.isFinite(val) && val > 0 ? val : 150;
+}
+
+function parseCalibrationParams(raw: string | null): StoredCalibrationParams | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as StoredCalibrationParams;
+  } catch {
+    return null;
+  }
+}
+
+async function loadActivePhotoUrl(projectId: number, useRectified: boolean): Promise<void> {
+  revokeCurrentPhotoUrl();
+  photoLoading.value = true;
+  try {
+    photoUrl.value = await readCapturePhotoObjectUrl(
+      projectId,
+      photoFilename.value,
+      useRectified
+    );
+    await nextTick();
+    fitToViewport();
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    photoLoading.value = false;
+  }
+}
+
+async function handleGenerateBoardPdf(paperSize: "A4" | "A3"): Promise<void> {
+  if (generatingBoardPdf.value) return;
+  boardPdfError.value = null;
+  generatingBoardPdf.value = true;
+  try {
+    const defaultName = `PackStudio_ArUco_Board_${paperSize}.pdf`;
+    const chosenPath = await pickCalibrationBoardPdfPath(defaultName);
+    if (!chosenPath) return;
+    const res = await generateCalibrationBoardPdf(chosenPath, paperSize);
+    lastBoardPdfResult.value = res;
+  } catch (err) {
+    boardPdfError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    generatingBoardPdf.value = false;
+  }
+}
+
+async function runAutoCalibrationAndExtract(): Promise<void> {
+  if (activeProjectId.value === null || origPhotoWidthPx.value <= 0) return;
+  const dxMm = normalizedMarkerDxMm();
+  const dyMm = normalizedMarkerDyMm();
+
+  cancelPendingCompute();
+  autoCalibratingBusy.value = true;
+  errorMessage.value = null;
+  calibratingMode.value = false;
+
+  try {
+    const { project, calibration } = await autoCalibrateCapturePhoto({
+      projectId: activeProjectId.value,
+      boardPreset: boardPreset.value,
+      markerCenterDxMm: dxMm,
+      markerCenterDyMm: dyMm,
+    });
+    upsertProjectInList(project);
+    calibrationMode.value = "auto";
+    boardPreset.value = project.board_preset;
+    markerCenterDxMm.value = project.marker_center_dx_mm;
+    markerCenterDyMm.value = project.marker_center_dy_mm;
+    rectifiedPhotoPath.value = project.rectified_photo_path;
+    rectifiedWidthPx.value = project.rectified_width_px ?? 0;
+    rectifiedHeightPx.value = project.rectified_height_px ?? 0;
+    calibrationParams.value = parseCalibrationParams(project.calibration_params_json);
+    manualControlPointsMm.value = null;
+    clearNodeHistory();
+    resetComputeKeys();
+    contourResult.value = null;
+
+    if (calibration.success && project.rectified_photo_path && project.px_per_mm) {
+      pxPerMm.value = project.px_per_mm;
+      thresholdValue.value = project.threshold_value;
+      await loadActivePhotoUrl(project.id, true);
+      await runContourExtraction({ preview: false, saveImmediately: true });
+    } else {
+      pxPerMm.value = null;
+      await loadActivePhotoUrl(project.id, false);
+    }
+    emit("db-updated");
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    autoCalibratingBusy.value = false;
+  }
+}
+
+async function switchCalibrationMode(nextMode: CalibrationMode): Promise<void> {
+  if (calibrationMode.value === nextMode && nextMode === "manual") {
+    if (hasPhoto.value && !isCalibrated.value) {
+      calibratingMode.value = true;
+    }
+    return;
+  }
+
+  cancelPendingCompute();
+  calibrationMode.value = nextMode;
+  manualControlPointsMm.value = null;
+  clearNodeHistory();
+  resetComputeKeys();
+  contourResult.value = null;
+  errorMessage.value = null;
+
+  if (nextMode === "manual") {
+    if (activeProjectId.value !== null && origPhotoWidthPx.value > 0) {
+      await loadActivePhotoUrl(activeProjectId.value, false);
+      if (p1Px.value && p2Px.value && calibrationLengthMm.value > 0) {
+        await runCalibrationAndExtract();
+      } else {
+        pxPerMm.value = null;
+        calibratingMode.value = true;
+        await persistProjectNow();
+      }
+    } else {
+      pxPerMm.value = null;
+      await persistProjectNow();
+    }
+    return;
+  }
+
+  // Switch to ArUco auto-calibration mode
+  calibratingMode.value = false;
+  if (activeProjectId.value !== null && origPhotoWidthPx.value > 0) {
+    await runAutoCalibrationAndExtract();
+  } else {
+    pxPerMm.value = null;
+    await persistProjectNow();
+  }
+}
+
+function selectBoardPreset(preset: BoardPreset): void {
+  boardPreset.value = preset;
+  if (preset === "A4" || preset === "A3") {
+    markerCenterDxMm.value = BOARD_PRESET_SPECS[preset].dxMm;
+    markerCenterDyMm.value = BOARD_PRESET_SPECS[preset].dyMm;
+  }
+  if (calibrationMode.value === "auto" && origPhotoWidthPx.value > 0) {
+    void runAutoCalibrationAndExtract();
+  } else {
+    scheduleAutoSave();
+  }
+}
+
+function onMarkerSpacingInput(): void {
+  if (hydrating) return;
+  const dx = Number(markerCenterDxMm.value);
+  const dy = Number(markerCenterDyMm.value);
+  if (Math.abs(dx - 240) < 1e-6 && Math.abs(dy - 150) < 1e-6) {
+    boardPreset.value = "A4";
+  } else if (Math.abs(dx - 340) < 1e-6 && Math.abs(dy - 220) < 1e-6) {
+    boardPreset.value = "A3";
+  } else {
+    boardPreset.value = "custom";
+  }
+  scheduleAutoSave();
+}
+
+function onMarkerSpacingCommit(): void {
+  if (hydrating) return;
+  onMarkerSpacingInput();
+  const dx = Number(markerCenterDxMm.value);
+  const dy = Number(markerCenterDyMm.value);
+  if (
+    calibrationMode.value === "auto" &&
+    origPhotoWidthPx.value > 0 &&
+    Number.isFinite(dx) &&
+    dx > 0 &&
+    Number.isFinite(dy) &&
+    dy > 0
+  ) {
+    void runAutoCalibrationAndExtract();
+  }
+}
+
 async function runCalibrationAndExtract(): Promise<void> {
   if (!p1Px.value || !p2Px.value) {
     errorMessage.value = "请先在照片上点选标定尺的两个端点。";
@@ -836,6 +1124,7 @@ async function runCalibrationAndExtract(): Promise<void> {
     return;
   }
 
+  calibrationMode.value = "manual";
   calibratingBusy.value = true;
   errorMessage.value = null;
   try {
@@ -906,6 +1195,7 @@ async function runContourExtraction(options: {
       offsetMm: normalizedOffsetMm(),
       toleranceMm: normalizedToleranceMm(),
       previewMaxDim: options.preview ? PREVIEW_MAX_DIM_PX : null,
+      useRectified: isUsingRectifiedPhoto.value,
     });
 
     if (mySeq !== computeSeq) return;
@@ -1209,7 +1499,7 @@ async function applyOtsuThreshold(): Promise<void> {
   cancelPendingCompute();
   errorMessage.value = null;
   try {
-    const info = await inspectCapturePhoto(activeProjectId.value);
+    const info = await inspectCapturePhoto(activeProjectId.value, isUsingRectifiedPhoto.value);
     thresholdValue.value = info.suggested_threshold;
     manualControlPointsMm.value = null;
     lastManualKey = null;
@@ -1242,7 +1532,8 @@ async function handleSelectedFile(file: File): Promise<void> {
     const { project } = await importCapturePhoto(activeProjectId.value, file);
     upsertProjectInList(project);
     await hydrateProject(project);
-    calibratingMode.value = true;
+    // Requirement 2: automatically detect 4 ArUco markers & rectify right after photo import.
+    await runAutoCalibrationAndExtract();
     emit("db-updated");
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
@@ -1288,8 +1579,16 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
   lastExportSignature.value = null;
   copiedExportPath.value = false;
   photoFilename.value = project.photo_filename;
-  photoWidthPx.value = project.photo_width_px ?? 0;
-  photoHeightPx.value = project.photo_height_px ?? 0;
+  origPhotoWidthPx.value = project.photo_width_px ?? 0;
+  origPhotoHeightPx.value = project.photo_height_px ?? 0;
+  rectifiedPhotoPath.value = project.rectified_photo_path;
+  rectifiedWidthPx.value = project.rectified_width_px ?? 0;
+  rectifiedHeightPx.value = project.rectified_height_px ?? 0;
+  calibrationMode.value = project.calibration_mode ?? "auto";
+  boardPreset.value = project.board_preset ?? "A4";
+  markerCenterDxMm.value = project.marker_center_dx_mm ?? 240;
+  markerCenterDyMm.value = project.marker_center_dy_mm ?? 150;
+  calibrationParams.value = parseCalibrationParams(project.calibration_params_json);
 
   if (project.calibration_p1_x_px !== null && project.calibration_p1_y_px !== null) {
     p1Px.value = [project.calibration_p1_x_px, project.calibration_p1_y_px];
@@ -1344,19 +1643,18 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     contourResult.value = null;
   }
 
-  calibratingMode.value = Boolean(project.photo_path) && project.px_per_mm === null;
+  calibratingMode.value =
+    calibrationMode.value === "manual" &&
+    Boolean(project.photo_path) &&
+    project.px_per_mm === null;
 
   if (project.photo_path) {
-    photoLoading.value = true;
-    try {
-      photoUrl.value = await readCapturePhotoObjectUrl(project.id, project.photo_filename);
-      await nextTick();
-      fitToViewport();
-    } catch (err) {
-      errorMessage.value = err instanceof Error ? err.message : String(err);
-    } finally {
-      photoLoading.value = false;
-    }
+    const useRectified =
+      calibrationMode.value === "auto" &&
+      Boolean(project.rectified_photo_path) &&
+      (project.rectified_width_px ?? 0) > 0 &&
+      (project.rectified_height_px ?? 0) > 0;
+    await loadActivePhotoUrl(project.id, useRectified);
   }
 
   // Seed dedup keys from restored result so opening a saved project does not recompute needlessly.
@@ -1715,8 +2013,8 @@ onBeforeUnmount(() => {
                 />
               </g>
 
-              <!-- Calibration ruler line -->
-              <g v-if="p1Px && p2Px">
+              <!-- Calibration ruler line (manual mode only) -->
+              <g v-if="calibrationMode === 'manual' && p1Px && p2Px">
                 <line
                   :x1="p1Px[0]"
                   :y1="p1Px[1]"
@@ -1736,11 +2034,33 @@ onBeforeUnmount(() => {
                   vector-effect="non-scaling-stroke"
                 />
               </g>
+
+              <!-- Partially detected ArUco markers on original photo when auto calibration failed -->
+              <g v-if="detectedMarkersOverlay.length > 0">
+                <polygon
+                  v-for="marker in detectedMarkersOverlay"
+                  :key="`aruco-poly-${marker.id}`"
+                  :points="marker.corners_px.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ')"
+                  fill="rgba(22, 163, 74, 0.18)"
+                  stroke="#16a34a"
+                  stroke-width="2.4"
+                  vector-effect="non-scaling-stroke"
+                />
+              </g>
             </svg>
           </div>
 
           <!-- Screen-space crisp interactive handles & dimension callouts -->
           <div class="screen-overlay">
+            <!-- Detected ArUco marker ID tags (shown on original photo when auto calibration failed) -->
+            <div
+              v-for="marker in detectedMarkersScreen"
+              :key="`aruco-tag-${marker.id}`"
+              class="dim-pill dim-pill-aruco"
+              :style="{ left: `${marker.left}px`, top: `${marker.top}px` }"
+            >
+              ID {{ marker.id }} ({{ marker.corner_label }})
+            </div>
             <!-- Draggable contour control nodes -->
             <button
               v-for="node in contourNodesScreen"
@@ -1839,12 +2159,36 @@ onBeforeUnmount(() => {
             </template>
           </div>
 
-          <!-- Top-left guidance banner -->
-          <div v-if="calibratingMode" class="hud-banner">
+          <!-- Top-left guidance & quality alert banner -->
+          <div v-if="calibratingMode && calibrationMode === 'manual'" class="hud-banner">
             <span class="hud-dot"></span>
-            <span v-if="!p1Px">标定模式：点击标定尺第 1 个端点（滚轮缩放，拖动画布平移）</span>
-            <span v-else-if="!p2Px">标定模式：点击标定尺第 2 个端点完成选点</span>
+            <span v-if="!p1Px">手动标定模式：点击标定尺第 1 个端点（滚轮缩放，拖动画布平移）</span>
+            <span v-else-if="!p2Px">手动标定模式：点击标定尺第 2 个端点完成选点</span>
             <span v-else>已选定两端点，可拖动端点微调或重新点击选点</span>
+          </div>
+          <div v-else-if="autoCalibratingBusy" class="hud-banner">
+            <span class="hud-dot hud-dot-blue"></span>
+            <span>正在检测四角 ArUco 标记并计算透视正射校正…</span>
+          </div>
+          <div
+            v-else-if="calibrationMode === 'auto' && hasQualityWarning"
+            class="hud-banner hud-banner-warn"
+            @pointerdown.stop
+            @pointerup.stop
+            @click.stop
+          >
+            <span class="hud-dot hud-dot-err"></span>
+            <span>
+              拍摄质量不合格（{{ qualityIssues.map((i) => i.label).join(" / ") }}），建议重拍
+            </span>
+            <button
+              v-if="autoCalibrationFailed"
+              type="button"
+              class="btn btn-xs btn-primary hud-action-btn"
+              @click="switchCalibrationMode('manual')"
+            >
+              切回手动两点标定
+            </button>
           </div>
           <div v-else-if="activeDragNodeIndex !== null && draggingNodePointsMm" class="hud-banner">
             <span class="hud-dot hud-dot-blue"></span>
@@ -1889,6 +2233,7 @@ onBeforeUnmount(() => {
 
           <!-- Bottom-right coordinate & image readout -->
           <div class="hud-coords">
+            <span v-if="isUsingRectifiedPhoto" class="coord-rectified">正射校正图</span>
             <span v-if="photoFilename">{{ photoFilename }} ({{ photoWidthPx }}×{{ photoHeightPx }} px)</span>
             <span v-if="cursorMm" class="coord-mm">
               X {{ cursorMm[0].toFixed(2) }} mm · Y {{ cursorMm[1].toFixed(2) }} mm
@@ -1907,81 +2252,336 @@ onBeforeUnmount(() => {
         {{ errorMessage }}
       </div>
 
-      <!-- Step 1: Calibration -->
+      <!-- Step 1: ArUco Auto Calibration & Manual Fallback -->
       <section class="panel">
         <div class="panel-header">
-          <h3>1. 标定尺比例（mm）</h3>
-          <span v-if="isCalibrated" class="pill-ok">已标定</span>
+          <h3>1. 标定与透视校正（mm）</h3>
+          <span v-if="autoCalibratingBusy" class="pill-neutral">检测中…</span>
+          <span v-else-if="isCalibrated && calibrationMode === 'auto'" class="pill-ok">自动已校正</span>
+          <span v-else-if="isCalibrated" class="pill-ok">手动已标定</span>
+          <span v-else-if="autoCalibrationFailed" class="pill-err">识别失败</span>
           <span v-else class="pill-warn">待标定</span>
         </div>
 
-        <div class="btn-row">
+        <!-- Printable ArUco Calibration Board PDF generator -->
+        <div class="board-pdf-box">
+          <div class="board-pdf-title">可打印 ArUco 标定板 PDF（DICT_4X4_50 · ID 0/1/2/3）</div>
+          <div class="btn-row">
+            <button
+              type="button"
+              class="btn btn-subtle"
+              :disabled="generatingBoardPdf"
+              @click="handleGenerateBoardPdf('A4')"
+            >
+              生成 A4 标定板
+            </button>
+            <button
+              type="button"
+              class="btn btn-subtle"
+              :disabled="generatingBoardPdf"
+              @click="handleGenerateBoardPdf('A3')"
+            >
+              生成 A3 标定板
+            </button>
+          </div>
+          <p v-if="boardPdfError" class="hint-line text-err">PDF 生成失败：{{ boardPdfError }}</p>
+          <div v-else-if="lastBoardPdfResult" class="board-pdf-saved">
+            <div>
+              已保存 {{ lastBoardPdfResult.paper_size }} 标定板（中心距
+              {{ lastBoardPdfResult.marker_center_dx_mm.toFixed(0) }} ×
+              {{ lastBoardPdfResult.marker_center_dy_mm.toFixed(0) }} mm）
+            </div>
+            <div class="board-pdf-path" :title="lastBoardPdfResult.file_path">
+              {{ lastBoardPdfResult.file_path }}
+            </div>
+            <div class="hint-line">请按 100% 实际大小打印，打完用钢尺实测 100 mm 校验尺。</div>
+          </div>
+        </div>
+
+        <!-- Calibration mode toggle (Auto ArUco vs Manual two-point fallback) -->
+        <div class="segmented segmented-2" role="group" aria-label="标定方式">
           <button
             type="button"
-            class="btn"
-            :class="calibratingMode ? 'btn-primary' : 'btn-subtle'"
-            :disabled="!hasPhoto"
-            @click="calibratingMode = !calibratingMode"
+            :class="['seg-btn', { active: calibrationMode === 'auto' }]"
+            :disabled="autoCalibratingBusy || calibratingBusy"
+            @click="switchCalibrationMode('auto')"
           >
-            {{ calibratingMode ? "退出点选模式" : "点选标定尺端点" }}
+            ArUco 自动标定
           </button>
           <button
             type="button"
-            class="btn btn-subtle"
-            :disabled="!p1Px && !p2Px"
-            @click="clearCalibrationPoints"
+            :class="['seg-btn', { active: calibrationMode === 'manual' }]"
+            :disabled="autoCalibratingBusy || calibratingBusy"
+            @click="switchCalibrationMode('manual')"
           >
-            清除端点
+            手动两点标定
           </button>
         </div>
 
-        <div class="field-row">
-          <label class="field-label" for="cal-length-mm">标定尺实际长度</label>
-          <div class="unit-input">
-            <input
-              id="cal-length-mm"
-              v-model.number="calibrationLengthMm"
-              type="number"
-              min="0.1"
-              step="1"
+        <!-- Auto ArUco calibration controls -->
+        <template v-if="calibrationMode === 'auto'">
+          <div class="segmented" role="group" aria-label="标定板尺寸预设">
+            <button
+              type="button"
+              :class="['seg-btn', { active: boardPreset === 'A4' }]"
+              :disabled="autoCalibratingBusy"
+              @click="selectBoardPreset('A4')"
+            >
+              A4 (240×150)
+            </button>
+            <button
+              type="button"
+              :class="['seg-btn', { active: boardPreset === 'A3' }]"
+              :disabled="autoCalibratingBusy"
+              @click="selectBoardPreset('A3')"
+            >
+              A3 (340×220)
+            </button>
+            <button
+              type="button"
+              :class="['seg-btn', { active: boardPreset === 'custom' }]"
+              :disabled="autoCalibratingBusy"
+              @click="selectBoardPreset('custom')"
+            >
+              自定义
+            </button>
+          </div>
+
+          <div class="spacing-grid">
+            <div class="spacing-field">
+              <label class="field-label" for="marker-dx-mm">水平中心距</label>
+              <div class="unit-input unit-input-sm">
+                <input
+                  id="marker-dx-mm"
+                  v-model.number="markerCenterDxMm"
+                  type="number"
+                  min="10"
+                  step="1"
+                  :disabled="autoCalibratingBusy"
+                  @input="onMarkerSpacingInput"
+                  @blur="onMarkerSpacingCommit"
+                  @keydown.enter="onMarkerSpacingCommit"
+                />
+                <span class="unit-suffix">mm</span>
+              </div>
+            </div>
+            <div class="spacing-field">
+              <label class="field-label" for="marker-dy-mm">垂直中心距</label>
+              <div class="unit-input unit-input-sm">
+                <input
+                  id="marker-dy-mm"
+                  v-model.number="markerCenterDyMm"
+                  type="number"
+                  min="10"
+                  step="1"
+                  :disabled="autoCalibratingBusy"
+                  @input="onMarkerSpacingInput"
+                  @blur="onMarkerSpacingCommit"
+                  @keydown.enter="onMarkerSpacingCommit"
+                />
+                <span class="unit-suffix">mm</span>
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-full btn-accent-outline"
+            :disabled="origPhotoWidthPx <= 0 || autoCalibratingBusy"
+            @click="runAutoCalibrationAndExtract"
+          >
+            {{ autoCalibratingBusy ? "正在识别并正射校正…" : "自动检测四角并透视校正" }}
+          </button>
+
+          <!-- Photo Quality Alert / Failure Box -->
+          <div
+            v-if="autoCalibrationFailed || hasQualityWarning"
+            :class="['quality-alert', autoCalibrationFailed ? 'quality-alert-err' : 'quality-alert-warn']"
+          >
+            <div class="quality-alert-title">
+              {{
+                autoCalibrationFailed
+                  ? "自动标定失败 · 请重拍或切回手动标定"
+                  : "拍摄质量告警 · 建议重拍以保证精度"
+              }}
+            </div>
+            <p
+              v-if="
+                autoCalibrationFailed &&
+                calibrationParams?.failure_reason &&
+                !qualityIssues.some((i) => i.code === 'missing_markers')
+              "
+              class="quality-alert-reason"
+            >
+              {{ calibrationParams.failure_reason }}
+            </p>
+            <ul v-if="qualityIssues.length > 0" class="quality-issue-list">
+              <li v-for="issue in qualityIssues" :key="issue.code">
+                <strong>[{{ issue.label }}]</strong> {{ issue.message }}
+              </li>
+            </ul>
+            <div v-if="autoCalibrationFailed" class="btn-row">
+              <button
+                type="button"
+                class="btn btn-primary"
+                @click="switchCalibrationMode('manual')"
+              >
+                切回手动两点标定
+              </button>
+              <button
+                type="button"
+                class="btn btn-subtle"
+                :disabled="autoCalibratingBusy"
+                @click="runAutoCalibrationAndExtract"
+              >
+                重新检测
+              </button>
+            </div>
+          </div>
+
+          <!-- Quality Check Breakdown -->
+          <div v-if="qualityReport" class="kv-grid quality-grid">
+            <div class="kv-item">
+              <span class="kv-label">清晰度（拉普拉斯方差）</span>
+              <span :class="['kv-val', qualityReport.blur.passed ? 'text-ok' : 'text-err']">
+                {{ qualityReport.blur.passed ? "合格" : "过糊" }}
+                ({{ qualityReport.blur.laplacian_var.toFixed(1) }} / ≥{{ qualityReport.blur.threshold }})
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">防反光（过曝像素占比）</span>
+              <span :class="['kv-val', qualityReport.glare.passed ? 'text-ok' : 'text-err']">
+                {{ qualityReport.glare.passed ? "合格" : "强反光" }}
+                ({{ (qualityReport.glare.overexposed_ratio * 100).toFixed(1) }}% / ≤{{
+                  (qualityReport.glare.threshold * 100).toFixed(0)
+                }}%)
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">标记完整度（ID 0/1/2/3）</span>
+              <span :class="['kv-val', qualityReport.markers.passed ? 'text-ok' : 'text-err']">
+                {{ qualityReport.markers.passed ? "完整" : "缺角" }}
+                ({{ qualityReport.markers.detected_count }}/{{ qualityReport.markers.required_count }})
+              </span>
+            </div>
+          </div>
+
+          <!-- Auto Calibration Readout -->
+          <div class="kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">标定方式</span>
+              <span class="kv-val kv-strong">{{ calibrationMethodShort }}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">标记中心距</span>
+              <span class="kv-val">
+                {{ markerCenterDxMm.toFixed(1) }} × {{ markerCenterDyMm.toFixed(1) }} mm
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">正射校正图</span>
+              <span class="kv-val">
+                {{
+                  isUsingRectifiedPhoto
+                    ? `${rectifiedWidthPx} × ${rectifiedHeightPx} px`
+                    : "未生成"
+                }}
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">换算比例 (px/mm)</span>
+              <span class="kv-val kv-strong">
+                {{ pxPerMm !== null ? `${pxPerMm.toFixed(4)} px/mm` : "未标定" }}
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">单像素尺寸</span>
+              <span class="kv-val">
+                {{ mmPerPx !== null ? `${mmPerPx.toFixed(4)} mm/px` : "—" }}
+              </span>
+            </div>
+            <div
+              v-if="calibrationParams?.reprojection_error_px !== null && calibrationParams?.reprojection_error_px !== undefined"
+              class="kv-item"
+            >
+              <span class="kv-label">四角重投影误差</span>
+              <span class="kv-val">
+                {{ calibrationParams.reprojection_error_px.toFixed(4) }} px
+              </span>
+            </div>
+          </div>
+        </template>
+
+        <!-- Manual two-point fallback calibration controls (unchanged behavior) -->
+        <template v-else>
+          <div class="btn-row">
+            <button
+              type="button"
+              class="btn"
+              :class="calibratingMode ? 'btn-primary' : 'btn-subtle'"
               :disabled="!hasPhoto"
-              @input="onCalibrationLengthInput"
-              @blur="onCalibrationLengthCommit"
-              @keydown.enter="onCalibrationLengthCommit"
-            />
-            <span class="unit-suffix">mm</span>
+              @click="calibratingMode = !calibratingMode"
+            >
+              {{ calibratingMode ? "退出点选模式" : "点选标定尺端点" }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-subtle"
+              :disabled="!p1Px && !p2Px"
+              @click="clearCalibrationPoints"
+            >
+              清除端点
+            </button>
           </div>
-        </div>
 
-        <button
-          type="button"
-          class="btn btn-full btn-accent-outline"
-          :disabled="!p1Px || !p2Px || calibratingBusy || calibrationLengthMm <= 0"
-          @click="runCalibrationAndExtract"
-        >
-          {{ calibratingBusy ? "计算中…" : "计算换算比例并提取轮廓" }}
-        </button>
+          <div class="field-row">
+            <label class="field-label" for="cal-length-mm">标定尺实际长度</label>
+            <div class="unit-input">
+              <input
+                id="cal-length-mm"
+                v-model.number="calibrationLengthMm"
+                type="number"
+                min="0.1"
+                step="1"
+                :disabled="!hasPhoto"
+                @input="onCalibrationLengthInput"
+                @blur="onCalibrationLengthCommit"
+                @keydown.enter="onCalibrationLengthCommit"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </div>
 
-        <div class="kv-grid">
-          <div class="kv-item">
-            <span class="kv-label">标定像素距离</span>
-            <span class="kv-val">
-              {{ calibrationPixelDist !== null ? `${calibrationPixelDist.toFixed(2)} px` : "—" }}
-            </span>
+          <button
+            type="button"
+            class="btn btn-full btn-accent-outline"
+            :disabled="!p1Px || !p2Px || calibratingBusy || calibrationLengthMm <= 0"
+            @click="runCalibrationAndExtract"
+          >
+            {{ calibratingBusy ? "计算中…" : "计算换算比例并提取轮廓" }}
+          </button>
+
+          <div class="kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">标定像素距离</span>
+              <span class="kv-val">
+                {{ calibrationPixelDist !== null ? `${calibrationPixelDist.toFixed(2)} px` : "—" }}
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">换算比例 (px/mm)</span>
+              <span class="kv-val kv-strong">
+                {{ pxPerMm !== null ? `${pxPerMm.toFixed(4)} px/mm` : "未标定" }}
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">单像素尺寸</span>
+              <span class="kv-val">
+                {{ mmPerPx !== null ? `${mmPerPx.toFixed(4)} mm/px` : "—" }}
+              </span>
+            </div>
           </div>
-          <div class="kv-item">
-            <span class="kv-label">换算比例 (px/mm)</span>
-            <span class="kv-val kv-strong">
-              {{ pxPerMm !== null ? `${pxPerMm.toFixed(4)} px/mm` : "未标定" }}
-            </span>
-          </div>
-          <div class="kv-item">
-            <span class="kv-label">单像素尺寸</span>
-            <span class="kv-val">
-              {{ mmPerPx !== null ? `${mmPerPx.toFixed(4)} mm/px` : "—" }}
-            </span>
-          </div>
-        </div>
+        </template>
       </section>
 
       <!-- Step 2: OpenCV Background Segmentation -->
@@ -2192,8 +2792,20 @@ onBeforeUnmount(() => {
           <span v-else-if="contourResult" class="pill-ok">原图精度</span>
         </div>
 
+        <div class="measurement-mode-row">
+          <span class="kv-label">当前标定方式</span>
+          <span
+            :class="[
+              'pill-mode',
+              calibrationMode === 'auto' ? 'pill-mode-auto' : 'pill-mode-manual',
+            ]"
+          >
+            {{ calibrationMethodLabel }}
+          </span>
+        </div>
+
         <div v-if="!contourResult" class="empty-metrics">
-          导入照片并完成标定尺选点后，Python 侧车将自动提取轮廓并计算毫米包围盒。
+          导入照片后将自动检测四角 ArUco 标记并校正，也可切回手动两点标定以提取轮廓并计算毫米包围盒。
         </div>
 
         <div v-else class="metrics-stack">
@@ -2268,6 +2880,16 @@ onBeforeUnmount(() => {
                   {{ contourResult.base_contour.bbox_mm.width_mm.toFixed(2) }} ×
                   {{ contourResult.base_contour.bbox_mm.height_mm.toFixed(2) }} mm（无外扩）
                 </template>
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">标定方式</span>
+              <span class="kv-val kv-strong">
+                {{
+                  calibrationMode === "auto"
+                    ? `自动校正 (${markerCenterDxMm.toFixed(0)}×${markerCenterDyMm.toFixed(0)} mm)`
+                    : "手动两点标定"
+                }}
               </span>
             </div>
             <div class="kv-item">
@@ -3253,5 +3875,178 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   word-break: break-all;
   user-select: all;
+}
+
+.dim-pill-aruco {
+  background: rgba(22, 163, 74, 0.92);
+  color: #ffffff;
+}
+
+.hud-banner-warn {
+  pointer-events: auto;
+  background: rgba(127, 29, 29, 0.92);
+  color: #fee2e2;
+  max-width: calc(100% - 24px);
+  flex-wrap: wrap;
+}
+
+.hud-dot-err {
+  background: #f87171;
+}
+
+.hud-action-btn {
+  margin-left: 4px;
+}
+
+.coord-rectified {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(22, 163, 74, 0.28);
+  color: #86efac;
+  font-weight: 600;
+}
+
+.pill-err {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.board-pdf-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.board-pdf-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.board-pdf-saved {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  font-size: 11px;
+  color: var(--ok);
+}
+
+.board-pdf-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--text-primary);
+  word-break: break-all;
+  user-select: all;
+}
+
+.segmented-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.spacing-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.spacing-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.spacing-field .unit-input {
+  width: 100%;
+}
+
+.spacing-field .unit-input input {
+  flex: 1;
+  width: 0;
+  min-width: 0;
+}
+
+.quality-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.quality-alert-err {
+  background: var(--err-soft);
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.quality-alert-warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.quality-alert-title {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.quality-alert-reason {
+  margin: 0;
+  font-weight: 500;
+}
+
+.quality-issue-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.quality-grid {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.measurement-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+
+.pill-mode {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.pill-mode-auto {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.pill-mode-manual {
+  background: #fef3c7;
+  color: #92400e;
 }
 </style>

@@ -17,6 +17,104 @@ export interface DatabaseStatus {
 }
 
 export type ForegroundMode = "auto" | "dark" | "light";
+export type CalibrationMode = "auto" | "manual";
+export type BoardPreset = "A4" | "A3" | "custom";
+
+export interface DetectedArucoMarker {
+  id: number;
+  corner_label: string;
+  center_px: [number, number];
+  corners_px: [number, number][];
+}
+
+export interface PhotoQualityIssue {
+  code: "blur" | "glare" | "missing_markers";
+  label: string;
+  message: string;
+}
+
+export interface PhotoQualityReport {
+  passed: boolean;
+  blur: {
+    passed: boolean;
+    laplacian_var: number;
+    threshold: number;
+    eval_max_dim_px?: number;
+  };
+  glare: {
+    passed: boolean;
+    overexposed_ratio: number;
+    threshold: number;
+    luma_threshold: number;
+  };
+  markers: {
+    passed: boolean;
+    detected_count: number;
+    required_count: number;
+    detected_ids: number[];
+    missing_ids: number[];
+  };
+  issues: PhotoQualityIssue[];
+}
+
+export interface StoredCalibrationParams {
+  success: boolean;
+  failure_reason: string | null;
+  aruco_dict: string | null;
+  board_preset: BoardPreset | null;
+  marker_center_dx_mm: number | null;
+  marker_center_dy_mm: number | null;
+  detected_marker_ids: number[];
+  missing_marker_ids: number[];
+  detected_markers: DetectedArucoMarker[];
+  quality: PhotoQualityReport | null;
+  homography_matrix: number[][] | null;
+  reprojection_error_px: number | null;
+  auto_px_per_mm: number | null;
+}
+
+export interface AutoCalibrationResult {
+  success: boolean;
+  failure_reason: string | null;
+  unit: "mm";
+  aruco_dict: string;
+  board_preset: BoardPreset;
+  marker_center_dx_mm: number;
+  marker_center_dy_mm: number;
+  detected_marker_ids: number[];
+  missing_marker_ids: number[];
+  detected_markers: DetectedArucoMarker[];
+  quality: PhotoQualityReport;
+  rectified_image_path: string | null;
+  rectified_width_px: number | null;
+  rectified_height_px: number | null;
+  px_per_mm: number | null;
+  mm_per_px: number | null;
+  homography_matrix: number[][] | null;
+  reprojection_error_px: number | null;
+  inspect: ImageInspectResult | null;
+}
+
+export interface AutoCalibrateResponse {
+  project: CaptureProject;
+  calibration: AutoCalibrationResult;
+}
+
+export interface CalibrationBoardPdfResult {
+  file_path: string;
+  unit: "mm";
+  file_size_bytes: number;
+  paper_size: "A4" | "A3";
+  page_width_mm: number;
+  page_height_mm: number;
+  marker_size_mm: number;
+  marker_center_dx_mm: number;
+  marker_center_dy_mm: number;
+  verification_ruler_mm: number;
+  crosshair_arm_mm: number;
+  aruco_dict: string;
+  marker_ids: number[];
+}
 
 export interface CaptureProject {
   id: number;
@@ -41,6 +139,14 @@ export interface CaptureProject {
   show_offset_contour: boolean;
   show_bbox: boolean;
   edit_nodes_mode: boolean;
+  calibration_mode: CalibrationMode;
+  board_preset: BoardPreset;
+  marker_center_dx_mm: number;
+  marker_center_dy_mm: number;
+  rectified_photo_path: string | null;
+  rectified_width_px: number | null;
+  rectified_height_px: number | null;
+  calibration_params_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -64,6 +170,11 @@ export interface SaveCaptureProjectInput {
   show_offset_contour: boolean;
   show_bbox: boolean;
   edit_nodes_mode: boolean;
+  calibration_mode: CalibrationMode;
+  board_preset: BoardPreset;
+  marker_center_dx_mm: number;
+  marker_center_dy_mm: number;
+  calibration_params_json: string | null;
 }
 
 export interface ImageInspectResult {
@@ -201,17 +312,30 @@ export async function importCapturePhoto(
 
 export async function readCapturePhotoObjectUrl(
   projectId: number,
-  filename?: string | null
+  filename?: string | null,
+  useRectified?: boolean
 ): Promise<string> {
-  const buffer = await invoke<ArrayBuffer>("read_capture_photo_bytes", { projectId });
+  const buffer = await invoke<ArrayBuffer>("read_capture_photo_bytes", {
+    projectId,
+    useRectified: useRectified ?? null,
+  });
   const lower = (filename ?? "").toLowerCase();
-  const mime = lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "image/jpeg" : "image/png";
+  const mime =
+    !useRectified && (lower.endsWith(".jpg") || lower.endsWith(".jpeg"))
+      ? "image/jpeg"
+      : "image/png";
   const blob = new Blob([buffer], { type: mime });
   return URL.createObjectURL(blob);
 }
 
-export async function inspectCapturePhoto(projectId: number): Promise<ImageInspectResult> {
-  return invoke<ImageInspectResult>("inspect_capture_photo", { projectId });
+export async function inspectCapturePhoto(
+  projectId: number,
+  useRectified?: boolean
+): Promise<ImageInspectResult> {
+  return invoke<ImageInspectResult>("inspect_capture_photo", {
+    projectId,
+    useRectified: useRectified ?? null,
+  });
 }
 
 export async function calibrateCaptureScale(
@@ -226,6 +350,31 @@ export async function calibrateCaptureScale(
   });
 }
 
+export async function pickCalibrationBoardPdfPath(
+  defaultFilename: string
+): Promise<string | null> {
+  return invoke<string | null>("pick_calibration_board_pdf_path", { defaultFilename });
+}
+
+export async function generateCalibrationBoardPdf(
+  outputPath: string,
+  paperSize: "A4" | "A3"
+): Promise<CalibrationBoardPdfResult> {
+  return invoke<CalibrationBoardPdfResult>("generate_calibration_board_pdf", {
+    outputPath,
+    paperSize,
+  });
+}
+
+export async function autoCalibrateCapturePhoto(params: {
+  projectId: number;
+  boardPreset: BoardPreset;
+  markerCenterDxMm: number;
+  markerCenterDyMm: number;
+}): Promise<AutoCalibrateResponse> {
+  return invoke<AutoCalibrateResponse>("auto_calibrate_capture_photo", params);
+}
+
 export async function extractCaptureContour(params: {
   projectId: number;
   pxPerMm: number;
@@ -234,6 +383,7 @@ export async function extractCaptureContour(params: {
   offsetMm: number;
   toleranceMm: number;
   previewMaxDim?: number | null;
+  useRectified?: boolean | null;
 }): Promise<ContourExtractionResult> {
   return invoke<ContourExtractionResult>("extract_capture_contour", {
     projectId: params.projectId,
@@ -243,6 +393,7 @@ export async function extractCaptureContour(params: {
     offsetMm: params.offsetMm,
     toleranceMm: params.toleranceMm,
     previewMaxDim: params.previewMaxDim ?? null,
+    useRectified: params.useRectified ?? null,
   });
 }
 

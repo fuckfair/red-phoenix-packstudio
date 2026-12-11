@@ -31,6 +31,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0004_display_toggles",
         sql: include_str!("../migrations/0004_display_toggles.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_aruco_calibration",
+        sql: include_str!("../migrations/0005_aruco_calibration.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,6 +70,14 @@ pub struct CaptureProject {
     pub show_offset_contour: bool,
     pub show_bbox: bool,
     pub edit_nodes_mode: bool,
+    pub calibration_mode: String,
+    pub board_preset: String,
+    pub marker_center_dx_mm: f64,
+    pub marker_center_dy_mm: f64,
+    pub rectified_photo_path: Option<String>,
+    pub rectified_width_px: Option<i64>,
+    pub rectified_height_px: Option<i64>,
+    pub calibration_params_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -89,13 +102,21 @@ pub struct SaveCaptureProjectInput {
     pub show_offset_contour: bool,
     pub show_bbox: bool,
     pub edit_nodes_mode: bool,
+    pub calibration_mode: String,
+    pub board_preset: String,
+    pub marker_center_dx_mm: f64,
+    pub marker_center_dy_mm: f64,
+    pub calibration_params_json: Option<String>,
 }
 
 const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, photo_width_px, photo_height_px, \
     calibration_p1_x_px, calibration_p1_y_px, calibration_p2_x_px, calibration_p2_y_px, \
     calibration_length_mm, px_per_mm, threshold_value, foreground_mode, \
     offset_mm, tolerance_mm, contour_result_json, manual_control_points_json, \
-    show_base_contour, show_offset_contour, show_bbox, edit_nodes_mode, created_at, updated_at";
+    show_base_contour, show_offset_contour, show_bbox, edit_nodes_mode, \
+    calibration_mode, board_preset, marker_center_dx_mm, marker_center_dy_mm, \
+    rectified_photo_path, rectified_width_px, rectified_height_px, calibration_params_json, \
+    created_at, updated_at";
 
 fn row_to_capture_project(row: &Row<'_>) -> rusqlite::Result<CaptureProject> {
     Ok(CaptureProject {
@@ -121,8 +142,16 @@ fn row_to_capture_project(row: &Row<'_>) -> rusqlite::Result<CaptureProject> {
         show_offset_contour: row.get::<_, i64>(19)? != 0,
         show_bbox: row.get::<_, i64>(20)? != 0,
         edit_nodes_mode: row.get::<_, i64>(21)? != 0,
-        created_at: row.get(22)?,
-        updated_at: row.get(23)?,
+        calibration_mode: row.get(22)?,
+        board_preset: row.get(23)?,
+        marker_center_dx_mm: row.get(24)?,
+        marker_center_dy_mm: row.get(25)?,
+        rectified_photo_path: row.get(26)?,
+        rectified_width_px: row.get(27)?,
+        rectified_height_px: row.get(28)?,
+        calibration_params_json: row.get(29)?,
+        created_at: row.get(30)?,
+        updated_at: row.get(31)?,
     })
 }
 
@@ -223,7 +252,45 @@ impl DatabaseState {
         save_capture_project_conn(&conn, input)
     }
 
-    pub fn delete_capture_project(&self, id: i64) -> Result<Option<String>, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_capture_project_auto_calibration(
+        &self,
+        id: i64,
+        board_preset: &str,
+        marker_center_dx_mm: f64,
+        marker_center_dy_mm: f64,
+        rectified_photo_path: Option<&str>,
+        rectified_width_px: Option<i64>,
+        rectified_height_px: Option<i64>,
+        px_per_mm: Option<f64>,
+        suggested_threshold: Option<i64>,
+        calibration_params_json: Option<&str>,
+        success: bool,
+    ) -> Result<CaptureProject, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        update_capture_project_auto_calibration_conn(
+            &conn,
+            id,
+            board_preset,
+            marker_center_dx_mm,
+            marker_center_dy_mm,
+            rectified_photo_path,
+            rectified_width_px,
+            rectified_height_px,
+            px_per_mm,
+            suggested_threshold,
+            calibration_params_json,
+            success,
+        )
+    }
+
+    pub fn delete_capture_project(
+        &self,
+        id: i64,
+    ) -> Result<(Option<String>, Option<String>), String> {
         let conn = self
             .conn
             .lock()
@@ -301,6 +368,10 @@ fn update_capture_project_photo_conn(
                  foreground_mode = 'auto',
                  contour_result_json = NULL,
                  manual_control_points_json = NULL,
+                 rectified_photo_path = NULL,
+                 rectified_width_px = NULL,
+                 rectified_height_px = NULL,
+                 calibration_params_json = NULL,
                  updated_at = datetime('now')
              WHERE id = ?6",
             params![
@@ -345,6 +416,26 @@ fn save_capture_project_conn(
     } else {
         0.5
     };
+    let calibration_mode = match input.calibration_mode.as_str() {
+        "auto" | "manual" => input.calibration_mode.as_str(),
+        _ => "auto",
+    };
+    let board_preset = match input.board_preset.as_str() {
+        "A4" | "A3" | "custom" => input.board_preset.as_str(),
+        _ => "A4",
+    };
+    let marker_center_dx_mm =
+        if input.marker_center_dx_mm.is_finite() && input.marker_center_dx_mm > 0.0 {
+            input.marker_center_dx_mm
+        } else {
+            240.0
+        };
+    let marker_center_dy_mm =
+        if input.marker_center_dy_mm.is_finite() && input.marker_center_dy_mm > 0.0 {
+            input.marker_center_dy_mm
+        } else {
+            150.0
+        };
 
     let updated = conn
         .execute(
@@ -366,8 +457,13 @@ fn save_capture_project_conn(
                  show_offset_contour = ?15,
                  show_bbox = ?16,
                  edit_nodes_mode = ?17,
+                 calibration_mode = ?18,
+                 board_preset = ?19,
+                 marker_center_dx_mm = ?20,
+                 marker_center_dy_mm = ?21,
+                 calibration_params_json = ?22,
                  updated_at = datetime('now')
-             WHERE id = ?18",
+             WHERE id = ?23",
             params![
                 final_name,
                 input.calibration_p1_x_px,
@@ -386,6 +482,11 @@ fn save_capture_project_conn(
                 if input.show_offset_contour { 1i64 } else { 0i64 },
                 if input.show_bbox { 1i64 } else { 0i64 },
                 if input.edit_nodes_mode { 1i64 } else { 0i64 },
+                calibration_mode,
+                board_preset,
+                marker_center_dx_mm,
+                marker_center_dy_mm,
+                input.calibration_params_json,
                 input.id
             ],
         )
@@ -397,11 +498,103 @@ fn save_capture_project_conn(
     get_capture_project_conn(conn, input.id)
 }
 
-fn delete_capture_project_conn(conn: &Connection, id: i64) -> Result<Option<String>, String> {
+#[allow(clippy::too_many_arguments)]
+fn update_capture_project_auto_calibration_conn(
+    conn: &Connection,
+    id: i64,
+    board_preset: &str,
+    marker_center_dx_mm: f64,
+    marker_center_dy_mm: f64,
+    rectified_photo_path: Option<&str>,
+    rectified_width_px: Option<i64>,
+    rectified_height_px: Option<i64>,
+    px_per_mm: Option<f64>,
+    suggested_threshold: Option<i64>,
+    calibration_params_json: Option<&str>,
+    success: bool,
+) -> Result<CaptureProject, String> {
+    let preset = match board_preset {
+        "A4" | "A3" | "custom" => board_preset,
+        _ => "A4",
+    };
+    let dx_mm = if marker_center_dx_mm.is_finite() && marker_center_dx_mm > 0.0 {
+        marker_center_dx_mm
+    } else {
+        240.0
+    };
+    let dy_mm = if marker_center_dy_mm.is_finite() && marker_center_dy_mm > 0.0 {
+        marker_center_dy_mm
+    } else {
+        150.0
+    };
+
+    let updated = if success {
+        let clamped_threshold = suggested_threshold.map(|t| t.clamp(0, 255));
+        conn.execute(
+            "UPDATE capture_projects
+             SET calibration_mode = 'auto',
+                 board_preset = ?1,
+                 marker_center_dx_mm = ?2,
+                 marker_center_dy_mm = ?3,
+                 rectified_photo_path = ?4,
+                 rectified_width_px = ?5,
+                 rectified_height_px = ?6,
+                 px_per_mm = ?7,
+                 threshold_value = COALESCE(?8, threshold_value),
+                 calibration_params_json = ?9,
+                 contour_result_json = NULL,
+                 manual_control_points_json = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?10",
+            params![
+                preset,
+                dx_mm,
+                dy_mm,
+                rectified_photo_path,
+                rectified_width_px,
+                rectified_height_px,
+                px_per_mm,
+                clamped_threshold,
+                calibration_params_json,
+                id
+            ],
+        )
+        .map_err(|err| format!("failed to update auto calibration: {err}"))?
+    } else {
+        conn.execute(
+            "UPDATE capture_projects
+             SET calibration_mode = 'auto',
+                 board_preset = ?1,
+                 marker_center_dx_mm = ?2,
+                 marker_center_dy_mm = ?3,
+                 rectified_photo_path = NULL,
+                 rectified_width_px = NULL,
+                 rectified_height_px = NULL,
+                 px_per_mm = NULL,
+                 calibration_params_json = ?4,
+                 contour_result_json = NULL,
+                 manual_control_points_json = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?5",
+            params![preset, dx_mm, dy_mm, calibration_params_json, id],
+        )
+        .map_err(|err| format!("failed to record auto calibration failure: {err}"))?
+    };
+
+    if updated == 0 {
+        return Err(format!("capture project {id} not found"));
+    }
+    get_capture_project_conn(conn, id)
+}
+
+fn delete_capture_project_conn(
+    conn: &Connection,
+    id: i64,
+) -> Result<(Option<String>, Option<String>), String> {
     let existing = get_capture_project_conn(conn, id)?;
     conn.execute("DELETE FROM capture_projects WHERE id = ?1", params![id])
         .map_err(|err| format!("failed to delete capture project {id}: {err}"))?;
-    Ok(existing.photo_path)
+    Ok((existing.photo_path, existing.rectified_photo_path))
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), String> {
@@ -505,14 +698,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 4);
+        assert_eq!(v1, 5);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 4);
+        assert_eq!(v2, 5);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 4);
-        assert_eq!(status.applied_migrations, 4);
+        assert_eq!(status.schema_version, 5);
+        assert_eq!(status.applied_migrations, 5);
         assert!(!status.sqlite_version.is_empty());
     }
 
@@ -526,6 +719,10 @@ mod tests {
         assert_eq!(created.name, "青铜鼎正射取型");
         assert_eq!(created.threshold_value, 128);
         assert_eq!(created.foreground_mode, "auto");
+        assert_eq!(created.calibration_mode, "auto");
+        assert_eq!(created.board_preset, "A4");
+        assert!((created.marker_center_dx_mm - 240.0).abs() < 1e-9);
+        assert!((created.marker_center_dy_mm - 150.0).abs() < 1e-9);
         assert!((created.offset_mm - 0.0).abs() < 1e-9);
         assert!((created.tolerance_mm - 0.5).abs() < 1e-9);
         assert!(created.show_base_contour);
@@ -546,6 +743,34 @@ mod tests {
         assert_eq!(with_photo.photo_filename.as_deref(), Some("sample.png"));
         assert_eq!(with_photo.photo_width_px, Some(1600));
         assert_eq!(with_photo.threshold_value, 142);
+
+        let auto_cal = update_capture_project_auto_calibration_conn(
+            &conn,
+            created.id,
+            "A3",
+            340.0,
+            220.0,
+            Some("/tmp/sample_rectified.png"),
+            Some(1700),
+            Some(1100),
+            Some(5.0),
+            Some(138),
+            Some("{\"homography_matrix\":[[1,0,0],[0,1,0],[0,0,1]]}"),
+            true,
+        )
+        .expect("auto calibration update should succeed");
+        assert_eq!(auto_cal.calibration_mode, "auto");
+        assert_eq!(auto_cal.board_preset, "A3");
+        assert!((auto_cal.marker_center_dx_mm - 340.0).abs() < 1e-9);
+        assert!((auto_cal.marker_center_dy_mm - 220.0).abs() < 1e-9);
+        assert_eq!(
+            auto_cal.rectified_photo_path.as_deref(),
+            Some("/tmp/sample_rectified.png")
+        );
+        assert_eq!(auto_cal.rectified_width_px, Some(1700));
+        assert_eq!(auto_cal.rectified_height_px, Some(1100));
+        assert_eq!(auto_cal.px_per_mm, Some(5.0));
+        assert_eq!(auto_cal.threshold_value, 138);
 
         let saved = save_capture_project_conn(
             &conn,
@@ -568,11 +793,24 @@ mod tests {
                 show_offset_contour: true,
                 show_bbox: false,
                 edit_nodes_mode: false,
+                calibration_mode: "manual".to_string(),
+                board_preset: "custom".to_string(),
+                marker_center_dx_mm: 210.5,
+                marker_center_dy_mm: 132.5,
+                calibration_params_json: Some("{\"quality\":{\"passed\":true}}".to_string()),
             },
         )
         .expect("save project should succeed");
 
         assert_eq!(saved.name, "青铜鼎正射取型-v2");
+        assert_eq!(saved.calibration_mode, "manual");
+        assert_eq!(saved.board_preset, "custom");
+        assert!((saved.marker_center_dx_mm - 210.5).abs() < 1e-9);
+        assert!((saved.marker_center_dy_mm - 132.5).abs() < 1e-9);
+        assert_eq!(
+            saved.calibration_params_json.as_deref(),
+            Some("{\"quality\":{\"passed\":true}}")
+        );
         assert_eq!(saved.px_per_mm, Some(5.0));
         assert_eq!(saved.calibration_length_mm, Some(100.0));
         assert_eq!(saved.threshold_value, 155);
@@ -593,9 +831,61 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, created.id);
 
-        let removed_path = delete_capture_project_conn(&conn, created.id)
+        let (removed_path, removed_rectified) = delete_capture_project_conn(&conn, created.id)
             .expect("delete project should succeed");
         assert_eq!(removed_path.as_deref(), Some("/tmp/sample.png"));
+        assert_eq!(removed_rectified.as_deref(), Some("/tmp/sample_rectified.png"));
         assert!(list_capture_projects_conn(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_v4_to_v5_preserves_existing_manual_calibration_mode() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );",
+        )
+        .unwrap();
+
+        for migration in &MIGRATIONS[..4] {
+            conn.execute_batch(migration.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",
+                params![migration.version, migration.name],
+            )
+            .unwrap();
+        }
+
+        // Insert a pre-existing v4 manually calibrated project + an uncalibrated project.
+        conn.execute(
+            "INSERT INTO capture_projects (name, px_per_mm, calibration_length_mm) VALUES ('历史手动项目', 4.5, 100.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO capture_projects (name) VALUES ('未标定项目')",
+            [],
+        )
+        .unwrap();
+
+        let ver = run_migrations(&mut conn).expect("upgrade to v5 should succeed");
+        assert_eq!(ver, 5);
+
+        let projects = list_capture_projects_conn(&conn).expect("list should succeed");
+        let manual_proj = projects
+            .iter()
+            .find(|p| p.name == "历史手动项目")
+            .expect("manual project exists");
+        let fresh_proj = projects
+            .iter()
+            .find(|p| p.name == "未标定项目")
+            .expect("fresh project exists");
+
+        assert_eq!(manual_proj.calibration_mode, "manual");
+        assert_eq!(fresh_proj.calibration_mode, "auto");
+        assert_eq!(fresh_proj.board_preset, "A4");
     }
 }

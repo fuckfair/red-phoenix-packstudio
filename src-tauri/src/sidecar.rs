@@ -295,6 +295,44 @@ impl SidecarManager {
         )
     }
 
+    pub fn get_calibration_board_presets(&self) -> Result<Value, String> {
+        self.call("get_calibration_board_presets", None)
+    }
+
+    pub fn generate_calibration_board_pdf(
+        &self,
+        output_path: &str,
+        paper_size: &str,
+    ) -> Result<Value, String> {
+        self.call(
+            "generate_calibration_board_pdf",
+            Some(json!({
+                "output_path": output_path,
+                "paper_size": paper_size,
+            })),
+        )
+    }
+
+    pub fn auto_calibrate_aruco(
+        &self,
+        image_path: &str,
+        output_image_path: &str,
+        marker_center_dx_mm: f64,
+        marker_center_dy_mm: f64,
+        board_preset: &str,
+    ) -> Result<Value, String> {
+        self.call(
+            "auto_calibrate_aruco",
+            Some(json!({
+                "image_path": image_path,
+                "output_image_path": output_image_path,
+                "marker_center_dx_mm": marker_center_dx_mm,
+                "marker_center_dy_mm": marker_center_dy_mm,
+                "board_preset": board_preset,
+            })),
+        )
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.process.lock() {
             if let Some(mut proc) = guard.take() {
@@ -494,6 +532,32 @@ mod tests {
         assert!((dxf_w - off_w).abs() <= 0.01, "dxf_w={dxf_w}, off_w={off_w}");
         assert!((dxf_h - off_h).abs() <= 0.01, "dxf_h={dxf_h}, off_h={off_h}");
         let _ = std::fs::remove_file(&dxf_path);
+
+        // Verify ArUco calibration board presets & A4/A3 PDF generation RPC round-trip.
+        let presets = manager
+            .get_calibration_board_presets()
+            .expect("get_calibration_board_presets should succeed");
+        assert_eq!(presets["aruco_dict"].as_str(), Some("DICT_4X4_50"));
+        assert_eq!(
+            presets["presets"]["A4"]["marker_center_dx_mm"].as_f64(),
+            Some(240.0)
+        );
+        assert_eq!(
+            presets["presets"]["A3"]["marker_center_dx_mm"].as_f64(),
+            Some(340.0)
+        );
+
+        let pdf_path = std::env::temp_dir().join(format!(
+            "packstudio_test_board_a4_{}.pdf",
+            std::process::id()
+        ));
+        let pdf_res = manager
+            .generate_calibration_board_pdf(&pdf_path.display().to_string(), "A4")
+            .expect("generate_calibration_board_pdf should succeed");
+        assert!(pdf_path.is_file(), "generated calibration PDF should exist");
+        assert_eq!(pdf_res["paper_size"].as_str(), Some("A4"));
+        assert_eq!(pdf_res["unit"].as_str(), Some("mm"));
+        let _ = std::fs::remove_file(&pdf_path);
 
         manager.shutdown();
     }

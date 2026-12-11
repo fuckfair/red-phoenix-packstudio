@@ -14,6 +14,11 @@ import sys
 from typing import Any, TextIO
 
 from . import PROTOCOL_VERSION, SERVICE_NAME, __version__
+from .calibration import (
+    auto_calibrate_aruco,
+    generate_calibration_board_pdf,
+    get_calibration_board_presets,
+)
 from .contour import (
     calibrate_scale,
     inspect_image,
@@ -143,6 +148,29 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
                 exported_at=exported_at,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "get_calibration_board_presets":
+            result = get_calibration_board_presets()
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "generate_calibration_board_pdf":
+            params = _require_params(request)
+            result = generate_calibration_board_pdf(
+                output_path=str(params["output_path"]),
+                paper_size=str(params.get("paper_size", "A4")),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "auto_calibrate_aruco":
+            params = _require_params(request)
+            result = auto_calibrate_aruco(
+                image_path=str(params["image_path"]),
+                output_image_path=str(params["output_image_path"]),
+                marker_center_dx_mm=float(params.get("marker_center_dx_mm", 240.0)),
+                marker_center_dy_mm=float(params.get("marker_center_dy_mm", 150.0)),
+                board_preset=str(params.get("board_preset", "A4")),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
