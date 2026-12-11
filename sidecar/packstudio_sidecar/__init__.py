@@ -1,4 +1,4 @@
-"""PackStudio Python geometry computation sidecar (slice 01 stub)."""
+"""PackStudio Python geometry computation sidecar."""
 
 __version__ = "0.1.0"
 SERVICE_NAME = "packstudio-geometry-sidecar"

@@ -79,14 +79,21 @@ impl RunningSidecar {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn call(&mut self, method: &str) -> Result<Value, String> {
+    fn call(&mut self, method: &str, params: Option<Value>) -> Result<Value, String> {
         let req_id = self.next_id;
         self.next_id += 1;
 
-        let payload = json!({
-            "id": req_id,
-            "method": method,
-        });
+        let payload = match params {
+            Some(p) => json!({
+                "id": req_id,
+                "method": method,
+                "params": p,
+            }),
+            None => json!({
+                "id": req_id,
+                "method": method,
+            }),
+        };
 
         let line = serde_json::to_string(&payload)
             .map_err(|err| format!("failed to serialize sidecar request: {err}"))?;
@@ -131,7 +138,7 @@ impl RunningSidecar {
     }
 
     fn shutdown(&mut self) {
-        let _ = self.call("shutdown");
+        let _ = self.call("shutdown", None);
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
         }
@@ -166,7 +173,7 @@ impl SidecarManager {
         Ok(())
     }
 
-    pub fn get_version(&self) -> Result<SidecarVersionInfo, String> {
+    pub fn call(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
         let mut guard = self
             .process
             .lock()
@@ -185,9 +192,85 @@ impl SidecarManager {
             .as_mut()
             .ok_or_else(|| "sidecar process unavailable".to_string())?;
 
-        let result = proc.call("version")?;
+        proc.call(method, params)
+    }
+
+    pub fn get_version(&self) -> Result<SidecarVersionInfo, String> {
+        let result = self.call("version", None)?;
         serde_json::from_value(result)
             .map_err(|err| format!("failed to parse sidecar version payload: {err}"))
+    }
+
+    pub fn inspect_image(&self, image_path: &str) -> Result<Value, String> {
+        self.call("inspect_image", Some(json!({ "image_path": image_path })))
+    }
+
+    pub fn calibrate_scale(
+        &self,
+        point1_px: [f64; 2],
+        point2_px: [f64; 2],
+        actual_length_mm: f64,
+    ) -> Result<Value, String> {
+        self.call(
+            "calibrate_scale",
+            Some(json!({
+                "point1_px": point1_px,
+                "point2_px": point2_px,
+                "actual_length_mm": actual_length_mm,
+            })),
+        )
+    }
+
+    pub fn extract_contour(
+        &self,
+        image_path: &str,
+        px_per_mm: f64,
+        threshold: i64,
+        foreground_mode: &str,
+        offset_mm: f64,
+        tolerance_mm: f64,
+        preview_max_dim: Option<i64>,
+    ) -> Result<Value, String> {
+        self.call(
+            "extract_contour",
+            Some(json!({
+                "image_path": image_path,
+                "px_per_mm": px_per_mm,
+                "threshold": threshold,
+                "foreground_mode": foreground_mode,
+                "offset_mm": offset_mm,
+                "tolerance_mm": tolerance_mm,
+                "preview_max_dim": preview_max_dim,
+            })),
+        )
+    }
+
+    pub fn refit_manual_contour(
+        &self,
+        control_points_mm: &[[f64; 2]],
+        px_per_mm: f64,
+        image_width_px: i64,
+        image_height_px: i64,
+        threshold: i64,
+        foreground_mode: &str,
+        resolved_foreground_mode: &str,
+        offset_mm: f64,
+        tolerance_mm: f64,
+    ) -> Result<Value, String> {
+        self.call(
+            "refit_manual_contour",
+            Some(json!({
+                "control_points_mm": control_points_mm,
+                "px_per_mm": px_per_mm,
+                "image_width_px": image_width_px,
+                "image_height_px": image_height_px,
+                "threshold": threshold,
+                "foreground_mode": foreground_mode,
+                "resolved_foreground_mode": resolved_foreground_mode,
+                "offset_mm": offset_mm,
+                "tolerance_mm": tolerance_mm,
+            })),
+        )
     }
 
     pub fn shutdown(&self) {
@@ -251,7 +334,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sidecar_returns_version_over_stdio_rpc() {
+    fn sidecar_returns_version_and_calibrates_scale_over_stdio_rpc() {
         let sidecar_dir = resolve_sidecar_dir();
         let manager = SidecarManager::new(sidecar_dir);
 
@@ -270,6 +353,128 @@ mod tests {
             .expect("second version call should succeed");
         assert_eq!(second.pid, info.pid);
 
+        // Verify parameterized geometry RPC round-trip.
+        let cal = manager
+            .calibrate_scale([0.0, 0.0], [300.0, 400.0], 100.0)
+            .expect("calibrate_scale should succeed");
+        let px_per_mm = cal
+            .get("px_per_mm")
+            .and_then(|v| v.as_f64())
+            .expect("px_per_mm should be present");
+        assert!((px_per_mm - 5.0).abs() < 1e-6);
+
+        // Verify end-to-end OpenCV contour extraction + 5mm outward offset over stdio RPC.
+        let sample_path = std::env::temp_dir().join(format!(
+            "packstudio_test_sample_{}.bmp",
+            std::process::id()
+        ));
+        write_test_rect_bmp(&sample_path, 400, 300, 100, 75, 300, 225);
+
+        let inspect = manager
+            .inspect_image(&sample_path.display().to_string())
+            .expect("inspect_image should succeed");
+        assert_eq!(inspect.get("width_px").and_then(|v| v.as_i64()), Some(400));
+        assert_eq!(inspect.get("height_px").and_then(|v| v.as_i64()), Some(300));
+
+        // 2.0 px/mm => 200px x 150px rect = 100mm x 75mm; +5mm offset => ~110mm x 85mm
+        let extracted = manager
+            .extract_contour(
+                &sample_path.display().to_string(),
+                2.0,
+                128,
+                "auto",
+                5.0,
+                0.5,
+                None,
+            )
+            .expect("extract_contour should succeed");
+
+        let _ = std::fs::remove_file(&sample_path);
+
+        let base_w = extracted["base_contour"]["bbox_mm"]["width_mm"]
+            .as_f64()
+            .expect("base width_mm");
+        let base_h = extracted["base_contour"]["bbox_mm"]["height_mm"]
+            .as_f64()
+            .expect("base height_mm");
+        let off_w = extracted["offset_contour"]["bbox_mm"]["width_mm"]
+            .as_f64()
+            .expect("offset width_mm");
+        let off_h = extracted["offset_contour"]["bbox_mm"]["height_mm"]
+            .as_f64()
+            .expect("offset height_mm");
+        let max_err = extracted["base_contour"]["max_error_mm"]
+            .as_f64()
+            .expect("max_error_mm");
+
+        assert!((base_w - 100.0).abs() < 1.5, "base_w={base_w}");
+        assert!((base_h - 75.0).abs() < 1.5, "base_h={base_h}");
+        assert!(((off_w - base_w) - 10.0).abs() < 0.5, "delta_w={}", off_w - base_w);
+        assert!(((off_h - base_h) - 10.0).abs() < 0.5, "delta_h={}", off_h - base_h);
+        assert!(max_err <= 0.5, "max_err={max_err}");
+
+        // Verify manual contour node refit RPC round-trip.
+        let manual = manager
+            .refit_manual_contour(
+                &[[10.0, 10.0], [120.0, 10.0], [110.0, 70.0], [10.0, 70.0]],
+                2.0,
+                400,
+                300,
+                128,
+                "auto",
+                "dark",
+                5.0,
+                0.5,
+            )
+            .expect("refit_manual_contour should succeed");
+        assert_eq!(manual["is_manual_edited"].as_bool(), Some(true));
+        let manual_w = manual["base_contour"]["bbox_mm"]["width_mm"]
+            .as_f64()
+            .expect("manual width_mm");
+        assert!((manual_w - 110.0).abs() < 0.3, "manual_w={manual_w}");
+
         manager.shutdown();
+    }
+
+    fn write_test_rect_bmp(
+        path: &PathBuf,
+        width: u32,
+        height: u32,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) {
+        let row_stride = ((width * 3 + 3) / 4) * 4;
+        let pixel_bytes = row_stride * height;
+        let file_size = 54 + pixel_bytes;
+
+        let mut buf = vec![0u8; file_size as usize];
+        // BITMAPFILEHEADER
+        buf[0..2].copy_from_slice(b"BM");
+        buf[2..6].copy_from_slice(&file_size.to_le_bytes());
+        buf[10..14].copy_from_slice(&54u32.to_le_bytes());
+        // BITMAPINFOHEADER
+        buf[14..18].copy_from_slice(&40u32.to_le_bytes());
+        buf[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+        buf[22..26].copy_from_slice(&(height as i32).to_le_bytes());
+        buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+        buf[28..30].copy_from_slice(&24u16.to_le_bytes());
+        buf[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
+
+        for y in 0..height {
+            let bmp_row = height - 1 - y;
+            let row_offset = 54 + (bmp_row * row_stride) as usize;
+            for x in 0..width {
+                let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+                let color: u8 = if inside { 30 } else { 245 };
+                let idx = row_offset + (x * 3) as usize;
+                buf[idx] = color;
+                buf[idx + 1] = color;
+                buf[idx + 2] = color;
+            }
+        }
+
+        std::fs::write(path, buf).expect("write test bmp");
     }
 }

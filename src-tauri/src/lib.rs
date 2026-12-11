@@ -1,20 +1,297 @@
 mod db;
 mod sidecar;
 
-use db::{DatabaseState, DatabaseStatus};
+use db::{CaptureProject, DatabaseState, DatabaseStatus, SaveCaptureProjectInput};
+use serde::Serialize;
+use serde_json::Value;
 use sidecar::{resolve_sidecar_dir, SidecarManager, SidecarVersionInfo};
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, RunEvent};
 
+struct AppPaths {
+    photos_dir: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+struct ImportPhotoResponse {
+    project: CaptureProject,
+    inspect: Value,
+}
+
 #[tauri::command]
-fn get_sidecar_version(sidecar: tauri::State<'_, SidecarManager>) -> Result<SidecarVersionInfo, String> {
+fn get_sidecar_version(
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<SidecarVersionInfo, String> {
     sidecar.get_version()
 }
 
 #[tauri::command]
 fn get_db_status(database: tauri::State<'_, DatabaseState>) -> Result<DatabaseStatus, String> {
     database.status()
+}
+
+#[tauri::command]
+fn list_capture_projects(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<CaptureProject>, String> {
+    database.list_capture_projects()
+}
+
+#[tauri::command]
+fn create_capture_project(
+    name: String,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<CaptureProject, String> {
+    database.create_capture_project(&name)
+}
+
+#[tauri::command]
+fn save_capture_project(
+    input: SaveCaptureProjectInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<CaptureProject, String> {
+    database.save_capture_project(&input)
+}
+
+#[tauri::command]
+fn delete_capture_project(
+    project_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<(), String> {
+    let old_photo = database.delete_capture_project(project_id)?;
+    if let Some(photo_path) = old_photo {
+        cleanup_managed_photo(&paths.photos_dir, &photo_path);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn import_capture_photo(
+    request: tauri::ipc::Request<'_>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<ImportPhotoResponse, String> {
+    let headers = request.headers();
+    let project_id: i64 = headers
+        .get("x-project-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "missing x-project-id header".to_string())?
+        .parse()
+        .map_err(|_| "invalid x-project-id header".to_string())?;
+
+    let encoded_name = headers
+        .get("x-photo-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("photo.png");
+    let filename = percent_decode_utf8(encoded_name).unwrap_or_else(|_| "photo.png".to_string());
+
+    let ext = validate_image_extension(&filename)?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("expected raw binary image payload".to_string())
+        }
+    };
+
+    if bytes.is_empty() {
+        return Err("导入的照片文件为空".to_string());
+    }
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("导入的照片超过 64MB 上限，请压缩后再试".to_string());
+    }
+
+    let existing = database.get_capture_project(project_id)?;
+
+    fs::create_dir_all(&paths.photos_dir)
+        .map_err(|err| format!("failed to create capture photos directory: {err}"))?;
+
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dest_path = paths
+        .photos_dir
+        .join(format!("project_{project_id}_{epoch_ms}.{ext}"));
+
+    fs::write(&dest_path, bytes)
+        .map_err(|err| format!("failed to save imported photo: {err}"))?;
+
+    let dest_str = dest_path.display().to_string();
+    let inspect = match sidecar.inspect_image(&dest_str) {
+        Ok(val) => val,
+        Err(err) => {
+            let _ = fs::remove_file(&dest_path);
+            return Err(format!("无法解析照片文件：{err}"));
+        }
+    };
+
+    let width_px = inspect
+        .get("width_px")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "sidecar did not return width_px".to_string())?;
+    let height_px = inspect
+        .get("height_px")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "sidecar did not return height_px".to_string())?;
+    let suggested_threshold = inspect
+        .get("suggested_threshold")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(128);
+
+    let updated = database.update_capture_project_photo(
+        project_id,
+        &dest_str,
+        &filename,
+        width_px,
+        height_px,
+        suggested_threshold,
+    )?;
+
+    if let Some(old_path) = existing.photo_path {
+        if old_path != dest_str {
+            cleanup_managed_photo(&paths.photos_dir, &old_path);
+        }
+    }
+
+    Ok(ImportPhotoResponse {
+        project: updated,
+        inspect,
+    })
+}
+
+#[tauri::command]
+fn read_capture_photo_bytes(
+    project_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<tauri::ipc::Response, String> {
+    let project = database.get_capture_project(project_id)?;
+    let photo_path = project
+        .photo_path
+        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+    let bytes = fs::read(&photo_path)
+        .map_err(|err| format!("无法读取项目照片文件 ({photo_path}): {err}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn inspect_capture_photo(
+    project_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let project = database.get_capture_project(project_id)?;
+    let photo_path = project
+        .photo_path
+        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+    sidecar.inspect_image(&photo_path)
+}
+
+#[tauri::command]
+fn calibrate_capture_scale(
+    point1_px: [f64; 2],
+    point2_px: [f64; 2],
+    actual_length_mm: f64,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.calibrate_scale(point1_px, point2_px, actual_length_mm)
+}
+
+#[tauri::command]
+fn extract_capture_contour(
+    project_id: i64,
+    px_per_mm: f64,
+    threshold: i64,
+    foreground_mode: String,
+    offset_mm: f64,
+    tolerance_mm: f64,
+    preview_max_dim: Option<i64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let project = database.get_capture_project(project_id)?;
+    let photo_path = project
+        .photo_path
+        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+    sidecar.extract_contour(
+        &photo_path,
+        px_per_mm,
+        threshold,
+        &foreground_mode,
+        offset_mm,
+        tolerance_mm,
+        preview_max_dim,
+    )
+}
+
+#[tauri::command]
+fn refit_capture_manual_contour(
+    control_points_mm: Vec<[f64; 2]>,
+    px_per_mm: f64,
+    image_width_px: i64,
+    image_height_px: i64,
+    threshold: i64,
+    foreground_mode: String,
+    resolved_foreground_mode: String,
+    offset_mm: f64,
+    tolerance_mm: f64,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.refit_manual_contour(
+        &control_points_mm,
+        px_per_mm,
+        image_width_px,
+        image_height_px,
+        threshold,
+        &foreground_mode,
+        &resolved_foreground_mode,
+        offset_mm,
+        tolerance_mm,
+    )
+}
+
+fn validate_image_extension(filename: &str) -> Result<&'static str, String> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => Ok("jpg"),
+        "png" => Ok("png"),
+        _ => Err("仅支持导入 JPG / PNG 格式照片".to_string()),
+    }
+}
+
+fn cleanup_managed_photo(photos_dir: &Path, photo_path: &str) {
+    let candidate = Path::new(photo_path);
+    if candidate.starts_with(photos_dir) {
+        let _ = fs::remove_file(candidate);
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|err| format!("invalid utf-8 filename: {err}"))
 }
 
 fn resolve_db_path(app: &tauri::App) -> Result<PathBuf, String> {
@@ -28,6 +305,14 @@ fn resolve_db_path(app: &tauri::App) -> Result<PathBuf, String> {
     Ok(data_dir.join("packstudio.db"))
 }
 
+fn resolve_photos_dir(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("capture_photos")
+}
+
 pub fn run() {
     let sidecar_manager = SidecarManager::new(resolve_sidecar_dir());
 
@@ -35,14 +320,29 @@ pub fn run() {
         .manage(sidecar_manager)
         .setup(|app| {
             let db_path = resolve_db_path(app)?;
+            let photos_dir = resolve_photos_dir(&db_path);
             let db_state = DatabaseState::open_and_migrate(db_path)?;
             app.manage(db_state);
+            app.manage(AppPaths { photos_dir });
 
             // Best-effort pre-warm of the Python sidecar; UI call will retry if needed.
             let _ = app.state::<SidecarManager>().start();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_sidecar_version, get_db_status])
+        .invoke_handler(tauri::generate_handler![
+            get_sidecar_version,
+            get_db_status,
+            list_capture_projects,
+            create_capture_project,
+            save_capture_project,
+            delete_capture_project,
+            import_capture_photo,
+            read_capture_photo_bytes,
+            inspect_capture_photo,
+            calibrate_capture_scale,
+            extract_capture_contour,
+            refit_capture_manual_contour
+        ])
         .build(tauri::generate_context!())
         .expect("error while building PackStudio Tauri application");
 

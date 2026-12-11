@@ -44,7 +44,9 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 
 | 组件 | 锁定版本 | 用途 |
 | --- | --- | --- |
-| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（当前切片仅依赖 Python 标准库，无第三方框架） |
+| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（正射照片标定、OpenCV 分割、外扩与样条拟合） |
+| `opencv-python-headless` | `5.1.0.95` | 图像读取、阈值分割、轮廓提取、距离变换与简化 |
+| `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合与误差验证 |
 | `hatchling`（build-system） | `1.29.0` | Python 包构建后端 |
 
 ## 目录结构
@@ -61,11 +63,13 @@ red-phoenix-packstudio/
 ├── vite.config.ts                    # Vite 开发端口（1420）与构建配置
 ├── src/                              # Vue 3 + TypeScript 桌面界面
 │   ├── main.ts                       # 应用挂载入口
-│   ├── App.vue                       # 主界面：任务 / 取型 / 材料库三占位页签 + 侧车版本展示
+│   ├── App.vue                       # 主界面：任务 / 取型 / 材料库三页签 + 侧车版本展示
 │   ├── style.css                     # 基础样式（无第三方 CSS 框架）
 │   ├── env.d.ts                      # Vite 类型声明
+│   ├── components/
+│   │   └── CaptureWorkspace.vue      # 取型工作区：照片导入、标定尺选点、毫米轮廓与外扩叠加、参数保存
 │   └── lib/
-│       └── tauri.ts                  # Tauri 命令调用封装（侧车版本、数据库状态）
+│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目与轮廓接口）
 ├── src-tauri/                        # Tauri 2 Rust 桌面壳
 │   ├── Cargo.toml                    # Rust 精确锁定依赖
 │   ├── Cargo.lock                    # Cargo 锁文件
@@ -75,11 +79,14 @@ red-phoenix-packstudio/
 │   │   └── default.json              # Tauri 2 默认窗口权限
 │   ├── icons/                        # 应用图标（含 macOS .icns）
 │   ├── migrations/
-│   │   └── 0001_init.sql             # 初始空迁移（当前切片不建业务表）
+│   │   ├── 0001_init.sql             # 初始迁移
+│   │   ├── 0002_capture_projects.sql # 取型项目与标定/阈值/外扩/容差参数持久化表
+│   │   ├── 0003_manual_contour_nodes.sql # 手动修正轮廓节点（mm）持久化字段
+│   │   └── 0004_display_toggles.sql  # 画布图层显示开关持久化字段
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
-│       ├── lib.rs                    # Tauri 初始化、命令注册与退出清理
-│       ├── db.rs                     # SQLite 建库、顺序事务迁移机制与单元测试
+│       ├── lib.rs                    # Tauri 初始化、取型命令注册与退出清理
+│       ├── db.rs                     # SQLite 建库、顺序事务迁移、取型项目 CRUD 与单元测试
 │       └── sidecar.rs                # Python 侧车进程生命周期管理与 stdio JSON-RPC
 └── sidecar/                          # Python 几何计算侧车进程
     ├── .python-version               # 锁定 Python 3.13.17
@@ -88,9 +95,11 @@ red-phoenix-packstudio/
     ├── packstudio_sidecar/
     │   ├── __init__.py               # 服务名与版本号（0.1.0）
     │   ├── __main__.py               # `python -m packstudio_sidecar` 入口
-    │   └── server.py                 # stdio JSON-Lines 空服务（version / ping / shutdown）
+    │   ├── contour.py                # OpenCV 分割、像素-毫米标定、精确外扩与误差受控样条拟合
+    │   └── server.py                 # stdio JSON-Lines 服务（version / inspect_image / calibrate_scale / extract_contour）
     └── tests/
-        └── test_server.py            # 侧车标准库单元测试
+        ├── test_server.py            # 侧车协议单元测试
+        └── test_contour.py           # 标定、轮廓精度、+5mm 外扩与样条误差单元测试
 ```
 
 ## 本地启动（macOS）
@@ -117,10 +126,15 @@ source "$HOME/.cargo/env"
 npm run tauri dev
 ```
 
-启动后将打开标题为 **PackStudio** 的 macOS 桌面窗口：
-- 顶部显示三个占位页签：**任务**、**取型**、**材料库**，点击可切换并查看各自空状态提示。
-- 顶部右侧与底部状态栏自动调用 Python 侧车并显示版本号（例如 `Python 侧车 v0.1.0 (Python 3.13.17)`），点击 **检测侧车** 可再次实时调用验证双进程通路。
-- 启动时自动在 macOS 应用数据目录创建空 SQLite 数据库并执行迁移（默认路径：`~/Library/Application Support/com.redphoenix.packstudio/packstudio.db`，底部状态栏显示 SQLite 版本与当前迁移版本 `v1`）。
+启动后将打开标题为 **PackStudio** 的 macOS 桌面窗口（默认进入 **取型** 页签）：
+- 顶部显示三个页签：**任务**（占位）、**取型**（正射照片轮廓提取）、**材料库**（占位）。
+- 在 **取型** 页签中可完成：
+  1. 导入正射照片（JPG / PNG，支持点击导入或拖拽到画布，照片与项目参数自动保存到本地应用数据目录与 SQLite）。
+  2. 点击 **点选标定尺端点** 在照片上选取标定尺两个端点（支持滚轮缩放、拖动画布、拖动端点微调），输入实际长度（`mm`），由 Python 侧车计算并显示 `px/mm` 换算比例。
+  3. 使用 OpenCV 背景分割提取主体轮廓（支持自动/暗主体/亮主体极性、阈值滑杆与自动 Otsu），以毫米坐标叠加显示原始拟合轮廓与包围盒长宽（`mm`）。
+  4. 输入外扩间隙（`mm`）实时计算并叠加显示外扩轮廓（蓝色实线为原始拟合轮廓，红色虚线为外扩轮廓，并显示外扩包围盒及长宽增量）。
+  5. 调整简化与样条拟合容差（默认 `0.5 mm`），右侧面板实时显示节点压缩比与实际最大拟合误差（`mm`）。
+- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v4`）。
 
 > 可选环境变量覆盖：
 > - `PACKSTUDIO_SIDECAR_PYTHON`：指定 Python 解释器路径（默认自动使用 `sidecar/.venv/bin/python`）
