@@ -1,9 +1,12 @@
 [project]
 name = "packstudio-sidecar"
 version = "0.1.0"
-description = "PackStudio Python geometry computation sidecar (slice 01 stub service)"
+description = "PackStudio Python geometry computation sidecar"
 requires-python = "==3.13.17"
-dependencies = []
+dependencies = [
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95",
+]
 
 [build-system]
 requires = ["hatchling==1.29.0"]

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import CaptureWorkspace from "./components/CaptureWorkspace.vue";
 import {
   fetchDatabaseStatus,
   fetchSidecarVersion,
@@ -21,25 +22,23 @@ const tabs: TabItem[] = [
     key: "tasks",
     label: "任务",
     emptyTitle: "暂无包装设计任务",
-    emptyDescription: "当前为桌面应用骨架切片，任务列表与流程功能将在后续切片接入。",
+    emptyDescription: "任务列表与流程功能将在后续切片接入。",
   },
   {
     key: "capture",
     label: "取型",
-    emptyTitle: "暂无取型数据",
-    emptyDescription:
-      "当前为桌面应用骨架切片，正射照片 / 三维扫描取型及毫米（mm）标定将在后续切片接入。",
+    emptyTitle: "正射照片轮廓提取",
+    emptyDescription: "导入正射照片并完成标定尺毫米换算、OpenCV 轮廓提取、定量外扩与样条拟合。",
   },
   {
     key: "materials",
     label: "材料库",
     emptyTitle: "暂无材料库条目",
-    emptyDescription:
-      "当前为桌面应用骨架切片，EPE 内衬与包装材料规格（单位：mm）将在后续切片接入。",
+    emptyDescription: "EPE 内衬与包装材料规格（单位：mm）将在后续切片接入。",
   },
 ];
 
-const activeTab = ref<TabKey>("tasks");
+const activeTab = ref<TabKey>("capture");
 const currentTab = computed<TabItem>(
   () => tabs.find((item) => item.key === activeTab.value) ?? tabs[0]
 );
@@ -137,8 +136,16 @@ onMounted(() => {
       </div>
     </header>
 
-    <main class="workspace" role="tabpanel">
-      <section class="empty-card">
+    <main
+      class="workspace"
+      :class="{ 'workspace-capture': activeTab === 'capture' }"
+      role="tabpanel"
+    >
+      <CaptureWorkspace
+        v-if="activeTab === 'capture'"
+        @db-updated="loadDatabaseStatus"
+      />
+      <section v-else class="empty-card">
         <div class="empty-tag">{{ currentTab.label }}</div>
         <h2 class="empty-title">{{ currentTab.emptyTitle }}</h2>
         <p class="empty-desc">{{ currentTab.emptyDescription }}</p>
@@ -312,11 +319,19 @@ onMounted(() => {
 
 .workspace {
   flex: 1;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 32px;
   overflow: auto;
+}
+
+.workspace-capture {
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+  overflow: hidden;
 }
 
 .empty-card {

@@ -1,7 +1,8 @@
-"""Minimal stdio JSON-Lines RPC server for the PackStudio Python sidecar.
+"""Stdio JSON-Lines RPC server for the PackStudio Python geometry sidecar.
 
-Slice 01 exposes only lifecycle/version introspection methods and no geometry
-business logic. All future geometric quantities use millimetres (mm).
+All geometric coordinates, tolerances, offsets, and bounding boxes use
+millimetres (mm). Pixel-to-mm conversion is explicitly maintained via
+``px_per_mm``.
 """
 
 from __future__ import annotations
@@ -13,12 +14,36 @@ import sys
 from typing import Any, TextIO
 
 from . import PROTOCOL_VERSION, SERVICE_NAME, __version__
+from .contour import (
+    calibrate_scale,
+    inspect_image,
+    process_photo_contour,
+    refit_manual_contour,
+)
+
+
+def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
+    return {
+        "id": req_id,
+        "ok": False,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    }
+
+
+def _require_params(request: dict[str, Any]) -> dict[str, Any]:
+    params = request.get("params")
+    if not isinstance(params, dict):
+        raise ValueError("Request 'params' must be a JSON object.")
+    return params
 
 
 def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Handle one JSON-RPC-like request object.
 
-    Returns `(response_dict, should_exit)`.
+    Returns ``(response_dict, should_exit)``.
     """
     req_id = request.get("id")
     method = request.get("method")
@@ -60,21 +85,66 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             True,
         )
 
+    try:
+        if method == "inspect_image":
+            params = _require_params(request)
+            result = inspect_image(image_path=str(params["image_path"]))
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "calibrate_scale":
+            params = _require_params(request)
+            result = calibrate_scale(
+                point1_px=params["point1_px"],
+                point2_px=params["point2_px"],
+                actual_length_mm=float(params["actual_length_mm"]),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "extract_contour":
+            params = _require_params(request)
+            raw_preview = params.get("preview_max_dim")
+            preview_max_dim = int(raw_preview) if raw_preview is not None else None
+            result = process_photo_contour(
+                image_path=str(params["image_path"]),
+                px_per_mm=float(params["px_per_mm"]),
+                threshold=int(params.get("threshold", 128)),
+                foreground_mode=str(params.get("foreground_mode", "auto")),
+                offset_mm=float(params.get("offset_mm", 0.0)),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                preview_max_dim=preview_max_dim,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "refit_manual_contour":
+            params = _require_params(request)
+            result = refit_manual_contour(
+                control_points_mm=params["control_points_mm"],
+                px_per_mm=float(params["px_per_mm"]),
+                image_width_px=int(params["image_width_px"]),
+                image_height_px=int(params["image_height_px"]),
+                threshold=int(params.get("threshold", 128)),
+                foreground_mode=str(params.get("foreground_mode", "auto")),
+                resolved_foreground_mode=str(params.get("resolved_foreground_mode", "dark")),
+                offset_mm=float(params.get("offset_mm", 0.0)),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+    except FileNotFoundError as exc:
+        return (_error_response(req_id, "FILE_NOT_FOUND", str(exc)), False)
+    except (KeyError, TypeError, ValueError) as exc:
+        return (_error_response(req_id, "INVALID_PARAMS", str(exc)), False)
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        return (_error_response(req_id, "INTERNAL_ERROR", str(exc)), False)
+
     return (
-        {
-            "id": req_id,
-            "ok": False,
-            "error": {
-                "code": "METHOD_NOT_FOUND",
-                "message": f"Unknown method: {method!r}",
-            },
-        },
+        _error_response(req_id, "METHOD_NOT_FOUND", f"Unknown method: {method!r}"),
         False,
     )
 
 
 def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
-    """Serve newline-delimited JSON requests until EOF or `shutdown`."""
+    """Serve newline-delimited JSON requests until EOF or ``shutdown``."""
     for raw_line in stdin:
         line = raw_line.strip()
         if not line:
@@ -85,14 +155,7 @@ def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
             if not isinstance(payload, dict):
                 raise ValueError("Request must be a JSON object")
         except (json.JSONDecodeError, ValueError) as exc:
-            response: dict[str, Any] = {
-                "id": None,
-                "ok": False,
-                "error": {
-                    "code": "INVALID_JSON",
-                    "message": str(exc),
-                },
-            }
+            response = _error_response(None, "INVALID_JSON", str(exc))
             should_exit = False
         else:
             response, should_exit = handle_request(payload)

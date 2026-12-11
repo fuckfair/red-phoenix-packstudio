@@ -1,0 +1,2959 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  calibrateCaptureScale,
+  createCaptureProject,
+  deleteCaptureProject,
+  extractCaptureContour,
+  importCapturePhoto,
+  inspectCapturePhoto,
+  listCaptureProjects,
+  readCapturePhotoObjectUrl,
+  refitCaptureManualContour,
+  saveCaptureProject,
+  type BezierSegmentMm,
+  type CaptureProject,
+  type ContourExtractionResult,
+  type ForegroundMode,
+} from "../lib/tauri";
+
+const PREVIEW_MAX_DIM_PX = 1200;
+const SLIDER_DEBOUNCE_MS = 150;
+const NUMBER_FINALIZE_MS = 500;
+const DOUBLE_CLICK_MS = 380;
+const MAX_NODE_HISTORY = 50;
+
+const emit = defineEmits<{
+  (e: "db-updated"): void;
+}>();
+
+// Project list & active project state
+const projects = ref<CaptureProject[]>([]);
+const activeProjectId = ref<number | null>(null);
+const projectName = ref<string>("默认取型项目");
+const saveState = ref<"idle" | "saving" | "saved" | "error">("idle");
+const saveError = ref<string | null>(null);
+
+// Photo state
+const photoFilename = ref<string | null>(null);
+const photoWidthPx = ref<number>(0);
+const photoHeightPx = ref<number>(0);
+const photoUrl = ref<string | null>(null);
+const photoLoading = ref<boolean>(false);
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const dragOverCanvas = ref<boolean>(false);
+
+// Calibration state (pixel endpoints + actual length in mm -> px_per_mm from Python sidecar)
+const calibratingMode = ref<boolean>(false);
+const p1Px = ref<[number, number] | null>(null);
+const p2Px = ref<[number, number] | null>(null);
+const calibrationLengthMm = ref<number>(100);
+const pxPerMm = ref<number | null>(null);
+const calibrationPixelDist = ref<number | null>(null);
+const calibratingBusy = ref<boolean>(false);
+
+// OpenCV & geometry parameters (persisted with project)
+const thresholdValue = ref<number>(128);
+const foregroundMode = ref<ForegroundMode>("auto");
+const offsetMm = ref<number>(0);
+const toleranceMm = ref<number>(0.5);
+
+// Contour extraction result from Python sidecar (all geometry in mm)
+const contourResult = ref<ContourExtractionResult | null>(null);
+const extracting = ref<boolean>(false);
+const errorMessage = ref<string | null>(null);
+
+// Manual contour node editing state (all coordinates in mm)
+interface NodeHistoryEntry {
+  manualNodes: [number, number][] | null;
+}
+
+const editNodesMode = ref<boolean>(true);
+const manualControlPointsMm = ref<[number, number][] | null>(null);
+const draggingNodePointsMm = ref<[number, number][] | null>(null);
+const activeDragNodeIndex = ref<number | null>(null);
+const nodeUndoStack = ref<NodeHistoryEntry[]>([]);
+const nodeRedoStack = ref<NodeHistoryEntry[]>([]);
+
+// Display toggles
+const showBaseContour = ref<boolean>(true);
+const showOffsetContour = ref<boolean>(true);
+const showBbox = ref<boolean>(true);
+
+// Canvas viewport zoom & pan state
+const viewportRef = ref<HTMLDivElement | null>(null);
+const zoomScale = ref<number>(1);
+const panX = ref<number>(0);
+const panY = ref<number>(0);
+const cursorImgPx = ref<[number, number] | null>(null);
+
+type DragState =
+  | { kind: "none" }
+  | {
+      kind: "pan-or-click";
+      pointerId: number;
+      startClientX: number;
+      startClientY: number;
+      startPanX: number;
+      startPanY: number;
+      moved: boolean;
+    }
+  | {
+      kind: "cal-handle";
+      pointerId: number;
+      handle: "p1" | "p2";
+    }
+  | {
+      kind: "contour-node";
+      pointerId: number;
+      nodeIndex: number;
+      moved: boolean;
+      startClientX: number;
+      startClientY: number;
+      startNodes: [number, number][];
+    };
+
+const dragState = ref<DragState>({ kind: "none" });
+
+// Timers, double-click tracking, request sequencing, and parameter deduplication keys
+let previewTimer: ReturnType<typeof setTimeout> | null = null;
+let finalizeTimer: ReturnType<typeof setTimeout> | null = null;
+let calLengthTimer: ReturnType<typeof setTimeout> | null = null;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let lastNodeClick: { index: number; time: number } | null = null;
+let computeSeq = 0;
+let hydrating = false;
+
+let lastPreviewKey: string | null = null;
+let lastFullResKey: string | null = null;
+let lastManualKey: string | null = null;
+
+const hasPhoto = computed<boolean>(
+  () => photoUrl.value !== null && photoWidthPx.value > 0 && photoHeightPx.value > 0
+);
+
+const isCalibrated = computed<boolean>(
+  () => pxPerMm.value !== null && Number.isFinite(pxPerMm.value) && pxPerMm.value > 0
+);
+
+const mmPerPx = computed<number | null>(() => {
+  if (!isCalibrated.value || pxPerMm.value === null) return null;
+  return 1 / pxPerMm.value;
+});
+
+const zoomPercent = computed<number>(() => Math.round(zoomScale.value * 100));
+
+const cursorMm = computed<[number, number] | null>(() => {
+  if (!cursorImgPx.value || !isCalibrated.value || pxPerMm.value === null) return null;
+  return [cursorImgPx.value[0] / pxPerMm.value, cursorImgPx.value[1] / pxPerMm.value];
+});
+
+const isManualEdited = computed<boolean>(() => manualControlPointsMm.value !== null);
+const canUndoNode = computed<boolean>(() => nodeUndoStack.value.length > 0);
+const canRedoNode = computed<boolean>(() => nodeRedoStack.value.length > 0);
+
+function cloneNodes(nodes: [number, number][]): [number, number][] {
+  return nodes.map((pt): [number, number] => [pt[0], pt[1]]);
+}
+
+function clearNodeHistory(): void {
+  nodeUndoStack.value = [];
+  nodeRedoStack.value = [];
+  lastNodeClick = null;
+}
+
+function pushNodeUndoSnapshot(): void {
+  const entry: NodeHistoryEntry = {
+    manualNodes: manualControlPointsMm.value ? cloneNodes(manualControlPointsMm.value) : null,
+  };
+  nodeUndoStack.value = [...nodeUndoStack.value.slice(-(MAX_NODE_HISTORY - 1)), entry];
+  nodeRedoStack.value = [];
+}
+
+const editableNodesMm = computed<[number, number][]>(() => {
+  if (draggingNodePointsMm.value) return draggingNodePointsMm.value;
+  if (manualControlPointsMm.value) return manualControlPointsMm.value;
+  return contourResult.value?.base_contour.control_points_mm ?? [];
+});
+
+const showDraggableNodes = computed<boolean>(
+  () =>
+    hasPhoto.value &&
+    isCalibrated.value &&
+    editNodesMode.value &&
+    !calibratingMode.value &&
+    editableNodesMm.value.length >= 3
+);
+
+const offsetDeltaMm = computed<{ dw: number; dh: number } | null>(() => {
+  const res = contourResult.value;
+  if (!res || !res.offset_contour) return null;
+  return {
+    dw: res.offset_contour.bbox_mm.width_mm - res.base_contour.bbox_mm.width_mm,
+    dh: res.offset_contour.bbox_mm.height_mm - res.base_contour.bbox_mm.height_mm,
+  };
+});
+
+function normalizedThreshold(): number {
+  return Math.max(0, Math.min(255, Math.round(Number(thresholdValue.value) || 0)));
+}
+
+function normalizedOffsetMm(): number {
+  const val = Number(offsetMm.value);
+  return Number.isFinite(val) && val >= 0 ? val : 0;
+}
+
+function normalizedToleranceMm(): number {
+  const val = Number(toleranceMm.value);
+  return Number.isFinite(val) && val >= 0.05 ? val : 0.5;
+}
+
+function buildAutoParamKey(): string {
+  return JSON.stringify({
+    projectId: activeProjectId.value,
+    pxPerMm: pxPerMm.value,
+    threshold: normalizedThreshold(),
+    foregroundMode: foregroundMode.value,
+    offsetMm: normalizedOffsetMm(),
+    toleranceMm: normalizedToleranceMm(),
+  });
+}
+
+function buildManualParamKey(nodes: [number, number][]): string {
+  return JSON.stringify({
+    projectId: activeProjectId.value,
+    pxPerMm: pxPerMm.value,
+    nodes,
+    offsetMm: normalizedOffsetMm(),
+    toleranceMm: normalizedToleranceMm(),
+  });
+}
+
+function resetComputeKeys(): void {
+  lastPreviewKey = null;
+  lastFullResKey = null;
+  lastManualKey = null;
+}
+
+function bezierSegmentsToSvgPath(
+  segments: BezierSegmentMm[],
+  scalePxPerMm: number
+): string {
+  if (!segments.length) return "";
+  const first = segments[0][0];
+  const parts: string[] = [
+    `M ${(first[0] * scalePxPerMm).toFixed(2)} ${(first[1] * scalePxPerMm).toFixed(2)}`,
+  ];
+  for (const [, c1, c2, p3] of segments) {
+    parts.push(
+      `C ${(c1[0] * scalePxPerMm).toFixed(2)} ${(c1[1] * scalePxPerMm).toFixed(2)}, ${(
+        c2[0] * scalePxPerMm
+      ).toFixed(2)} ${(c2[1] * scalePxPerMm).toFixed(2)}, ${(p3[0] * scalePxPerMm).toFixed(2)} ${(
+        p3[1] * scalePxPerMm
+      ).toFixed(2)}`
+    );
+  }
+  parts.push("Z");
+  return parts.join(" ");
+}
+
+const baseSvgPath = computed<string>(() => {
+  const res = contourResult.value;
+  if (!res) return "";
+  return bezierSegmentsToSvgPath(res.base_contour.bezier_segments_mm, res.px_per_mm);
+});
+
+const offsetSvgPath = computed<string>(() => {
+  const res = contourResult.value;
+  if (!res || !res.offset_contour) return "";
+  return bezierSegmentsToSvgPath(res.offset_contour.bezier_segments_mm, res.px_per_mm);
+});
+
+const draggingPolygonSvgPoints = computed<string>(() => {
+  if (!draggingNodePointsMm.value || !pxPerMm.value) return "";
+  const s = pxPerMm.value;
+  return draggingNodePointsMm.value
+    .map((pt) => `${(pt[0] * s).toFixed(2)},${(pt[1] * s).toFixed(2)}`)
+    .join(" ");
+});
+
+function imageToViewport(imgX: number, imgY: number): { left: number; top: number } {
+  return {
+    left: panX.value + imgX * zoomScale.value,
+    top: panY.value + imgY * zoomScale.value,
+  };
+}
+
+const contourNodesScreen = computed(() => {
+  if (!showDraggableNodes.value || !pxPerMm.value) return [];
+  const s = pxPerMm.value;
+  return editableNodesMm.value.map((pt, index) => {
+    const pos = imageToViewport(pt[0] * s, pt[1] * s);
+    return {
+      index,
+      left: pos.left,
+      top: pos.top,
+      xMm: pt[0],
+      yMm: pt[1],
+    };
+  });
+});
+
+const baseBboxScreen = computed(() => {
+  const res = contourResult.value;
+  if (!res) return null;
+  const b = res.base_contour.bbox_mm;
+  const s = res.px_per_mm;
+  const tl = imageToViewport(b.min_x_mm * s, b.min_y_mm * s);
+  const br = imageToViewport(b.max_x_mm * s, b.max_y_mm * s);
+  return {
+    topCenter: { left: (tl.left + br.left) / 2, top: tl.top },
+    leftCenter: { left: tl.left, top: (tl.top + br.top) / 2 },
+    widthMm: b.width_mm,
+    heightMm: b.height_mm,
+  };
+});
+
+const offsetBboxScreen = computed(() => {
+  const res = contourResult.value;
+  if (!res || !res.offset_contour) return null;
+  const b = res.offset_contour.bbox_mm;
+  const s = res.px_per_mm;
+  const tl = imageToViewport(b.min_x_mm * s, b.min_y_mm * s);
+  const br = imageToViewport(b.max_x_mm * s, b.max_y_mm * s);
+  return {
+    bottomCenter: { left: (tl.left + br.left) / 2, top: br.top },
+    rightCenter: { left: br.left, top: (tl.top + br.top) / 2 },
+    widthMm: b.width_mm,
+    heightMm: b.height_mm,
+  };
+});
+
+const calibrationLabelScreen = computed(() => {
+  if (!p1Px.value || !p2Px.value) return null;
+  const midX = (p1Px.value[0] + p2Px.value[0]) / 2;
+  const midY = (p1Px.value[1] + p2Px.value[1]) / 2;
+  return imageToViewport(midX, midY);
+});
+
+const p1Screen = computed(() =>
+  p1Px.value ? imageToViewport(p1Px.value[0], p1Px.value[1]) : null
+);
+const p2Screen = computed(() =>
+  p2Px.value ? imageToViewport(p2Px.value[0], p2Px.value[1]) : null
+);
+
+function revokeCurrentPhotoUrl(): void {
+  if (photoUrl.value) {
+    URL.revokeObjectURL(photoUrl.value);
+    photoUrl.value = null;
+  }
+}
+
+function fitToViewport(): void {
+  const el = viewportRef.value;
+  if (!el || photoWidthPx.value <= 0 || photoHeightPx.value <= 0) return;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const pad = 44;
+  const availW = Math.max(100, rect.width - pad * 2);
+  const availH = Math.max(100, rect.height - pad * 2);
+  const scale = Math.min(availW / photoWidthPx.value, availH / photoHeightPx.value);
+  zoomScale.value = Math.max(0.05, Math.min(8, scale));
+  panX.value = (rect.width - photoWidthPx.value * zoomScale.value) / 2;
+  panY.value = (rect.height - photoHeightPx.value * zoomScale.value) / 2;
+}
+
+function zoomByFactor(factor: number, centerClient?: { x: number; y: number }): void {
+  const el = viewportRef.value;
+  if (!el || !hasPhoto.value) return;
+  const rect = el.getBoundingClientRect();
+  const cx = centerClient ? centerClient.x - rect.left : rect.width / 2;
+  const cy = centerClient ? centerClient.y - rect.top : rect.height / 2;
+
+  const oldScale = zoomScale.value;
+  const newScale = Math.max(0.1, Math.min(16, oldScale * factor));
+  const imgX = (cx - panX.value) / oldScale;
+  const imgY = (cy - panY.value) / oldScale;
+  zoomScale.value = newScale;
+  panX.value = cx - imgX * newScale;
+  panY.value = cy - imgY * newScale;
+}
+
+function handleWheel(event: WheelEvent): void {
+  if (!hasPhoto.value) return;
+  event.preventDefault();
+  const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+  zoomByFactor(factor, { x: event.clientX, y: event.clientY });
+}
+
+function clientToImagePx(clientX: number, clientY: number): [number, number] | null {
+  const el = viewportRef.value;
+  if (!el || !hasPhoto.value) return null;
+  const rect = el.getBoundingClientRect();
+  const x = (clientX - rect.left - panX.value) / zoomScale.value;
+  const y = (clientY - rect.top - panY.value) / zoomScale.value;
+  return [x, y];
+}
+
+function clampToImage(pt: [number, number]): [number, number] {
+  return [
+    Math.max(0, Math.min(photoWidthPx.value, pt[0])),
+    Math.max(0, Math.min(photoHeightPx.value, pt[1])),
+  ];
+}
+
+function onViewportPointerDown(event: PointerEvent): void {
+  if (!hasPhoto.value) return;
+  if (event.button !== 0 && event.button !== 1) return;
+  const el = viewportRef.value;
+  if (!el) return;
+  el.setPointerCapture(event.pointerId);
+  dragState.value = {
+    kind: "pan-or-click",
+    pointerId: event.pointerId,
+    startClientX: event.clientX,
+    startClientY: event.clientY,
+    startPanX: panX.value,
+    startPanY: panY.value,
+    moved: false,
+  };
+}
+
+function onHandlePointerDown(handle: "p1" | "p2", event: PointerEvent): void {
+  if (!hasPhoto.value || event.button !== 0) return;
+  event.stopPropagation();
+  const el = viewportRef.value;
+  if (el) {
+    el.setPointerCapture(event.pointerId);
+  }
+  dragState.value = {
+    kind: "cal-handle",
+    pointerId: event.pointerId,
+    handle,
+  };
+}
+
+function deleteContourNode(nodeIndex: number): void {
+  if (!showDraggableNodes.value) return;
+  const current = editableNodesMm.value;
+  if (current.length <= 3) return;
+  if (nodeIndex < 0 || nodeIndex >= current.length) return;
+
+  cancelPendingCompute();
+  pushNodeUndoSnapshot();
+  const updated = current
+    .filter((_, idx) => idx !== nodeIndex)
+    .map((pt): [number, number] => [pt[0], pt[1]]);
+  manualControlPointsMm.value = updated;
+  lastManualKey = null;
+  void runManualContourRefit(true);
+}
+
+function onContourNodePointerDown(nodeIndex: number, event: PointerEvent): void {
+  if (!showDraggableNodes.value || event.button !== 0) return;
+  event.stopPropagation();
+
+  const now = performance.now();
+  const isSecondClick =
+    event.detail >= 2 ||
+    (lastNodeClick !== null &&
+      lastNodeClick.index === nodeIndex &&
+      now - lastNodeClick.time <= DOUBLE_CLICK_MS);
+
+  if (isSecondClick) {
+    lastNodeClick = null;
+    dragState.value = { kind: "none" };
+    event.preventDefault();
+    deleteContourNode(nodeIndex);
+    return;
+  }
+
+  lastNodeClick = { index: nodeIndex, time: now };
+  dragState.value = {
+    kind: "contour-node",
+    pointerId: event.pointerId,
+    nodeIndex,
+    moved: false,
+    startClientX: event.clientX,
+    startClientY: event.clientY,
+    startNodes: cloneNodes(editableNodesMm.value),
+  };
+}
+
+function onViewportPointerMove(event: PointerEvent): void {
+  if (!hasPhoto.value) return;
+  const imgPt = clientToImagePx(event.clientX, event.clientY);
+  if (
+    imgPt &&
+    imgPt[0] >= 0 &&
+    imgPt[0] <= photoWidthPx.value &&
+    imgPt[1] >= 0 &&
+    imgPt[1] <= photoHeightPx.value
+  ) {
+    cursorImgPx.value = imgPt;
+  } else {
+    cursorImgPx.value = null;
+  }
+
+  const drag = dragState.value;
+  if (drag.kind === "pan-or-click") {
+    const dx = event.clientX - drag.startClientX;
+    const dy = event.clientY - drag.startClientY;
+    if (!drag.moved && Math.hypot(dx, dy) >= 4) {
+      drag.moved = true;
+    }
+    if (drag.moved) {
+      panX.value = drag.startPanX + dx;
+      panY.value = drag.startPanY + dy;
+    }
+  } else if (drag.kind === "cal-handle" && imgPt) {
+    const clamped = clampToImage(imgPt);
+    if (drag.handle === "p1") {
+      p1Px.value = clamped;
+    } else {
+      p2Px.value = clamped;
+    }
+    if (p1Px.value && p2Px.value) {
+      calibrationPixelDist.value = Math.hypot(
+        p2Px.value[0] - p1Px.value[0],
+        p2Px.value[1] - p1Px.value[1]
+      );
+    }
+  } else if (drag.kind === "contour-node" && imgPt && pxPerMm.value) {
+    const dx = event.clientX - drag.startClientX;
+    const dy = event.clientY - drag.startClientY;
+    if (!drag.moved && Math.hypot(dx, dy) >= 3) {
+      drag.moved = true;
+      lastNodeClick = null;
+      const el = viewportRef.value;
+      if (el) {
+        try {
+          el.setPointerCapture(drag.pointerId);
+        } catch {
+          // Ignore if pointer already released
+        }
+      }
+      draggingNodePointsMm.value = cloneNodes(drag.startNodes);
+      activeDragNodeIndex.value = drag.nodeIndex;
+    }
+    if (drag.moved && draggingNodePointsMm.value) {
+      const clamped = clampToImage(imgPt);
+      const xMm = Number((clamped[0] / pxPerMm.value).toFixed(3));
+      const yMm = Number((clamped[1] / pxPerMm.value).toFixed(3));
+      const nextNodes = draggingNodePointsMm.value.slice();
+      nextNodes[drag.nodeIndex] = [xMm, yMm];
+      draggingNodePointsMm.value = nextNodes;
+    }
+  }
+}
+
+function onViewportPointerUp(event: PointerEvent): void {
+  const drag = dragState.value;
+  dragState.value = { kind: "none" };
+  const el = viewportRef.value;
+  if (el && el.hasPointerCapture(event.pointerId)) {
+    el.releasePointerCapture(event.pointerId);
+  }
+
+  if (drag.kind === "cal-handle") {
+    if (p1Px.value && p2Px.value && calibrationLengthMm.value > 0) {
+      void runCalibrationAndExtract();
+    } else {
+      scheduleAutoSave();
+    }
+    return;
+  }
+
+  if (drag.kind === "contour-node") {
+    const finalNodes = draggingNodePointsMm.value;
+    draggingNodePointsMm.value = null;
+    activeDragNodeIndex.value = null;
+    if (drag.moved && finalNodes && finalNodes.length >= 3) {
+      cancelPendingCompute();
+      pushNodeUndoSnapshot();
+      manualControlPointsMm.value = finalNodes;
+      lastManualKey = null;
+      void runManualContourRefit(true);
+    }
+    return;
+  }
+
+  if (drag.kind === "pan-or-click" && !drag.moved && calibratingMode.value) {
+    const imgPt = clientToImagePx(event.clientX, event.clientY);
+    if (
+      !imgPt ||
+      imgPt[0] < 0 ||
+      imgPt[0] > photoWidthPx.value ||
+      imgPt[1] < 0 ||
+      imgPt[1] > photoHeightPx.value
+    ) {
+      return;
+    }
+
+    if (!p1Px.value || (p1Px.value && p2Px.value)) {
+      p1Px.value = imgPt;
+      p2Px.value = null;
+      calibrationPixelDist.value = null;
+      errorMessage.value = null;
+    } else {
+      p2Px.value = imgPt;
+      calibrationPixelDist.value = Math.hypot(
+        p2Px.value[0] - p1Px.value[0],
+        p2Px.value[1] - p1Px.value[1]
+      );
+      if (calibrationLengthMm.value > 0) {
+        void runCalibrationAndExtract();
+      } else {
+        scheduleAutoSave();
+      }
+    }
+  }
+}
+
+function onViewportPointerLeave(): void {
+  cursorImgPx.value = null;
+}
+
+async function persistProjectNow(): Promise<void> {
+  if (activeProjectId.value === null) return;
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  saveState.value = "saving";
+  saveError.value = null;
+  try {
+    const saved = await saveCaptureProject({
+      id: activeProjectId.value,
+      name: projectName.value.trim() || "未命名取型项目",
+      calibration_p1_x_px: p1Px.value ? p1Px.value[0] : null,
+      calibration_p1_y_px: p1Px.value ? p1Px.value[1] : null,
+      calibration_p2_x_px: p2Px.value ? p2Px.value[0] : null,
+      calibration_p2_y_px: p2Px.value ? p2Px.value[1] : null,
+      calibration_length_mm:
+        Number.isFinite(calibrationLengthMm.value) && calibrationLengthMm.value > 0
+          ? calibrationLengthMm.value
+          : null,
+      px_per_mm: pxPerMm.value,
+      threshold_value: normalizedThreshold(),
+      foreground_mode: foregroundMode.value,
+      offset_mm: normalizedOffsetMm(),
+      tolerance_mm: normalizedToleranceMm(),
+      contour_result_json: contourResult.value ? JSON.stringify(contourResult.value) : null,
+      manual_control_points_json: manualControlPointsMm.value
+        ? JSON.stringify(manualControlPointsMm.value)
+        : null,
+      show_base_contour: showBaseContour.value,
+      show_offset_contour: showOffsetContour.value,
+      show_bbox: showBbox.value,
+      edit_nodes_mode: editNodesMode.value,
+    });
+    upsertProjectInList(saved);
+    saveState.value = "saved";
+    emit("db-updated");
+  } catch (err) {
+    saveState.value = "error";
+    saveError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function handleExplicitSave(): Promise<void> {
+  cancelPendingCompute();
+  // If the current contour is still a downsampled preview, finalize once on original image before saving.
+  if (
+    hasPhoto.value &&
+    isCalibrated.value &&
+    !manualControlPointsMm.value &&
+    contourResult.value?.is_preview
+  ) {
+    await runContourExtraction({ preview: false, saveImmediately: true });
+    return;
+  }
+  await persistProjectNow();
+}
+
+function scheduleAutoSave(): void {
+  if (hydrating || activeProjectId.value === null) return;
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+  }
+  saveTimer = setTimeout(() => {
+    void persistProjectNow();
+  }, 350);
+}
+
+function upsertProjectInList(project: CaptureProject): void {
+  const idx = projects.value.findIndex((p) => p.id === project.id);
+  if (idx >= 0) {
+    projects.value[idx] = project;
+  } else {
+    projects.value.unshift(project);
+  }
+}
+
+async function runCalibrationAndExtract(): Promise<void> {
+  if (!p1Px.value || !p2Px.value) {
+    errorMessage.value = "请先在照片上点选标定尺的两个端点。";
+    return;
+  }
+  const lenMm = Number(calibrationLengthMm.value);
+  if (!Number.isFinite(lenMm) || lenMm <= 0) {
+    errorMessage.value = "请输入大于 0 的标定尺实际长度（毫米）。";
+    return;
+  }
+
+  calibratingBusy.value = true;
+  errorMessage.value = null;
+  try {
+    const res = await calibrateCaptureScale(p1Px.value, p2Px.value, lenMm);
+    const scaleChanged = pxPerMm.value === null || Math.abs(pxPerMm.value - res.px_per_mm) > 1e-6;
+    pxPerMm.value = res.px_per_mm;
+    calibrationPixelDist.value = res.pixel_distance_px;
+    calibratingMode.value = false;
+    if (scaleChanged) {
+      manualControlPointsMm.value = null;
+      clearNodeHistory();
+      resetComputeKeys();
+    }
+    await runContourExtraction({ preview: false, saveImmediately: true });
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    calibratingBusy.value = false;
+  }
+}
+
+function clearCalibrationPoints(): void {
+  cancelPendingCompute();
+  p1Px.value = null;
+  p2Px.value = null;
+  pxPerMm.value = null;
+  calibrationPixelDist.value = null;
+  contourResult.value = null;
+  manualControlPointsMm.value = null;
+  clearNodeHistory();
+  resetComputeKeys();
+  errorMessage.value = null;
+  calibratingMode.value = true;
+  scheduleAutoSave();
+}
+
+async function runContourExtraction(options: {
+  preview: boolean;
+  saveImmediately?: boolean;
+}): Promise<void> {
+  if (activeProjectId.value === null || !hasPhoto.value || !isCalibrated.value) return;
+  const scale = pxPerMm.value;
+  if (scale === null) return;
+
+  const key = buildAutoParamKey();
+  // Skip recomputation if parameters have not changed for this resolution tier.
+  if (options.preview) {
+    if (key === lastPreviewKey || key === lastFullResKey) {
+      return;
+    }
+  } else if (key === lastFullResKey) {
+    if (options.saveImmediately) {
+      await persistProjectNow();
+    }
+    return;
+  }
+
+  const mySeq = ++computeSeq;
+  extracting.value = true;
+  errorMessage.value = null;
+
+  try {
+    const res = await extractCaptureContour({
+      projectId: activeProjectId.value,
+      pxPerMm: scale,
+      threshold: normalizedThreshold(),
+      foregroundMode: foregroundMode.value,
+      offsetMm: normalizedOffsetMm(),
+      toleranceMm: normalizedToleranceMm(),
+      previewMaxDim: options.preview ? PREVIEW_MAX_DIM_PX : null,
+    });
+
+    if (mySeq !== computeSeq) return;
+    contourResult.value = res;
+    lastPreviewKey = key;
+    if (!options.preview || !res.is_preview) {
+      lastFullResKey = key;
+    }
+
+    if (options.saveImmediately) {
+      await persistProjectNow();
+    } else if (!options.preview) {
+      scheduleAutoSave();
+    }
+  } catch (err) {
+    if (mySeq !== computeSeq) return;
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (mySeq === computeSeq) {
+      extracting.value = false;
+    }
+  }
+}
+
+async function runManualContourRefit(saveImmediately = false): Promise<void> {
+  if (
+    activeProjectId.value === null ||
+    !hasPhoto.value ||
+    !isCalibrated.value ||
+    !manualControlPointsMm.value ||
+    manualControlPointsMm.value.length < 3
+  ) {
+    return;
+  }
+  const scale = pxPerMm.value;
+  if (scale === null) return;
+
+  const nodes = manualControlPointsMm.value;
+  const key = buildManualParamKey(nodes);
+  if (key === lastManualKey) {
+    if (saveImmediately) {
+      await persistProjectNow();
+    }
+    return;
+  }
+
+  const mySeq = ++computeSeq;
+  extracting.value = true;
+  errorMessage.value = null;
+
+  try {
+    const resolvedMode =
+      contourResult.value?.resolved_foreground_mode ??
+      (foregroundMode.value === "light" ? "light" : "dark");
+
+    const res = await refitCaptureManualContour({
+      controlPointsMm: nodes,
+      pxPerMm: scale,
+      imageWidthPx: photoWidthPx.value,
+      imageHeightPx: photoHeightPx.value,
+      threshold: normalizedThreshold(),
+      foregroundMode: foregroundMode.value,
+      resolvedForegroundMode: resolvedMode,
+      offsetMm: normalizedOffsetMm(),
+      toleranceMm: normalizedToleranceMm(),
+    });
+
+    if (mySeq !== computeSeq) return;
+    contourResult.value = res;
+    manualControlPointsMm.value = res.base_contour.control_points_mm;
+    lastManualKey = buildManualParamKey(res.base_contour.control_points_mm);
+
+    if (saveImmediately) {
+      await persistProjectNow();
+    } else {
+      scheduleAutoSave();
+    }
+  } catch (err) {
+    if (mySeq !== computeSeq) return;
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (mySeq === computeSeq) {
+      extracting.value = false;
+    }
+  }
+}
+
+type ParamKind = "threshold" | "offset" | "tolerance";
+
+function cancelPendingCompute(): void {
+  if (previewTimer !== null) {
+    clearTimeout(previewTimer);
+    previewTimer = null;
+  }
+  if (finalizeTimer !== null) {
+    clearTimeout(finalizeTimer);
+    finalizeTimer = null;
+  }
+  if (calLengthTimer !== null) {
+    clearTimeout(calLengthTimer);
+    calLengthTimer = null;
+  }
+}
+
+// While dragging slider: only update numeric value immediately; compute 1200px preview after 150ms debounce.
+function onSliderInput(kind: ParamKind): void {
+  if (hydrating || !hasPhoto.value || !isCalibrated.value) return;
+  cancelPendingCompute();
+
+  if (kind === "threshold" && manualControlPointsMm.value) {
+    manualControlPointsMm.value = null;
+    lastManualKey = null;
+    clearNodeHistory();
+  }
+
+  previewTimer = setTimeout(() => {
+    previewTimer = null;
+    if (manualControlPointsMm.value && kind !== "threshold") {
+      void runManualContourRefit(false);
+    } else {
+      void runContourExtraction({ preview: true, saveImmediately: false });
+    }
+  }, SLIDER_DEBOUNCE_MS);
+}
+
+// Number input (including rapid spinner up/down clicks): 150ms debounced preview + settle full-res recompute.
+function onNumberInput(kind: ParamKind): void {
+  if (hydrating) return;
+  cancelPendingCompute();
+
+  if (!hasPhoto.value || !isCalibrated.value) {
+    scheduleAutoSave();
+    return;
+  }
+
+  if (kind === "threshold" && manualControlPointsMm.value) {
+    manualControlPointsMm.value = null;
+    lastManualKey = null;
+    clearNodeHistory();
+  }
+
+  previewTimer = setTimeout(() => {
+    previewTimer = null;
+    if (manualControlPointsMm.value && kind !== "threshold") {
+      void runManualContourRefit(false);
+    } else {
+      void runContourExtraction({ preview: true, saveImmediately: false });
+    }
+  }, SLIDER_DEBOUNCE_MS);
+
+  finalizeTimer = setTimeout(() => {
+    finalizeTimer = null;
+    if (manualControlPointsMm.value && kind !== "threshold") {
+      void runManualContourRefit(true);
+    } else {
+      void runContourExtraction({ preview: false, saveImmediately: true });
+    }
+  }, NUMBER_FINALIZE_MS);
+}
+
+// On slider release / number blur / enter / preset click: finalize once on full-resolution original image.
+function onSliderCommit(kind: ParamKind): void {
+  if (hydrating) return;
+  cancelPendingCompute();
+
+  if (!hasPhoto.value || !isCalibrated.value) {
+    scheduleAutoSave();
+    return;
+  }
+
+  if (kind === "threshold" && manualControlPointsMm.value) {
+    manualControlPointsMm.value = null;
+    lastManualKey = null;
+    clearNodeHistory();
+  }
+
+  if (manualControlPointsMm.value && kind !== "threshold") {
+    void runManualContourRefit(true);
+  } else {
+    void runContourExtraction({ preview: false, saveImmediately: true });
+  }
+}
+
+function onCalibrationLengthInput(): void {
+  if (hydrating) return;
+  if (calLengthTimer !== null) {
+    clearTimeout(calLengthTimer);
+    calLengthTimer = null;
+  }
+  if (!p1Px.value || !p2Px.value) {
+    scheduleAutoSave();
+    return;
+  }
+  const lenMm = Number(calibrationLengthMm.value);
+  if (!Number.isFinite(lenMm) || lenMm <= 0) return;
+
+  calLengthTimer = setTimeout(() => {
+    calLengthTimer = null;
+    void runCalibrationAndExtract();
+  }, NUMBER_FINALIZE_MS);
+}
+
+function onCalibrationLengthCommit(): void {
+  if (hydrating) return;
+  if (calLengthTimer !== null) {
+    clearTimeout(calLengthTimer);
+    calLengthTimer = null;
+  }
+  if (!p1Px.value || !p2Px.value) {
+    scheduleAutoSave();
+    return;
+  }
+  const lenMm = Number(calibrationLengthMm.value);
+  if (!Number.isFinite(lenMm) || lenMm <= 0) return;
+  void runCalibrationAndExtract();
+}
+
+function selectForegroundMode(mode: ForegroundMode): void {
+  if (foregroundMode.value === mode && !manualControlPointsMm.value) return;
+  foregroundMode.value = mode;
+  manualControlPointsMm.value = null;
+  lastManualKey = null;
+  clearNodeHistory();
+  onSliderCommit("threshold");
+}
+
+function setOffsetPreset(val: number): void {
+  offsetMm.value = val;
+  onSliderCommit("offset");
+}
+
+async function applyNodeHistoryState(target: NodeHistoryEntry): Promise<void> {
+  cancelPendingCompute();
+  if (target.manualNodes && target.manualNodes.length >= 3) {
+    manualControlPointsMm.value = cloneNodes(target.manualNodes);
+    lastManualKey = null;
+    await runManualContourRefit(true);
+  } else {
+    manualControlPointsMm.value = null;
+    lastManualKey = null;
+    lastFullResKey = null;
+    lastPreviewKey = null;
+    await runContourExtraction({ preview: false, saveImmediately: true });
+  }
+}
+
+async function undoNodeEdit(): Promise<void> {
+  if (nodeUndoStack.value.length === 0) return;
+  const previous = nodeUndoStack.value[nodeUndoStack.value.length - 1];
+  const current: NodeHistoryEntry = {
+    manualNodes: manualControlPointsMm.value ? cloneNodes(manualControlPointsMm.value) : null,
+  };
+  nodeUndoStack.value = nodeUndoStack.value.slice(0, -1);
+  nodeRedoStack.value = [...nodeRedoStack.value.slice(-(MAX_NODE_HISTORY - 1)), current];
+  await applyNodeHistoryState(previous);
+}
+
+async function redoNodeEdit(): Promise<void> {
+  if (nodeRedoStack.value.length === 0) return;
+  const next = nodeRedoStack.value[nodeRedoStack.value.length - 1];
+  const current: NodeHistoryEntry = {
+    manualNodes: manualControlPointsMm.value ? cloneNodes(manualControlPointsMm.value) : null,
+  };
+  nodeRedoStack.value = nodeRedoStack.value.slice(0, -1);
+  nodeUndoStack.value = [...nodeUndoStack.value.slice(-(MAX_NODE_HISTORY - 1)), current];
+  await applyNodeHistoryState(next);
+}
+
+async function resetManualEdits(): Promise<void> {
+  if (!manualControlPointsMm.value) return;
+  pushNodeUndoSnapshot();
+  await applyNodeHistoryState({ manualNodes: null });
+}
+
+function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+  if (event.key.toLowerCase() !== "z") return;
+
+  // Keep native undo/redo intact when typing inside inputs or textareas.
+  const target = event.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+  ) {
+    return;
+  }
+
+  if (event.shiftKey) {
+    if (canRedoNode.value) {
+      event.preventDefault();
+      void redoNodeEdit();
+    }
+  } else if (canUndoNode.value) {
+    event.preventDefault();
+    void undoNodeEdit();
+  }
+}
+
+async function applyOtsuThreshold(): Promise<void> {
+  if (activeProjectId.value === null || !hasPhoto.value) return;
+  cancelPendingCompute();
+  errorMessage.value = null;
+  try {
+    const info = await inspectCapturePhoto(activeProjectId.value);
+    thresholdValue.value = info.suggested_threshold;
+    manualControlPointsMm.value = null;
+    lastManualKey = null;
+    clearNodeHistory();
+    if (isCalibrated.value) {
+      await runContourExtraction({ preview: false, saveImmediately: true });
+    } else {
+      scheduleAutoSave();
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function triggerFilePicker(): void {
+  fileInputRef.value?.click();
+}
+
+async function handleSelectedFile(file: File): Promise<void> {
+  if (activeProjectId.value === null) return;
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith(".jpg") && !lower.endsWith(".jpeg") && !lower.endsWith(".png")) {
+    errorMessage.value = "仅支持导入 JPG / PNG 格式的照片。";
+    return;
+  }
+
+  photoLoading.value = true;
+  errorMessage.value = null;
+  try {
+    const { project } = await importCapturePhoto(activeProjectId.value, file);
+    upsertProjectInList(project);
+    await hydrateProject(project);
+    calibratingMode.value = true;
+    emit("db-updated");
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    photoLoading.value = false;
+  }
+}
+
+function onFileInputChange(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (file) {
+    void handleSelectedFile(file);
+  }
+}
+
+function onCanvasDrop(event: DragEvent): void {
+  event.preventDefault();
+  dragOverCanvas.value = false;
+  const file = event.dataTransfer?.files?.[0];
+  if (file) {
+    void handleSelectedFile(file);
+  }
+}
+
+async function hydrateProject(project: CaptureProject): Promise<void> {
+  hydrating = true;
+  cancelPendingCompute();
+  errorMessage.value = null;
+  saveError.value = null;
+  revokeCurrentPhotoUrl();
+  resetComputeKeys();
+  clearNodeHistory();
+  draggingNodePointsMm.value = null;
+  activeDragNodeIndex.value = null;
+
+  activeProjectId.value = project.id;
+  projectName.value = project.name;
+  photoFilename.value = project.photo_filename;
+  photoWidthPx.value = project.photo_width_px ?? 0;
+  photoHeightPx.value = project.photo_height_px ?? 0;
+
+  if (project.calibration_p1_x_px !== null && project.calibration_p1_y_px !== null) {
+    p1Px.value = [project.calibration_p1_x_px, project.calibration_p1_y_px];
+  } else {
+    p1Px.value = null;
+  }
+
+  if (project.calibration_p2_x_px !== null && project.calibration_p2_y_px !== null) {
+    p2Px.value = [project.calibration_p2_x_px, project.calibration_p2_y_px];
+  } else {
+    p2Px.value = null;
+  }
+
+  calibrationPixelDist.value =
+    p1Px.value && p2Px.value
+      ? Math.hypot(p2Px.value[0] - p1Px.value[0], p2Px.value[1] - p1Px.value[1])
+      : null;
+
+  calibrationLengthMm.value = project.calibration_length_mm ?? 100;
+  pxPerMm.value = project.px_per_mm;
+  thresholdValue.value = project.threshold_value;
+  foregroundMode.value = project.foreground_mode;
+  offsetMm.value = project.offset_mm;
+  toleranceMm.value = project.tolerance_mm;
+  showBaseContour.value = project.show_base_contour;
+  showOffsetContour.value = project.show_offset_contour;
+  showBbox.value = project.show_bbox;
+  editNodesMode.value = project.edit_nodes_mode;
+
+  if (project.manual_control_points_json) {
+    try {
+      const parsed = JSON.parse(project.manual_control_points_json);
+      if (Array.isArray(parsed) && parsed.length >= 3) {
+        manualControlPointsMm.value = parsed as [number, number][];
+      } else {
+        manualControlPointsMm.value = null;
+      }
+    } catch {
+      manualControlPointsMm.value = null;
+    }
+  } else {
+    manualControlPointsMm.value = null;
+  }
+
+  if (project.contour_result_json) {
+    try {
+      contourResult.value = JSON.parse(project.contour_result_json) as ContourExtractionResult;
+    } catch {
+      contourResult.value = null;
+    }
+  } else {
+    contourResult.value = null;
+  }
+
+  calibratingMode.value = Boolean(project.photo_path) && project.px_per_mm === null;
+
+  if (project.photo_path) {
+    photoLoading.value = true;
+    try {
+      photoUrl.value = await readCapturePhotoObjectUrl(project.id, project.photo_filename);
+      await nextTick();
+      fitToViewport();
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : String(err);
+    } finally {
+      photoLoading.value = false;
+    }
+  }
+
+  // Seed dedup keys from restored result so opening a saved project does not recompute needlessly.
+  if (contourResult.value && isCalibrated.value) {
+    if (manualControlPointsMm.value) {
+      lastManualKey = buildManualParamKey(manualControlPointsMm.value);
+    } else {
+      const key = buildAutoParamKey();
+      lastPreviewKey = key;
+      if (!contourResult.value.is_preview) {
+        lastFullResKey = key;
+      }
+    }
+  }
+
+  saveState.value = "saved";
+  hydrating = false;
+
+  if (hasPhoto.value && isCalibrated.value && !contourResult.value) {
+    if (manualControlPointsMm.value) {
+      void runManualContourRefit(true);
+    } else {
+      void runContourExtraction({ preview: false, saveImmediately: true });
+    }
+  }
+}
+
+async function handleSelectProject(event: Event): Promise<void> {
+  const select = event.target as HTMLSelectElement;
+  const nextId = Number(select.value);
+  const found = projects.value.find((p) => p.id === nextId);
+  if (found && found.id !== activeProjectId.value) {
+    await handleExplicitSave();
+    await hydrateProject(found);
+  }
+}
+
+async function handleCreateProject(): Promise<void> {
+  await handleExplicitSave();
+  const nextIndex = projects.value.length + 1;
+  const created = await createCaptureProject(`取型项目 ${nextIndex}`);
+  projects.value.unshift(created);
+  await hydrateProject(created);
+  emit("db-updated");
+}
+
+async function handleDeleteProject(): Promise<void> {
+  if (activeProjectId.value === null) return;
+  const currentId = activeProjectId.value;
+  await deleteCaptureProject(currentId);
+  projects.value = projects.value.filter((p) => p.id !== currentId);
+
+  if (projects.value.length === 0) {
+    const fallback = await createCaptureProject("默认取型项目");
+    projects.value = [fallback];
+  }
+  await hydrateProject(projects.value[0]);
+  emit("db-updated");
+}
+
+async function initProjects(): Promise<void> {
+  try {
+    let list = await listCaptureProjects();
+    if (list.length === 0) {
+      const created = await createCaptureProject("默认取型项目");
+      list = [created];
+    }
+    projects.value = list;
+    await hydrateProject(list[0]);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+watch(projectName, () => {
+  scheduleAutoSave();
+});
+
+watch([showBaseContour, showOffsetContour, showBbox, editNodesMode], () => {
+  if (hydrating || activeProjectId.value === null) return;
+  void persistProjectNow();
+});
+
+onMounted(() => {
+  void initProjects();
+  window.addEventListener("resize", fitToViewport);
+  window.addEventListener("keydown", handleGlobalKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("resize", fitToViewport);
+  window.removeEventListener("keydown", handleGlobalKeydown);
+  cancelPendingCompute();
+  if (saveTimer !== null) clearTimeout(saveTimer);
+  revokeCurrentPhotoUrl();
+});
+</script>
+
+<template>
+  <div class="capture-layout">
+    <!-- Left main canvas area -->
+    <section class="canvas-column">
+      <!-- Project & Canvas Toolbar -->
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <select
+            class="project-select"
+            :value="activeProjectId ?? ''"
+            aria-label="选择取型项目"
+            @change="handleSelectProject"
+          >
+            <option v-for="proj in projects" :key="proj.id" :value="proj.id">
+              {{ proj.name }}
+            </option>
+          </select>
+
+          <input
+            v-model="projectName"
+            type="text"
+            class="project-name-input"
+            placeholder="项目名称"
+            aria-label="项目名称"
+            @blur="persistProjectNow"
+          />
+
+          <button type="button" class="btn btn-subtle" @click="handleCreateProject">
+            + 新建
+          </button>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            :disabled="saveState === 'saving' || extracting"
+            @click="handleExplicitSave"
+          >
+            保存
+          </button>
+          <button
+            v-if="projects.length > 1"
+            type="button"
+            class="btn btn-subtle btn-danger-text"
+            title="删除当前项目"
+            @click="handleDeleteProject"
+          >
+            删除
+          </button>
+
+          <span
+            class="save-pill"
+            :class="{
+              'save-ok': saveState === 'saved',
+              'save-err': saveState === 'error',
+            }"
+            :title="saveError ?? ''"
+          >
+            {{
+              saveState === "saving"
+                ? "保存中…"
+                : saveState === "saved"
+                  ? "已保存"
+                  : saveState === "error"
+                    ? "保存失败"
+                    : "就绪"
+            }}
+          </span>
+        </div>
+
+        <div class="toolbar-group">
+          <input
+            ref="fileInputRef"
+            type="file"
+            accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+            class="hidden-input"
+            @change="onFileInputChange"
+          />
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="photoLoading"
+            @click="triggerFilePicker"
+          >
+            {{ hasPhoto ? "更换照片" : "导入照片 (JPG/PNG)" }}
+          </button>
+
+          <div v-if="hasPhoto" class="zoom-controls">
+            <button type="button" class="btn btn-icon" title="缩小" @click="zoomByFactor(1 / 1.25)">
+              −
+            </button>
+            <span class="zoom-readout">{{ zoomPercent }}%</span>
+            <button type="button" class="btn btn-icon" title="放大" @click="zoomByFactor(1.25)">
+              +
+            </button>
+            <button type="button" class="btn btn-subtle" @click="fitToViewport">适应</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Canvas Viewport -->
+      <div
+        ref="viewportRef"
+        class="viewport"
+        :class="{
+          'is-calibrating': hasPhoto && calibratingMode,
+          'is-dragover': dragOverCanvas,
+        }"
+        @wheel="handleWheel"
+        @pointerdown="onViewportPointerDown"
+        @pointermove="onViewportPointerMove"
+        @pointerup="onViewportPointerUp"
+        @pointerleave="onViewportPointerLeave"
+        @dragover.prevent="dragOverCanvas = true"
+        @dragleave="dragOverCanvas = false"
+        @drop="onCanvasDrop"
+      >
+        <!-- Empty state -->
+        <div v-if="!hasPhoto" class="empty-canvas">
+          <div class="empty-icon">⌖</div>
+          <h3>导入正射样品照片开始取型</h3>
+          <p>支持 JPG / PNG 格式，点击上方按钮或将照片拖拽到此画布。</p>
+          <button type="button" class="btn btn-primary" @click="triggerFilePicker">
+            选择照片文件
+          </button>
+        </div>
+
+        <!-- Zoomed & panned photo + SVG contour overlay -->
+        <template v-else>
+          <div
+            class="canvas-stage"
+            :style="{
+              width: `${photoWidthPx}px`,
+              height: `${photoHeightPx}px`,
+              transform: `translate(${panX}px, ${panY}px) scale(${zoomScale})`,
+            }"
+          >
+            <img
+              :src="photoUrl ?? ''"
+              :width="photoWidthPx"
+              :height="photoHeightPx"
+              alt="正射样品照片"
+              class="stage-image"
+              draggable="false"
+            />
+
+            <svg
+              class="stage-svg"
+              :viewBox="`0 0 ${photoWidthPx} ${photoHeightPx}`"
+              :width="photoWidthPx"
+              :height="photoHeightPx"
+            >
+              <!-- Base contour bounding box -->
+              <rect
+                v-if="contourResult && showBbox && !draggingNodePointsMm"
+                :x="contourResult.base_contour.bbox_mm.min_x_mm * contourResult.px_per_mm"
+                :y="contourResult.base_contour.bbox_mm.min_y_mm * contourResult.px_per_mm"
+                :width="contourResult.base_contour.bbox_mm.width_mm * contourResult.px_per_mm"
+                :height="contourResult.base_contour.bbox_mm.height_mm * contourResult.px_per_mm"
+                fill="none"
+                stroke="#2563eb"
+                stroke-width="1.3"
+                stroke-dasharray="6 4"
+                vector-effect="non-scaling-stroke"
+              />
+
+              <!-- Offset contour bounding box -->
+              <rect
+                v-if="
+                  contourResult &&
+                  contourResult.offset_contour &&
+                  showBbox &&
+                  !draggingNodePointsMm
+                "
+                :x="contourResult.offset_contour.bbox_mm.min_x_mm * contourResult.px_per_mm"
+                :y="contourResult.offset_contour.bbox_mm.min_y_mm * contourResult.px_per_mm"
+                :width="contourResult.offset_contour.bbox_mm.width_mm * contourResult.px_per_mm"
+                :height="contourResult.offset_contour.bbox_mm.height_mm * contourResult.px_per_mm"
+                fill="none"
+                stroke="#dc2626"
+                stroke-width="1.3"
+                stroke-dasharray="4 4"
+                vector-effect="non-scaling-stroke"
+              />
+
+              <!-- Base fitted spline contour (solid blue with white contrast halo) -->
+              <g v-if="contourResult && showBaseContour && baseSvgPath">
+                <path
+                  :d="baseSvgPath"
+                  fill="rgba(37, 99, 235, 0.08)"
+                  stroke="rgba(255, 255, 255, 0.85)"
+                  stroke-width="4.4"
+                  :opacity="draggingNodePointsMm ? 0.35 : 1"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  :d="baseSvgPath"
+                  fill="none"
+                  stroke="#2563eb"
+                  stroke-width="2.2"
+                  :opacity="draggingNodePointsMm ? 0.35 : 1"
+                  vector-effect="non-scaling-stroke"
+                />
+              </g>
+
+              <!-- Live rubber-band polygon while dragging a contour node -->
+              <g v-if="draggingPolygonSvgPoints">
+                <polygon
+                  :points="draggingPolygonSvgPoints"
+                  fill="rgba(37, 99, 235, 0.1)"
+                  stroke="rgba(255, 255, 255, 0.9)"
+                  stroke-width="4.0"
+                  vector-effect="non-scaling-stroke"
+                />
+                <polygon
+                  :points="draggingPolygonSvgPoints"
+                  fill="none"
+                  stroke="#2563eb"
+                  stroke-width="2.2"
+                  stroke-dasharray="5 3"
+                  vector-effect="non-scaling-stroke"
+                />
+              </g>
+
+              <!-- Offset fitted spline contour (dashed crimson/red with white contrast halo) -->
+              <g
+                v-if="
+                  contourResult &&
+                  contourResult.offset_contour &&
+                  showOffsetContour &&
+                  offsetSvgPath &&
+                  !draggingNodePointsMm
+                "
+              >
+                <path
+                  :d="offsetSvgPath"
+                  fill="none"
+                  stroke="rgba(255, 255, 255, 0.85)"
+                  stroke-width="4.4"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  :d="offsetSvgPath"
+                  fill="none"
+                  stroke="#dc2626"
+                  stroke-width="2.2"
+                  stroke-dasharray="8 4"
+                  vector-effect="non-scaling-stroke"
+                />
+              </g>
+
+              <!-- Calibration ruler line -->
+              <g v-if="p1Px && p2Px">
+                <line
+                  :x1="p1Px[0]"
+                  :y1="p1Px[1]"
+                  :x2="p2Px[0]"
+                  :y2="p2Px[1]"
+                  stroke="rgba(255, 255, 255, 0.9)"
+                  stroke-width="4.2"
+                  vector-effect="non-scaling-stroke"
+                />
+                <line
+                  :x1="p1Px[0]"
+                  :y1="p1Px[1]"
+                  :x2="p2Px[0]"
+                  :y2="p2Px[1]"
+                  stroke="#d97706"
+                  stroke-width="2.2"
+                  vector-effect="non-scaling-stroke"
+                />
+              </g>
+            </svg>
+          </div>
+
+          <!-- Screen-space crisp interactive handles & dimension callouts -->
+          <div class="screen-overlay">
+            <!-- Draggable contour control nodes -->
+            <button
+              v-for="node in contourNodesScreen"
+              :key="`node-${node.index}`"
+              type="button"
+              class="node-handle"
+              :class="{
+                'is-active': activeDragNodeIndex === node.index,
+                'is-manual': isManualEdited,
+              }"
+              :style="{ left: `${node.left}px`, top: `${node.top}px` }"
+              :title="`节点 #${node.index + 1} (${node.xMm.toFixed(1)}, ${node.yMm.toFixed(1)} mm) · 拖动修正位置，双击删除`"
+              @pointerdown="onContourNodePointerDown(node.index, $event)"
+            ></button>
+
+            <!-- Draggable P1 handle -->
+            <button
+              v-if="p1Screen"
+              type="button"
+              class="cal-handle"
+              :style="{ left: `${p1Screen.left}px`, top: `${p1Screen.top}px` }"
+              title="拖动微调标定端点 P1"
+              @pointerdown="onHandlePointerDown('p1', $event)"
+            >
+              <span class="cal-tag">P1</span>
+            </button>
+
+            <!-- Draggable P2 handle -->
+            <button
+              v-if="p2Screen"
+              type="button"
+              class="cal-handle"
+              :style="{ left: `${p2Screen.left}px`, top: `${p2Screen.top}px` }"
+              title="拖动微调标定端点 P2"
+              @pointerdown="onHandlePointerDown('p2', $event)"
+            >
+              <span class="cal-tag">P2</span>
+            </button>
+
+            <!-- Calibration ruler label -->
+            <div
+              v-if="calibrationLabelScreen && calibrationPixelDist !== null"
+              class="dim-pill dim-pill-cal"
+              :style="{
+                left: `${calibrationLabelScreen.left}px`,
+                top: `${calibrationLabelScreen.top - 16}px`,
+              }"
+            >
+              标定尺：{{ calibrationLengthMm }} mm（{{ calibrationPixelDist.toFixed(1) }} px）
+            </div>
+
+            <!-- Base contour bbox dimension callouts -->
+            <template v-if="baseBboxScreen && showBbox && !draggingNodePointsMm">
+              <div
+                class="dim-pill dim-pill-base"
+                :style="{
+                  left: `${baseBboxScreen.topCenter.left}px`,
+                  top: `${baseBboxScreen.topCenter.top - 14}px`,
+                }"
+              >
+                宽 {{ baseBboxScreen.widthMm.toFixed(2) }} mm
+              </div>
+              <div
+                class="dim-pill dim-pill-base"
+                :style="{
+                  left: `${baseBboxScreen.leftCenter.left - 8}px`,
+                  top: `${baseBboxScreen.leftCenter.top}px`,
+                  transform: 'translate(-100%, -50%)',
+                }"
+              >
+                高 {{ baseBboxScreen.heightMm.toFixed(2) }} mm
+              </div>
+            </template>
+
+            <!-- Offset contour bbox dimension callouts -->
+            <template v-if="offsetBboxScreen && showBbox && !draggingNodePointsMm">
+              <div
+                class="dim-pill dim-pill-offset"
+                :style="{
+                  left: `${offsetBboxScreen.bottomCenter.left}px`,
+                  top: `${offsetBboxScreen.bottomCenter.top + 14}px`,
+                }"
+              >
+                外扩宽 {{ offsetBboxScreen.widthMm.toFixed(2) }} mm
+              </div>
+              <div
+                class="dim-pill dim-pill-offset"
+                :style="{
+                  left: `${offsetBboxScreen.rightCenter.left + 8}px`,
+                  top: `${offsetBboxScreen.rightCenter.top}px`,
+                  transform: 'translate(0, -50%)',
+                }"
+              >
+                外扩高 {{ offsetBboxScreen.heightMm.toFixed(2) }} mm
+              </div>
+            </template>
+          </div>
+
+          <!-- Top-left guidance banner -->
+          <div v-if="calibratingMode" class="hud-banner">
+            <span class="hud-dot"></span>
+            <span v-if="!p1Px">标定模式：点击标定尺第 1 个端点（滚轮缩放，拖动画布平移）</span>
+            <span v-else-if="!p2Px">标定模式：点击标定尺第 2 个端点完成选点</span>
+            <span v-else>已选定两端点，可拖动端点微调或重新点击选点</span>
+          </div>
+          <div v-else-if="activeDragNodeIndex !== null && draggingNodePointsMm" class="hud-banner">
+            <span class="hud-dot hud-dot-blue"></span>
+            <span>
+              正在拖动节点 #{{ activeDragNodeIndex + 1 }}：X
+              {{ draggingNodePointsMm[activeDragNodeIndex][0].toFixed(2) }} mm · Y
+              {{ draggingNodePointsMm[activeDragNodeIndex][1].toFixed(2) }} mm（松手重新拟合）
+            </span>
+          </div>
+
+          <!-- Bottom-left legend & layer toggles -->
+          <div
+            class="hud-legend"
+            @pointerdown.stop
+            @pointerup.stop
+            @mousedown.stop
+            @click.stop
+          >
+            <label class="legend-item">
+              <input v-model="showBaseContour" type="checkbox" />
+              <span class="swatch swatch-base"></span>
+              <span>原始拟合轮廓</span>
+            </label>
+            <label class="legend-item">
+              <input v-model="showOffsetContour" type="checkbox" />
+              <span class="swatch swatch-offset"></span>
+              <span>
+                外扩轮廓{{
+                  contourResult?.offset_contour ? ` (+${contourResult.offset_mm} mm)` : ""
+                }}
+              </span>
+            </label>
+            <label class="legend-item">
+              <input v-model="showBbox" type="checkbox" />
+              <span>包围盒</span>
+            </label>
+            <label class="legend-item">
+              <input v-model="editNodesMode" type="checkbox" />
+              <span>拖动节点</span>
+            </label>
+          </div>
+
+          <!-- Bottom-right coordinate & image readout -->
+          <div class="hud-coords">
+            <span v-if="photoFilename">{{ photoFilename }} ({{ photoWidthPx }}×{{ photoHeightPx }} px)</span>
+            <span v-if="cursorMm" class="coord-mm">
+              X {{ cursorMm[0].toFixed(2) }} mm · Y {{ cursorMm[1].toFixed(2) }} mm
+            </span>
+            <span v-else-if="cursorImgPx">
+              X {{ cursorImgPx[0].toFixed(0) }} px · Y {{ cursorImgPx[1].toFixed(0) }} px
+            </span>
+          </div>
+        </template>
+      </div>
+    </section>
+
+    <!-- Right parameter & measurement inspector -->
+    <aside class="inspector">
+      <div v-if="errorMessage" class="alert-err">
+        {{ errorMessage }}
+      </div>
+
+      <!-- Step 1: Calibration -->
+      <section class="panel">
+        <div class="panel-header">
+          <h3>1. 标定尺比例（mm）</h3>
+          <span v-if="isCalibrated" class="pill-ok">已标定</span>
+          <span v-else class="pill-warn">待标定</span>
+        </div>
+
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn"
+            :class="calibratingMode ? 'btn-primary' : 'btn-subtle'"
+            :disabled="!hasPhoto"
+            @click="calibratingMode = !calibratingMode"
+          >
+            {{ calibratingMode ? "退出点选模式" : "点选标定尺端点" }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            :disabled="!p1Px && !p2Px"
+            @click="clearCalibrationPoints"
+          >
+            清除端点
+          </button>
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="cal-length-mm">标定尺实际长度</label>
+          <div class="unit-input">
+            <input
+              id="cal-length-mm"
+              v-model.number="calibrationLengthMm"
+              type="number"
+              min="0.1"
+              step="1"
+              :disabled="!hasPhoto"
+              @input="onCalibrationLengthInput"
+              @blur="onCalibrationLengthCommit"
+              @keydown.enter="onCalibrationLengthCommit"
+            />
+            <span class="unit-suffix">mm</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-full btn-accent-outline"
+          :disabled="!p1Px || !p2Px || calibratingBusy || calibrationLengthMm <= 0"
+          @click="runCalibrationAndExtract"
+        >
+          {{ calibratingBusy ? "计算中…" : "计算换算比例并提取轮廓" }}
+        </button>
+
+        <div class="kv-grid">
+          <div class="kv-item">
+            <span class="kv-label">标定像素距离</span>
+            <span class="kv-val">
+              {{ calibrationPixelDist !== null ? `${calibrationPixelDist.toFixed(2)} px` : "—" }}
+            </span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">换算比例 (px/mm)</span>
+            <span class="kv-val kv-strong">
+              {{ pxPerMm !== null ? `${pxPerMm.toFixed(4)} px/mm` : "未标定" }}
+            </span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">单像素尺寸</span>
+            <span class="kv-val">
+              {{ mmPerPx !== null ? `${mmPerPx.toFixed(4)} mm/px` : "—" }}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 2: OpenCV Background Segmentation -->
+      <section class="panel">
+        <div class="panel-header">
+          <h3>2. 背景分割（OpenCV）</h3>
+          <span v-if="extracting" class="pill-neutral">计算中…</span>
+        </div>
+
+        <div class="segmented" role="group" aria-label="前景明暗模式">
+          <button
+            type="button"
+            :class="['seg-btn', { active: foregroundMode === 'auto' }]"
+            :disabled="!hasPhoto"
+            @click="selectForegroundMode('auto')"
+          >
+            自动
+          </button>
+          <button
+            type="button"
+            :class="['seg-btn', { active: foregroundMode === 'dark' }]"
+            :disabled="!hasPhoto"
+            @click="selectForegroundMode('dark')"
+          >
+            暗主体
+          </button>
+          <button
+            type="button"
+            :class="['seg-btn', { active: foregroundMode === 'light' }]"
+            :disabled="!hasPhoto"
+            @click="selectForegroundMode('light')"
+          >
+            亮主体
+          </button>
+        </div>
+
+        <p v-if="contourResult && foregroundMode === 'auto'" class="hint-line">
+          自动识别极性：{{
+            contourResult.resolved_foreground_mode === "dark" ? "暗主体 / 亮背景" : "亮主体 / 暗背景"
+          }}（闭运算补缺口 · 仅最大外轮廓填洞）
+        </p>
+
+        <div class="slider-header">
+          <label class="field-label" for="threshold-slider">分割阈值</label>
+          <div class="slider-actions">
+            <input
+              v-model.number="thresholdValue"
+              type="number"
+              min="0"
+              max="255"
+              step="1"
+              class="mini-number"
+              :disabled="!hasPhoto"
+              @input="onNumberInput('threshold')"
+              @blur="onSliderCommit('threshold')"
+              @keydown.enter="onSliderCommit('threshold')"
+            />
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="!hasPhoto"
+              @click="applyOtsuThreshold"
+            >
+              自动 Otsu
+            </button>
+          </div>
+        </div>
+        <input
+          id="threshold-slider"
+          v-model.number="thresholdValue"
+          type="range"
+          min="0"
+          max="255"
+          step="1"
+          class="range-input"
+          :disabled="!hasPhoto"
+          @input="onSliderInput('threshold')"
+          @change="onSliderCommit('threshold')"
+        />
+      </section>
+
+      <!-- Step 3: Quantitative Outward Offset & Spline Fitting -->
+      <section class="panel">
+        <div class="panel-header">
+          <h3>3. 外扩间隙、拟合与节点修正</h3>
+        </div>
+
+        <div class="slider-header">
+          <label class="field-label" for="offset-input">外扩间隙</label>
+          <div class="unit-input unit-input-sm">
+            <input
+              id="offset-input"
+              v-model.number="offsetMm"
+              type="number"
+              min="0"
+              max="100"
+              step="0.5"
+              :disabled="!hasPhoto"
+              @input="onNumberInput('offset')"
+              @blur="onSliderCommit('offset')"
+              @keydown.enter="onSliderCommit('offset')"
+            />
+            <span class="unit-suffix">mm</span>
+          </div>
+        </div>
+        <input
+          v-model.number="offsetMm"
+          type="range"
+          min="0"
+          max="30"
+          step="0.5"
+          class="range-input"
+          :disabled="!hasPhoto"
+          @input="onSliderInput('offset')"
+          @change="onSliderCommit('offset')"
+        />
+        <div class="chip-row">
+          <button
+            v-for="preset in [0, 2, 5, 10]"
+            :key="preset"
+            type="button"
+            class="chip-btn"
+            :class="{ active: offsetMm === preset }"
+            :disabled="!hasPhoto"
+            @click="setOffsetPreset(preset)"
+          >
+            +{{ preset }} mm
+          </button>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="slider-header">
+          <label class="field-label" for="tolerance-input">简化 / 样条容差</label>
+          <div class="unit-input unit-input-sm">
+            <input
+              id="tolerance-input"
+              v-model.number="toleranceMm"
+              type="number"
+              min="0.05"
+              max="5"
+              step="0.05"
+              :disabled="!hasPhoto"
+              @input="onNumberInput('tolerance')"
+              @blur="onSliderCommit('tolerance')"
+              @keydown.enter="onSliderCommit('tolerance')"
+            />
+            <span class="unit-suffix">mm</span>
+          </div>
+        </div>
+        <input
+          v-model.number="toleranceMm"
+          type="range"
+          min="0.05"
+          max="2.5"
+          step="0.05"
+          class="range-input"
+          :disabled="!hasPhoto"
+          @input="onSliderInput('tolerance')"
+          @change="onSliderCommit('tolerance')"
+        />
+
+        <div class="divider"></div>
+
+        <div class="node-edit-block">
+          <label class="checkbox-row">
+            <input v-model="editNodesMode" type="checkbox" :disabled="!contourResult" />
+            <span>允许拖动轮廓节点修正（双击可删点）</span>
+          </label>
+          <div class="node-action-row">
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="!canUndoNode || extracting"
+              title="撤销一步节点操作 (⌘Z)"
+              @click="undoNodeEdit"
+            >
+              撤销 ⌘Z
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="!canRedoNode || extracting"
+              title="重做一步节点操作 (⇧⌘Z)"
+              @click="redoNodeEdit"
+            >
+              重做 ⇧⌘Z
+            </button>
+            <button
+              v-if="isManualEdited"
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="extracting"
+              @click="resetManualEdits"
+            >
+              重置手动修正
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 4: Measurements in mm -->
+      <section class="panel">
+        <div class="panel-header">
+          <h3>4. 轮廓测量（mm）</h3>
+          <span v-if="contourResult?.is_manual_edited" class="pill-manual">已手动修正</span>
+          <span v-else-if="contourResult?.is_preview" class="pill-warn">预览 1200px</span>
+          <span v-else-if="contourResult" class="pill-ok">原图精度</span>
+        </div>
+
+        <div v-if="!contourResult" class="empty-metrics">
+          导入照片并完成标定尺选点后，Python 侧车将自动提取轮廓并计算毫米包围盒。
+        </div>
+
+        <div v-else class="metrics-stack">
+          <div class="metric-card metric-base">
+            <div class="metric-title">
+              <span class="swatch swatch-base"></span>
+              <span>{{ contourResult.is_manual_edited ? "手动修正轮廓" : "原始拟合轮廓" }}</span>
+            </div>
+            <div class="metric-primary">
+              {{ contourResult.base_contour.bbox_mm.width_mm.toFixed(2) }} ×
+              {{ contourResult.base_contour.bbox_mm.height_mm.toFixed(2) }} mm
+            </div>
+            <div class="metric-sub">
+              <span>包围盒（宽 × 高）</span>
+            </div>
+            <div class="metric-meta">
+              <span v-if="contourResult.is_manual_edited">
+                手动节点：{{ contourResult.base_contour.simplified_point_count }} 个（已随项目保存）
+              </span>
+              <span v-else>
+                点压缩：{{ contourResult.base_contour.raw_point_count }} →
+                {{ contourResult.base_contour.simplified_point_count }} 节点
+              </span>
+              <span
+                v-if="!contourResult.is_manual_edited"
+                :class="
+                  contourResult.base_contour.max_error_mm <= contourResult.tolerance_mm
+                    ? 'text-ok'
+                    : 'text-err'
+                "
+              >
+                最大误差 {{ contourResult.base_contour.max_error_mm.toFixed(3) }} mm
+              </span>
+            </div>
+          </div>
+
+          <!-- Six core geometric & scale measurements -->
+          <div class="kv-grid metric-kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">轮廓面积</span>
+              <span class="kv-val kv-strong">
+                {{ contourResult.base_contour.area_mm2.toFixed(2) }} mm²
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">轮廓周长</span>
+              <span class="kv-val kv-strong">
+                {{ contourResult.base_contour.perimeter_mm.toFixed(2) }} mm
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">最小外接矩形</span>
+              <span class="kv-val kv-strong">
+                {{ contourResult.base_contour.obb_mm.length_mm.toFixed(2) }} ×
+                {{ contourResult.base_contour.obb_mm.width_mm.toFixed(2) }} mm
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">当前间隙</span>
+              <span class="kv-val kv-strong">
+                {{ contourResult.offset_mm.toFixed(2) }} mm
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">外扩后包围盒</span>
+              <span class="kv-val kv-strong">
+                <template v-if="contourResult.offset_contour">
+                  {{ contourResult.offset_contour.bbox_mm.width_mm.toFixed(2) }} ×
+                  {{ contourResult.offset_contour.bbox_mm.height_mm.toFixed(2) }} mm
+                </template>
+                <template v-else>
+                  {{ contourResult.base_contour.bbox_mm.width_mm.toFixed(2) }} ×
+                  {{ contourResult.base_contour.bbox_mm.height_mm.toFixed(2) }} mm（无外扩）
+                </template>
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">标定比例</span>
+              <span class="kv-val kv-strong">
+                {{ contourResult.px_per_mm.toFixed(4) }} px/mm
+              </span>
+            </div>
+          </div>
+
+          <div v-if="contourResult.offset_contour" class="metric-card metric-offset">
+            <div class="metric-title">
+              <span class="swatch swatch-offset"></span>
+              <span>外扩轮廓（+{{ contourResult.offset_mm.toFixed(2) }} mm）</span>
+            </div>
+            <div class="metric-primary">
+              {{ contourResult.offset_contour.bbox_mm.width_mm.toFixed(2) }} ×
+              {{ contourResult.offset_contour.bbox_mm.height_mm.toFixed(2) }} mm
+            </div>
+            <div v-if="offsetDeltaMm" class="metric-delta">
+              相对原始增量：Δ宽 +{{ offsetDeltaMm.dw.toFixed(2) }} mm · Δ高 +{{
+                offsetDeltaMm.dh.toFixed(2)
+              }}
+              mm
+            </div>
+            <div class="metric-meta">
+              <span>样条节点：{{ contourResult.offset_contour.simplified_point_count }}</span>
+              <span
+                :class="
+                  contourResult.offset_contour.max_error_mm <= contourResult.tolerance_mm
+                    ? 'text-ok'
+                    : 'text-err'
+                "
+              >
+                最大误差 {{ contourResult.offset_contour.max_error_mm.toFixed(3) }} mm
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </div>
+</template>
+
+<style scoped>
+.capture-layout {
+  display: flex;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.canvas-column {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-app);
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.project-select,
+.project-name-input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.project-select {
+  max-width: 160px;
+}
+
+.project-name-input {
+  width: 140px;
+}
+
+.save-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.save-pill.save-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.save-pill.save-err {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.hidden-input {
+  display: none;
+}
+
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 4px;
+  border-left: 1px solid var(--border);
+}
+
+.zoom-readout {
+  min-width: 44px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background-color: #1f242c;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+  background-size: 20px 20px;
+  user-select: none;
+  cursor: grab;
+}
+
+.viewport:active {
+  cursor: grabbing;
+}
+
+.viewport.is-calibrating {
+  cursor: crosshair;
+}
+
+.viewport.is-dragover {
+  outline: 2px dashed var(--accent);
+  outline-offset: -8px;
+}
+
+.empty-canvas {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #e5e7eb;
+  text-align: center;
+  padding: 24px;
+}
+
+.empty-icon {
+  font-size: 38px;
+  line-height: 1;
+  opacity: 0.7;
+}
+
+.empty-canvas h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.empty-canvas p {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: #9ca3af;
+}
+
+.canvas-stage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+.stage-image {
+  display: block;
+  pointer-events: none;
+}
+
+.stage-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.screen-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.node-handle {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  margin-left: -5.5px;
+  margin-top: -5.5px;
+  border-radius: 50%;
+  border: 2px solid #2563eb;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  cursor: move;
+  pointer-events: auto;
+  padding: 0;
+  transition: transform 0.1s ease, background-color 0.1s ease;
+}
+
+.node-handle:hover,
+.node-handle.is-active {
+  transform: scale(1.38);
+  background: #2563eb;
+  border-color: #ffffff;
+  z-index: 4;
+}
+
+.node-handle.is-manual {
+  border-color: #7c3aed;
+}
+
+.node-handle.is-manual:hover,
+.node-handle.is-manual.is-active {
+  background: #7c3aed;
+  border-color: #ffffff;
+}
+
+.cal-handle {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  margin-top: -9px;
+  border-radius: 50%;
+  border: 2px solid #ffffff;
+  background: #d97706;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  cursor: move;
+  pointer-events: auto;
+  padding: 0;
+  z-index: 5;
+}
+
+.cal-tag {
+  position: absolute;
+  top: -20px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(20, 24, 31, 0.88);
+  color: #fbbf24;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dim-pill {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.dim-pill-cal {
+  background: rgba(217, 119, 6, 0.94);
+  color: #ffffff;
+}
+
+.dim-pill-base {
+  background: rgba(37, 99, 235, 0.94);
+  color: #ffffff;
+}
+
+.dim-pill-offset {
+  background: rgba(220, 38, 38, 0.94);
+  color: #ffffff;
+}
+
+.hud-banner {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgba(17, 24, 39, 0.88);
+  color: #fef3c7;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.hud-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+}
+
+.hud-dot-blue {
+  background: #60a5fa;
+}
+
+.hud-legend {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(17, 24, 39, 0.88);
+  color: #f3f4f6;
+  font-size: 12px;
+  pointer-events: auto;
+  cursor: default;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+
+.legend-item:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.legend-item input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+.hud-coords {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(17, 24, 39, 0.84);
+  color: #d1d5db;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.coord-mm {
+  color: #93c5fd;
+  font-weight: 600;
+}
+
+.swatch {
+  display: inline-block;
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.swatch-base {
+  background: #2563eb;
+}
+
+.swatch-offset {
+  border-top: 2.5px dashed #dc2626;
+  height: 0;
+}
+
+/* Right inspector panel */
+.inspector {
+  width: 344px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border);
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.alert-err {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--err-soft);
+  color: var(--err);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.panel {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-header h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pill-ok,
+.pill-warn,
+.pill-neutral,
+.pill-manual {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.pill-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.pill-warn {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.pill-neutral {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.pill-manual {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+
+.btn {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #9f3021;
+}
+
+.btn-subtle {
+  background: var(--bg-surface);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.btn-subtle:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+.btn-accent-outline {
+  background: var(--accent-soft);
+  border-color: #e6b4ac;
+  color: var(--accent);
+}
+
+.btn-accent-outline:hover:not(:disabled) {
+  background: #f5d8d3;
+}
+
+.btn-danger-text {
+  color: var(--err);
+}
+
+.btn-icon {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  background: var(--bg-surface);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.btn-full {
+  width: 100%;
+}
+
+.btn-row {
+  display: flex;
+  gap: 8px;
+}
+
+.btn-row .btn {
+  flex: 1;
+}
+
+.field-row,
+.slider-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.field-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.unit-input {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.unit-input input {
+  width: 82px;
+  height: 28px;
+  border: 0;
+  padding: 0 8px;
+  font-size: 12px;
+  text-align: right;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.unit-input-sm input {
+  width: 68px;
+}
+
+.unit-input input:focus {
+  outline: none;
+}
+
+.unit-suffix {
+  padding: 0 7px;
+  height: 28px;
+  line-height: 28px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-left: 1px solid var(--border);
+}
+
+.kv-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.kv-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.kv-label {
+  color: var(--text-secondary);
+}
+
+.kv-val {
+  font-variant-numeric: tabular-nums;
+}
+
+.kv-strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.segmented {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.seg-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 5px 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.hint-line {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.slider-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-number {
+  width: 58px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.range-input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.chip-row {
+  display: flex;
+  gap: 6px;
+}
+
+.chip-btn {
+  flex: 1;
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chip-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+
+.node-edit-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.node-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.metric-kv-grid {
+  gap: 6px;
+  padding: 9px 10px;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.empty-metrics {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 6px 0;
+}
+
+.metrics-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.metric-card {
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metric-base {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+}
+
+.metric-offset {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+
+.metric-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.metric-primary {
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.metric-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-delta {
+  font-size: 12px;
+  font-weight: 600;
+  color: #b91c1c;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.text-ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.text-err {
+  color: var(--err);
+  font-weight: 600;
+}
+</style>
