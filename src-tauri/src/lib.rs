@@ -22,6 +22,12 @@ struct ImportPhotoResponse {
     inspect: Value,
 }
 
+#[derive(Debug, Serialize)]
+struct AutoCalibrateResponse {
+    project: CaptureProject,
+    calibration: Value,
+}
+
 #[tauri::command]
 fn get_sidecar_version(
     sidecar: tauri::State<'_, SidecarManager>,
@@ -63,9 +69,12 @@ fn delete_capture_project(
     database: tauri::State<'_, DatabaseState>,
     paths: tauri::State<'_, AppPaths>,
 ) -> Result<(), String> {
-    let old_photo = database.delete_capture_project(project_id)?;
+    let (old_photo, old_rectified) = database.delete_capture_project(project_id)?;
     if let Some(photo_path) = old_photo {
         cleanup_managed_photo(&paths.photos_dir, &photo_path);
+    }
+    if let Some(rect_path) = old_rectified {
+        cleanup_managed_photo(&paths.photos_dir, &rect_path);
     }
     Ok(())
 }
@@ -158,6 +167,9 @@ fn import_capture_photo(
             cleanup_managed_photo(&paths.photos_dir, &old_path);
         }
     }
+    if let Some(old_rect_path) = existing.rectified_photo_path {
+        cleanup_managed_photo(&paths.photos_dir, &old_rect_path);
+    }
 
     Ok(ImportPhotoResponse {
         project: updated,
@@ -165,15 +177,35 @@ fn import_capture_photo(
     })
 }
 
+fn resolve_active_photo_path(
+    project: &CaptureProject,
+    use_rectified: Option<bool>,
+) -> Result<String, String> {
+    let want_rectified = match use_rectified {
+        Some(flag) => flag,
+        None => project.calibration_mode == "auto" && project.rectified_photo_path.is_some(),
+    };
+    if want_rectified {
+        project
+            .rectified_photo_path
+            .clone()
+            .ok_or_else(|| "当前项目尚未生成正射校正图像".to_string())
+    } else {
+        project
+            .photo_path
+            .clone()
+            .ok_or_else(|| "当前项目尚未导入照片".to_string())
+    }
+}
+
 #[tauri::command]
 fn read_capture_photo_bytes(
     project_id: i64,
+    use_rectified: Option<bool>,
     database: tauri::State<'_, DatabaseState>,
 ) -> Result<tauri::ipc::Response, String> {
     let project = database.get_capture_project(project_id)?;
-    let photo_path = project
-        .photo_path
-        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+    let photo_path = resolve_active_photo_path(&project, use_rectified)?;
     let bytes = fs::read(&photo_path)
         .map_err(|err| format!("无法读取项目照片文件 ({photo_path}): {err}"))?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -182,13 +214,12 @@ fn read_capture_photo_bytes(
 #[tauri::command]
 fn inspect_capture_photo(
     project_id: i64,
+    use_rectified: Option<bool>,
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     let project = database.get_capture_project(project_id)?;
-    let photo_path = project
-        .photo_path
-        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+    let photo_path = resolve_active_photo_path(&project, use_rectified)?;
     sidecar.inspect_image(&photo_path)
 }
 
@@ -203,6 +234,174 @@ fn calibrate_capture_scale(
 }
 
 #[tauri::command]
+fn get_calibration_board_presets(
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.get_calibration_board_presets()
+}
+
+#[tauri::command]
+async fn pick_calibration_board_pdf_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    let safe_name = sanitize_default_filename_with_ext(&default_filename, "pdf", "packstudio_aruco_board.pdf");
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("保存 ArUco 标定板 PDF")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("PDF 文档", &["pdf"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_pdf_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            if !has_pdf_ext {
+                path.set_extension("pdf");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+fn generate_calibration_board_pdf(
+    output_path: String,
+    paper_size: String,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    sidecar.generate_calibration_board_pdf(&output_path, &paper_size)
+}
+
+#[tauri::command]
+fn auto_calibrate_capture_photo(
+    project_id: i64,
+    board_preset: String,
+    marker_center_dx_mm: f64,
+    marker_center_dy_mm: f64,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<AutoCalibrateResponse, String> {
+    let existing = database.get_capture_project(project_id)?;
+    let orig_photo_path = existing
+        .photo_path
+        .clone()
+        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+
+    fs::create_dir_all(&paths.photos_dir)
+        .map_err(|err| format!("failed to create capture photos directory: {err}"))?;
+
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let rect_dest = paths
+        .photos_dir
+        .join(format!("project_{project_id}_{epoch_ms}_rectified.png"));
+    let rect_dest_str = rect_dest.display().to_string();
+
+    let calibration = sidecar.auto_calibrate_aruco(
+        &orig_photo_path,
+        &rect_dest_str,
+        marker_center_dx_mm,
+        marker_center_dy_mm,
+        &board_preset,
+    )?;
+
+    let success = calibration
+        .get("success")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let params_snapshot = serde_json::json!({
+        "success": success,
+        "failure_reason": calibration.get("failure_reason").cloned().unwrap_or(Value::Null),
+        "aruco_dict": calibration.get("aruco_dict").cloned().unwrap_or(Value::Null),
+        "board_preset": calibration.get("board_preset").cloned().unwrap_or(Value::Null),
+        "marker_center_dx_mm": calibration.get("marker_center_dx_mm").cloned().unwrap_or(Value::Null),
+        "marker_center_dy_mm": calibration.get("marker_center_dy_mm").cloned().unwrap_or(Value::Null),
+        "detected_marker_ids": calibration.get("detected_marker_ids").cloned().unwrap_or(Value::Null),
+        "missing_marker_ids": calibration.get("missing_marker_ids").cloned().unwrap_or(Value::Null),
+        "detected_markers": calibration.get("detected_markers").cloned().unwrap_or(Value::Null),
+        "quality": calibration.get("quality").cloned().unwrap_or(Value::Null),
+        "homography_matrix": calibration.get("homography_matrix").cloned().unwrap_or(Value::Null),
+        "reprojection_error_px": calibration.get("reprojection_error_px").cloned().unwrap_or(Value::Null),
+        "auto_px_per_mm": calibration.get("px_per_mm").cloned().unwrap_or(Value::Null),
+    });
+    let params_json = serde_json::to_string(&params_snapshot)
+        .map_err(|err| format!("failed to serialize calibration params: {err}"))?;
+
+    let updated = if success {
+        let rect_w = calibration.get("rectified_width_px").and_then(|v| v.as_i64());
+        let rect_h = calibration.get("rectified_height_px").and_then(|v| v.as_i64());
+        let px_per_mm = calibration.get("px_per_mm").and_then(|v| v.as_f64());
+        let suggested_threshold = calibration
+            .get("inspect")
+            .and_then(|v| v.get("suggested_threshold"))
+            .and_then(|v| v.as_i64());
+
+        let saved = database.update_capture_project_auto_calibration(
+            project_id,
+            &board_preset,
+            marker_center_dx_mm,
+            marker_center_dy_mm,
+            Some(&rect_dest_str),
+            rect_w,
+            rect_h,
+            px_per_mm,
+            suggested_threshold,
+            Some(&params_json),
+            true,
+        )?;
+
+        if let Some(old_rect) = existing.rectified_photo_path {
+            if old_rect != rect_dest_str {
+                cleanup_managed_photo(&paths.photos_dir, &old_rect);
+            }
+        }
+        saved
+    } else {
+        let _ = fs::remove_file(&rect_dest);
+        let saved = database.update_capture_project_auto_calibration(
+            project_id,
+            &board_preset,
+            marker_center_dx_mm,
+            marker_center_dy_mm,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&params_json),
+            false,
+        )?;
+        if let Some(old_rect) = existing.rectified_photo_path {
+            cleanup_managed_photo(&paths.photos_dir, &old_rect);
+        }
+        saved
+    };
+
+    Ok(AutoCalibrateResponse {
+        project: updated,
+        calibration,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn extract_capture_contour(
     project_id: i64,
     px_per_mm: f64,
@@ -211,13 +410,12 @@ fn extract_capture_contour(
     offset_mm: f64,
     tolerance_mm: f64,
     preview_max_dim: Option<i64>,
+    use_rectified: Option<bool>,
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     let project = database.get_capture_project(project_id)?;
-    let photo_path = project
-        .photo_path
-        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+    let photo_path = resolve_active_photo_path(&project, use_rectified)?;
     sidecar.extract_contour(
         &photo_path,
         px_per_mm,
@@ -312,6 +510,10 @@ fn export_capture_dxf(
 }
 
 fn sanitize_default_dxf_filename(input: &str) -> String {
+    sanitize_default_filename_with_ext(input, "dxf", "packstudio_contour.dxf")
+}
+
+fn sanitize_default_filename_with_ext(input: &str, ext: &str, fallback: &str) -> String {
     let trimmed = input.trim();
     let cleaned: String = trimmed
         .chars()
@@ -322,12 +524,13 @@ fn sanitize_default_dxf_filename(input: &str) -> String {
         .collect();
     let stem = cleaned.trim_matches(|c| c == '.' || c == ' ');
     if stem.is_empty() {
-        return "packstudio_contour.dxf".to_string();
+        return fallback.to_string();
     }
-    if stem.to_ascii_lowercase().ends_with(".dxf") {
+    let suffix = format!(".{ext}");
+    if stem.to_ascii_lowercase().ends_with(&suffix) {
         stem.to_string()
     } else {
-        format!("{stem}.dxf")
+        format!("{stem}{suffix}")
     }
 }
 
@@ -418,6 +621,10 @@ pub fn run() {
             read_capture_photo_bytes,
             inspect_capture_photo,
             calibrate_capture_scale,
+            get_calibration_board_presets,
+            pick_calibration_board_pdf_path,
+            generate_calibration_board_pdf,
+            auto_calibrate_capture_photo,
             extract_capture_contour,
             refit_capture_manual_contour,
             pick_dxf_save_path,
