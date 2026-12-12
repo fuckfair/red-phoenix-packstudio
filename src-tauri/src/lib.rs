@@ -1,22 +1,51 @@
 mod db;
 mod sidecar;
+mod tasks_db;
 
 use db::{
     CaptureProject, DatabaseState, DatabaseStatus, EquipmentInput, EquipmentProfile,
     MaterialInput, MaterialProfile, SaveCaptureProjectInput,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sidecar::{resolve_sidecar_dir, SidecarManager, SidecarVersionInfo};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tasks_db::{
+    FinalizeTaskInput, ImportedAuditLogRecord, ImportedTaskPackage, ImportedTrialRecord,
+    PackagingTask, TaskDetail, TaskInput, TrialFittingInput, TrialFittingRecord,
+};
 use tauri::{Manager, RunEvent};
 use tauri_plugin_dialog::DialogExt;
 
+#[derive(Clone)]
 struct AppPaths {
     photos_dir: PathBuf,
+    trial_photos_dir: PathBuf,
+    rppack_staging_dir: PathBuf,
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("后台计算任务异常中断：{err}"))?
+}
+
+#[derive(Debug, Serialize)]
+struct ImportRppackResponse {
+    detail: TaskDetail,
+    source_filename: String,
+    material_created: bool,
+    equipment_created: bool,
+    uid_reassigned: bool,
+    drawing_count: usize,
+    has_job_sheet: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,10 +61,11 @@ struct AutoCalibrateResponse {
 }
 
 #[tauri::command]
-fn get_sidecar_version(
+async fn get_sidecar_version(
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<SidecarVersionInfo, String> {
-    sidecar.get_version()
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || sidecar.get_version()).await
 }
 
 #[tauri::command]
@@ -83,7 +113,7 @@ fn delete_capture_project(
 }
 
 #[tauri::command]
-fn import_capture_photo(
+async fn import_capture_photo(
     request: tauri::ipc::Request<'_>,
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
@@ -105,7 +135,7 @@ fn import_capture_photo(
 
     let ext = validate_image_extension(&filename)?;
     let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(data) => data.as_slice(),
+        tauri::ipc::InvokeBody::Raw(data) => data.to_vec(),
         tauri::ipc::InvokeBody::Json(_) => {
             return Err("expected raw binary image payload".to_string())
         }
@@ -118,66 +148,71 @@ fn import_capture_photo(
         return Err("导入的照片超过 64MB 上限，请压缩后再试".to_string());
     }
 
-    let existing = database.get_capture_project(project_id)?;
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let paths = paths.inner().clone();
+    run_blocking(move || {
+        let existing = database.get_capture_project(project_id)?;
 
-    fs::create_dir_all(&paths.photos_dir)
-        .map_err(|err| format!("failed to create capture photos directory: {err}"))?;
+        fs::create_dir_all(&paths.photos_dir)
+            .map_err(|err| format!("无法创建照片缓存目录：{err}"))?;
 
-    let epoch_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let dest_path = paths
-        .photos_dir
-        .join(format!("project_{project_id}_{epoch_ms}.{ext}"));
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest_path = paths
+            .photos_dir
+            .join(format!("project_{project_id}_{epoch_ms}.{ext}"));
 
-    fs::write(&dest_path, bytes)
-        .map_err(|err| format!("failed to save imported photo: {err}"))?;
+        fs::write(&dest_path, &bytes).map_err(|err| format!("保存导入照片失败：{err}"))?;
 
-    let dest_str = dest_path.display().to_string();
-    let inspect = match sidecar.inspect_image(&dest_str) {
-        Ok(val) => val,
-        Err(err) => {
-            let _ = fs::remove_file(&dest_path);
-            return Err(format!("无法解析照片文件：{err}"));
+        let dest_str = dest_path.display().to_string();
+        let inspect = match sidecar.inspect_image(&dest_str) {
+            Ok(val) => val,
+            Err(err) => {
+                let _ = fs::remove_file(&dest_path);
+                return Err(format!("无法解析照片文件：{err}"));
+            }
+        };
+
+        let width_px = inspect
+            .get("width_px")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "sidecar did not return width_px".to_string())?;
+        let height_px = inspect
+            .get("height_px")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "sidecar did not return height_px".to_string())?;
+        let suggested_threshold = inspect
+            .get("suggested_threshold")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(128);
+
+        let updated = database.update_capture_project_photo(
+            project_id,
+            &dest_str,
+            &filename,
+            width_px,
+            height_px,
+            suggested_threshold,
+        )?;
+
+        if let Some(old_path) = existing.photo_path {
+            if old_path != dest_str {
+                cleanup_managed_photo(&paths.photos_dir, &old_path);
+            }
         }
-    };
-
-    let width_px = inspect
-        .get("width_px")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| "sidecar did not return width_px".to_string())?;
-    let height_px = inspect
-        .get("height_px")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| "sidecar did not return height_px".to_string())?;
-    let suggested_threshold = inspect
-        .get("suggested_threshold")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(128);
-
-    let updated = database.update_capture_project_photo(
-        project_id,
-        &dest_str,
-        &filename,
-        width_px,
-        height_px,
-        suggested_threshold,
-    )?;
-
-    if let Some(old_path) = existing.photo_path {
-        if old_path != dest_str {
-            cleanup_managed_photo(&paths.photos_dir, &old_path);
+        if let Some(old_rect_path) = existing.rectified_photo_path {
+            cleanup_managed_photo(&paths.photos_dir, &old_rect_path);
         }
-    }
-    if let Some(old_rect_path) = existing.rectified_photo_path {
-        cleanup_managed_photo(&paths.photos_dir, &old_rect_path);
-    }
 
-    Ok(ImportPhotoResponse {
-        project: updated,
-        inspect,
+        Ok(ImportPhotoResponse {
+            project: updated,
+            inspect,
+        })
     })
+    .await
 }
 
 fn resolve_active_photo_path(
@@ -215,32 +250,39 @@ fn read_capture_photo_bytes(
 }
 
 #[tauri::command]
-fn inspect_capture_photo(
+async fn inspect_capture_photo(
     project_id: i64,
     use_rectified: Option<bool>,
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    let project = database.get_capture_project(project_id)?;
-    let photo_path = resolve_active_photo_path(&project, use_rectified)?;
-    sidecar.inspect_image(&photo_path)
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let project = database.get_capture_project(project_id)?;
+        let photo_path = resolve_active_photo_path(&project, use_rectified)?;
+        sidecar.inspect_image(&photo_path)
+    })
+    .await
 }
 
 #[tauri::command]
-fn calibrate_capture_scale(
+async fn calibrate_capture_scale(
     point1_px: [f64; 2],
     point2_px: [f64; 2],
     actual_length_mm: f64,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.calibrate_scale(point1_px, point2_px, actual_length_mm)
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || sidecar.calibrate_scale(point1_px, point2_px, actual_length_mm)).await
 }
 
 #[tauri::command]
-fn get_calibration_board_presets(
+async fn get_calibration_board_presets(
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.get_calibration_board_presets()
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || sidecar.get_calibration_board_presets()).await
 }
 
 #[tauri::command]
@@ -280,16 +322,17 @@ async fn pick_calibration_board_pdf_path(
 }
 
 #[tauri::command]
-fn generate_calibration_board_pdf(
+async fn generate_calibration_board_pdf(
     output_path: String,
     paper_size: String,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.generate_calibration_board_pdf(&output_path, &paper_size)
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || sidecar.generate_calibration_board_pdf(&output_path, &paper_size)).await
 }
 
 #[tauri::command]
-fn auto_calibrate_capture_photo(
+async fn auto_calibrate_capture_photo(
     project_id: i64,
     board_preset: String,
     marker_center_dx_mm: f64,
@@ -298,114 +341,120 @@ fn auto_calibrate_capture_photo(
     sidecar: tauri::State<'_, SidecarManager>,
     paths: tauri::State<'_, AppPaths>,
 ) -> Result<AutoCalibrateResponse, String> {
-    let existing = database.get_capture_project(project_id)?;
-    let orig_photo_path = existing
-        .photo_path
-        .clone()
-        .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let paths = paths.inner().clone();
+    run_blocking(move || {
+        let existing = database.get_capture_project(project_id)?;
+        let orig_photo_path = existing
+            .photo_path
+            .clone()
+            .ok_or_else(|| "当前项目尚未导入照片".to_string())?;
 
-    fs::create_dir_all(&paths.photos_dir)
-        .map_err(|err| format!("failed to create capture photos directory: {err}"))?;
+        fs::create_dir_all(&paths.photos_dir)
+            .map_err(|err| format!("failed to create capture photos directory: {err}"))?;
 
-    let epoch_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let rect_dest = paths
-        .photos_dir
-        .join(format!("project_{project_id}_{epoch_ms}_rectified.png"));
-    let rect_dest_str = rect_dest.display().to_string();
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let rect_dest = paths
+            .photos_dir
+            .join(format!("project_{project_id}_{epoch_ms}_rectified.png"));
+        let rect_dest_str = rect_dest.display().to_string();
 
-    let calibration = sidecar.auto_calibrate_aruco(
-        &orig_photo_path,
-        &rect_dest_str,
-        marker_center_dx_mm,
-        marker_center_dy_mm,
-        &board_preset,
-    )?;
-
-    let success = calibration
-        .get("success")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let params_snapshot = serde_json::json!({
-        "success": success,
-        "failure_reason": calibration.get("failure_reason").cloned().unwrap_or(Value::Null),
-        "aruco_dict": calibration.get("aruco_dict").cloned().unwrap_or(Value::Null),
-        "board_preset": calibration.get("board_preset").cloned().unwrap_or(Value::Null),
-        "marker_center_dx_mm": calibration.get("marker_center_dx_mm").cloned().unwrap_or(Value::Null),
-        "marker_center_dy_mm": calibration.get("marker_center_dy_mm").cloned().unwrap_or(Value::Null),
-        "detected_marker_ids": calibration.get("detected_marker_ids").cloned().unwrap_or(Value::Null),
-        "missing_marker_ids": calibration.get("missing_marker_ids").cloned().unwrap_or(Value::Null),
-        "detected_markers": calibration.get("detected_markers").cloned().unwrap_or(Value::Null),
-        "quality": calibration.get("quality").cloned().unwrap_or(Value::Null),
-        "homography_matrix": calibration.get("homography_matrix").cloned().unwrap_or(Value::Null),
-        "reprojection_error_px": calibration.get("reprojection_error_px").cloned().unwrap_or(Value::Null),
-        "auto_px_per_mm": calibration.get("px_per_mm").cloned().unwrap_or(Value::Null),
-    });
-    let params_json = serde_json::to_string(&params_snapshot)
-        .map_err(|err| format!("failed to serialize calibration params: {err}"))?;
-
-    let updated = if success {
-        let rect_w = calibration.get("rectified_width_px").and_then(|v| v.as_i64());
-        let rect_h = calibration.get("rectified_height_px").and_then(|v| v.as_i64());
-        let px_per_mm = calibration.get("px_per_mm").and_then(|v| v.as_f64());
-        let suggested_threshold = calibration
-            .get("inspect")
-            .and_then(|v| v.get("suggested_threshold"))
-            .and_then(|v| v.as_i64());
-
-        let saved = database.update_capture_project_auto_calibration(
-            project_id,
-            &board_preset,
+        let calibration = sidecar.auto_calibrate_aruco(
+            &orig_photo_path,
+            &rect_dest_str,
             marker_center_dx_mm,
             marker_center_dy_mm,
-            Some(&rect_dest_str),
-            rect_w,
-            rect_h,
-            px_per_mm,
-            suggested_threshold,
-            Some(&params_json),
-            true,
+            &board_preset,
         )?;
 
-        if let Some(old_rect) = existing.rectified_photo_path {
-            if old_rect != rect_dest_str {
+        let success = calibration
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let params_snapshot = serde_json::json!({
+            "success": success,
+            "failure_reason": calibration.get("failure_reason").cloned().unwrap_or(Value::Null),
+            "aruco_dict": calibration.get("aruco_dict").cloned().unwrap_or(Value::Null),
+            "board_preset": calibration.get("board_preset").cloned().unwrap_or(Value::Null),
+            "marker_center_dx_mm": calibration.get("marker_center_dx_mm").cloned().unwrap_or(Value::Null),
+            "marker_center_dy_mm": calibration.get("marker_center_dy_mm").cloned().unwrap_or(Value::Null),
+            "detected_marker_ids": calibration.get("detected_marker_ids").cloned().unwrap_or(Value::Null),
+            "missing_marker_ids": calibration.get("missing_marker_ids").cloned().unwrap_or(Value::Null),
+            "detected_markers": calibration.get("detected_markers").cloned().unwrap_or(Value::Null),
+            "quality": calibration.get("quality").cloned().unwrap_or(Value::Null),
+            "homography_matrix": calibration.get("homography_matrix").cloned().unwrap_or(Value::Null),
+            "reprojection_error_px": calibration.get("reprojection_error_px").cloned().unwrap_or(Value::Null),
+            "auto_px_per_mm": calibration.get("px_per_mm").cloned().unwrap_or(Value::Null),
+        });
+        let params_json = serde_json::to_string(&params_snapshot)
+            .map_err(|err| format!("failed to serialize calibration params: {err}"))?;
+
+        let updated = if success {
+            let rect_w = calibration.get("rectified_width_px").and_then(|v| v.as_i64());
+            let rect_h = calibration.get("rectified_height_px").and_then(|v| v.as_i64());
+            let px_per_mm = calibration.get("px_per_mm").and_then(|v| v.as_f64());
+            let suggested_threshold = calibration
+                .get("inspect")
+                .and_then(|v| v.get("suggested_threshold"))
+                .and_then(|v| v.as_i64());
+
+            let saved = database.update_capture_project_auto_calibration(
+                project_id,
+                &board_preset,
+                marker_center_dx_mm,
+                marker_center_dy_mm,
+                Some(&rect_dest_str),
+                rect_w,
+                rect_h,
+                px_per_mm,
+                suggested_threshold,
+                Some(&params_json),
+                true,
+            )?;
+
+            if let Some(old_rect) = existing.rectified_photo_path {
+                if old_rect != rect_dest_str {
+                    cleanup_managed_photo(&paths.photos_dir, &old_rect);
+                }
+            }
+            saved
+        } else {
+            let _ = fs::remove_file(&rect_dest);
+            let saved = database.update_capture_project_auto_calibration(
+                project_id,
+                &board_preset,
+                marker_center_dx_mm,
+                marker_center_dy_mm,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&params_json),
+                false,
+            )?;
+            if let Some(old_rect) = existing.rectified_photo_path {
                 cleanup_managed_photo(&paths.photos_dir, &old_rect);
             }
-        }
-        saved
-    } else {
-        let _ = fs::remove_file(&rect_dest);
-        let saved = database.update_capture_project_auto_calibration(
-            project_id,
-            &board_preset,
-            marker_center_dx_mm,
-            marker_center_dy_mm,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&params_json),
-            false,
-        )?;
-        if let Some(old_rect) = existing.rectified_photo_path {
-            cleanup_managed_photo(&paths.photos_dir, &old_rect);
-        }
-        saved
-    };
+            saved
+        };
 
-    Ok(AutoCalibrateResponse {
-        project: updated,
-        calibration,
+        Ok(AutoCalibrateResponse {
+            project: updated,
+            calibration,
+        })
     })
+    .await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn extract_capture_contour(
+async fn extract_capture_contour(
     project_id: i64,
     px_per_mm: f64,
     threshold: i64,
@@ -417,21 +466,27 @@ fn extract_capture_contour(
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    let project = database.get_capture_project(project_id)?;
-    let photo_path = resolve_active_photo_path(&project, use_rectified)?;
-    sidecar.extract_contour(
-        &photo_path,
-        px_per_mm,
-        threshold,
-        &foreground_mode,
-        offset_mm,
-        tolerance_mm,
-        preview_max_dim,
-    )
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let project = database.get_capture_project(project_id)?;
+        let photo_path = resolve_active_photo_path(&project, use_rectified)?;
+        sidecar.extract_contour(
+            &photo_path,
+            px_per_mm,
+            threshold,
+            &foreground_mode,
+            offset_mm,
+            tolerance_mm,
+            preview_max_dim,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn refit_capture_manual_contour(
+#[allow(clippy::too_many_arguments)]
+async fn refit_capture_manual_contour(
     control_points_mm: Vec<[f64; 2]>,
     px_per_mm: f64,
     image_width_px: i64,
@@ -443,17 +498,21 @@ fn refit_capture_manual_contour(
     tolerance_mm: f64,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.refit_manual_contour(
-        &control_points_mm,
-        px_per_mm,
-        image_width_px,
-        image_height_px,
-        threshold,
-        &foreground_mode,
-        &resolved_foreground_mode,
-        offset_mm,
-        tolerance_mm,
-    )
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.refit_manual_contour(
+            &control_points_mm,
+            px_per_mm,
+            image_width_px,
+            image_height_px,
+            threshold,
+            &foreground_mode,
+            &resolved_foreground_mode,
+            offset_mm,
+            tolerance_mm,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -558,7 +617,7 @@ fn delete_equipment(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn nest_layers(
+async fn nest_layers(
     layers: Value,
     sheet_length_mm: f64,
     sheet_width_mm: f64,
@@ -568,20 +627,24 @@ fn nest_layers(
     allow_rotation: bool,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.nest_layers(
-        &layers,
-        sheet_length_mm,
-        sheet_width_mm,
-        margin_mm,
-        part_gap_mm,
-        kerf_mm,
-        allow_rotation,
-    )
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.nest_layers(
+            &layers,
+            sheet_length_mm,
+            sheet_width_mm,
+            margin_mm,
+            part_gap_mm,
+            kerf_mm,
+            allow_rotation,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn export_nested_dxf(
+async fn export_nested_dxf(
     output_path: String,
     nesting_result: Value,
     project_name: String,
@@ -592,16 +655,20 @@ fn export_nested_dxf(
     chord_tolerance_mm: Option<f64>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.export_nested_dxf(
-        &output_path,
-        &nesting_result,
-        &project_name,
-        &task_code,
-        &material_name,
-        &material_status,
-        &equipment_name,
-        chord_tolerance_mm,
-    )
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.export_nested_dxf(
+            &output_path,
+            &nesting_result,
+            &project_name,
+            &task_code,
+            &material_name,
+            &material_status,
+            &equipment_name,
+            chord_tolerance_mm,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -699,7 +766,7 @@ fn resolve_optional_photo_for_report(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn generate_job_sheet_pdf(
+async fn generate_job_sheet_pdf(
     output_path: String,
     project_id: Option<i64>,
     task_code: String,
@@ -717,29 +784,34 @@ fn generate_job_sheet_pdf(
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
-    sidecar.generate_job_sheet_pdf(
-        &output_path,
-        &task_code,
-        &project_name,
-        photo_path.as_deref(),
-        photo_filename.as_deref(),
-        contour_summary.as_ref(),
-        material.as_ref(),
-        equipment.as_ref(),
-        layer_plan.as_ref(),
-        nesting_result.as_ref(),
-        offset_mm,
-        tolerance_mm,
-        chord_tolerance_mm,
-        &calibration_mode,
-        px_per_mm,
-    )
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
+        sidecar.generate_job_sheet_pdf(
+            &output_path,
+            &task_code,
+            &project_name,
+            photo_path.as_deref(),
+            photo_filename.as_deref(),
+            contour_summary.as_ref(),
+            material.as_ref(),
+            equipment.as_ref(),
+            layer_plan.as_ref(),
+            nesting_result.as_ref(),
+            offset_mm,
+            tolerance_mm,
+            chord_tolerance_mm,
+            &calibration_mode,
+            px_per_mm,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn export_outsource_package(
+async fn export_outsource_package(
     output_path: String,
     project_id: Option<i64>,
     task_code: String,
@@ -757,28 +829,33 @@ fn export_outsource_package(
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
-    sidecar.export_outsource_package(
-        &output_path,
-        &task_code,
-        &project_name,
-        photo_path.as_deref(),
-        photo_filename.as_deref(),
-        contour_summary.as_ref(),
-        material.as_ref(),
-        equipment.as_ref(),
-        layer_plan.as_ref(),
-        nesting_result.as_ref(),
-        offset_mm,
-        tolerance_mm,
-        chord_tolerance_mm,
-        &calibration_mode,
-        px_per_mm,
-    )
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
+        sidecar.export_outsource_package(
+            &output_path,
+            &task_code,
+            &project_name,
+            photo_path.as_deref(),
+            photo_filename.as_deref(),
+            contour_summary.as_ref(),
+            material.as_ref(),
+            equipment.as_ref(),
+            layer_plan.as_ref(),
+            nesting_result.as_ref(),
+            offset_mm,
+            tolerance_mm,
+            chord_tolerance_mm,
+            &calibration_mode,
+            px_per_mm,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn generate_layer_plan(
+async fn generate_layer_plan(
     base_polyline_mm: Vec<[f64; 2]>,
     artifact_height_mm: f64,
     sheet_thickness_mm: f64,
@@ -787,14 +864,18 @@ fn generate_layer_plan(
     layer_overrides: Option<Value>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.generate_layer_plan(
-        &base_polyline_mm,
-        artifact_height_mm,
-        sheet_thickness_mm,
-        default_offset_mm,
-        tolerance_mm,
-        layer_overrides.as_ref(),
-    )
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.generate_layer_plan(
+            &base_polyline_mm,
+            artifact_height_mm,
+            sheet_thickness_mm,
+            default_offset_mm,
+            tolerance_mm,
+            layer_overrides.as_ref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -823,7 +904,7 @@ async fn pick_dxf_export_directory(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn export_capture_dxf(
+async fn export_capture_dxf(
     output_path: String,
     polyline_mm: Vec<[f64; 2]>,
     project_name: String,
@@ -835,22 +916,26 @@ fn export_capture_dxf(
     material_status: Option<String>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.export_dxf(
-        &output_path,
-        &polyline_mm,
-        &project_name,
-        &task_code,
-        offset_mm,
-        tolerance_mm,
-        chord_tolerance_mm,
-        material_name.as_deref(),
-        material_status.as_deref(),
-    )
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.export_dxf(
+            &output_path,
+            &polyline_mm,
+            &project_name,
+            &task_code,
+            offset_mm,
+            tolerance_mm,
+            chord_tolerance_mm,
+            material_name.as_deref(),
+            material_status.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn export_layered_dxf(
+async fn export_layered_dxf(
     output_path: String,
     export_mode: String,
     layers: Value,
@@ -865,20 +950,930 @@ fn export_layered_dxf(
     filename_prefix: Option<String>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
-    sidecar.export_layered_dxf(
-        &output_path,
-        &export_mode,
-        &layers,
-        &project_name,
-        &task_code,
-        artifact_height_mm,
-        sheet_thickness_mm,
-        tolerance_mm,
-        chord_tolerance_mm,
-        &material_name,
-        &material_status,
-        filename_prefix.as_deref(),
-    )
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.export_layered_dxf(
+            &output_path,
+            &export_mode,
+            &layers,
+            &project_name,
+            &task_code,
+            artifact_height_mm,
+            sheet_thickness_mm,
+            tolerance_mm,
+            chord_tolerance_mm,
+            &material_name,
+            &material_status,
+            filename_prefix.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn list_tasks(database: tauri::State<'_, DatabaseState>) -> Result<Vec<PackagingTask>, String> {
+    database.list_tasks()
+}
+
+#[tauri::command]
+fn get_task_detail(
+    task_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TaskDetail, String> {
+    database.get_task_detail(task_id)
+}
+
+#[tauri::command]
+fn get_task_by_capture_project(
+    project_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Option<PackagingTask>, String> {
+    database.get_task_by_capture_project(project_id)
+}
+
+#[tauri::command]
+fn create_task(
+    input: TaskInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TaskDetail, String> {
+    database.create_task(&input)
+}
+
+#[tauri::command]
+fn update_task(
+    id: i64,
+    input: TaskInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TaskDetail, String> {
+    database.update_task(id, &input)
+}
+
+#[tauri::command]
+fn delete_task(
+    task_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<(), String> {
+    let files = database.delete_task(task_id)?;
+    if let Some(photo_path) = files.photo_path {
+        cleanup_managed_photo(&paths.photos_dir, &photo_path);
+    }
+    if let Some(rect_path) = files.rectified_photo_path {
+        cleanup_managed_photo(&paths.photos_dir, &rect_path);
+    }
+    for trial_photo in files.trial_photo_paths {
+        cleanup_managed_photo(&paths.trial_photos_dir, &trial_photo);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn finalize_task(
+    input: FinalizeTaskInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TaskDetail, String> {
+    database.finalize_task(&input)
+}
+
+#[tauri::command]
+fn mark_task_packed(
+    task_id: i64,
+    actor: String,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TaskDetail, String> {
+    database.mark_task_packed(task_id, &actor)
+}
+
+fn copy_managed_photo_for_clone(
+    src_path: Option<&str>,
+    dest_dir: &Path,
+    prefix: &str,
+) -> Result<Option<String>, String> {
+    let Some(raw) = src_path else {
+        return Ok(None);
+    };
+    let src = Path::new(raw);
+    if !src.is_file() {
+        return Ok(None);
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("failed to create photos directory: {err}"))?;
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png"))
+        .unwrap_or_else(|| "png".to_string());
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dest = dest_dir.join(format!("{prefix}_{epoch_ms}.{ext}"));
+    fs::copy(src, &dest).map_err(|err| format!("failed to copy photo {}: {err}", src.display()))?;
+    Ok(Some(dest.display().to_string()))
+}
+
+#[tauri::command]
+async fn create_task_version(
+    source_task_id: i64,
+    actor: String,
+    version_note: String,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<TaskDetail, String> {
+    let database = database.inner().clone();
+    let paths = paths.inner().clone();
+    run_blocking(move || {
+        let source = database.get_task_detail(source_task_id)?;
+        let copied_photo = copy_managed_photo_for_clone(
+            source.project.photo_path.as_deref(),
+            &paths.photos_dir,
+            &format!("ver_src{source_task_id}_orig"),
+        )?;
+        let copied_rect = copy_managed_photo_for_clone(
+            source.project.rectified_photo_path.as_deref(),
+            &paths.photos_dir,
+            &format!("ver_src{source_task_id}_rectified"),
+        )?;
+
+        match database.create_task_version(
+            source_task_id,
+            &actor,
+            &version_note,
+            copied_photo.as_deref(),
+            copied_rect.as_deref(),
+        ) {
+            Ok(detail) => Ok(detail),
+            Err(err) => {
+                if let Some(p) = copied_photo {
+                    cleanup_managed_photo(&paths.photos_dir, &p);
+                }
+                if let Some(p) = copied_rect {
+                    cleanup_managed_photo(&paths.photos_dir, &p);
+                }
+                Err(err)
+            }
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+fn create_trial_fitting(
+    input: TrialFittingInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TrialFittingRecord, String> {
+    database.create_trial_fitting(&input)
+}
+
+#[tauri::command]
+async fn upload_trial_fitting_photo(
+    request: tauri::ipc::Request<'_>,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<TrialFittingRecord, String> {
+    let headers = request.headers();
+    let trial_id: i64 = headers
+        .get("x-trial-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "missing x-trial-id header".to_string())?
+        .parse()
+        .map_err(|_| "invalid x-trial-id header".to_string())?;
+
+    let encoded_name = headers
+        .get("x-photo-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("trial.png");
+    let filename = percent_decode_utf8(encoded_name).unwrap_or_else(|_| "trial.png".to_string());
+    let ext = validate_image_extension(&filename)?;
+
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.to_vec(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("expected raw binary image payload".to_string())
+        }
+    };
+    if bytes.is_empty() {
+        return Err("试装照片文件为空".to_string());
+    }
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("试装照片超过 64MB 上限，请压缩后再试".to_string());
+    }
+
+    let database = database.inner().clone();
+    let paths = paths.inner().clone();
+    run_blocking(move || {
+        let existing = database.get_trial_fitting(trial_id)?;
+        let task_detail = database.get_task_detail(existing.task_id)?;
+        if task_detail.task.is_locked {
+            return Err("任务已定稿锁定，不能上传或修改试装照片。".to_string());
+        }
+
+        fs::create_dir_all(&paths.trial_photos_dir)
+            .map_err(|err| format!("failed to create trial photos directory: {err}"))?;
+
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest_path = paths
+            .trial_photos_dir
+            .join(format!("task_{}_trial_{}_{epoch_ms}.{ext}", existing.task_id, trial_id));
+        fs::write(&dest_path, &bytes).map_err(|err| format!("保存试装照片失败：{err}"))?;
+
+        let dest_str = dest_path.display().to_string();
+        match database.update_trial_fitting_photo(trial_id, &dest_str, &filename) {
+            Ok(updated) => {
+                if let Some(old_path) = existing.photo_path {
+                    if old_path != dest_str {
+                        cleanup_managed_photo(&paths.trial_photos_dir, &old_path);
+                    }
+                }
+                Ok(updated)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&dest_path);
+                Err(err)
+            }
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+fn read_trial_fitting_photo_bytes(
+    trial_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<tauri::ipc::Response, String> {
+    let record = database.get_trial_fitting(trial_id)?;
+    let photo_path = record
+        .photo_path
+        .ok_or_else(|| "该试装记录尚未上传照片".to_string())?;
+    let bytes = fs::read(&photo_path)
+        .map_err(|err| format!("无法读取试装照片文件 ({photo_path}): {err}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn delete_trial_fitting(
+    trial_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<(), String> {
+    let old_photo = database.delete_trial_fitting(trial_id)?;
+    if let Some(photo_path) = old_photo {
+        cleanup_managed_photo(&paths.trial_photos_dir, &photo_path);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn apply_trial_gap_adjustment(
+    task_id: i64,
+    trial_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TaskDetail, String> {
+    database.apply_trial_gap_adjustment(task_id, trial_id)
+}
+
+#[tauri::command]
+async fn pick_rppack_save_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    let safe_name =
+        sanitize_default_filename_with_ext(&default_filename, "rppack", "packstudio_project.rppack");
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导出 PackStudio 项目文件 (.rppack)")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("PackStudio 项目文件", &["rppack"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("rppack"))
+                .unwrap_or(false);
+            if !has_ext {
+                path.set_extension("rppack");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+async fn pick_rppack_open_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导入 PackStudio 项目文件 (.rppack)")
+        .add_filter("PackStudio 项目文件", &["rppack"])
+        .blocking_pick_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let path = file_path
+                .into_path()
+                .map_err(|err| format!("所选文件不是有效的本地文件路径: {err}"))?;
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+async fn export_task_rppack(
+    task_id: i64,
+    output_path: String,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_task_detail(task_id)?;
+        let task_val = serde_json::to_value(&detail.task)
+            .map_err(|err| format!("failed to serialize task: {err}"))?;
+        let design_val = serde_json::to_value(&detail.project)
+            .map_err(|err| format!("failed to serialize project: {err}"))?;
+        let mat_val = match &detail.material {
+            Some(m) => Some(
+                serde_json::to_value(m)
+                    .map_err(|err| format!("failed to serialize material: {err}"))?,
+            ),
+            None => None,
+        };
+        let eq_val = match &detail.equipment {
+            Some(e) => Some(
+                serde_json::to_value(e)
+                    .map_err(|err| format!("failed to serialize equipment: {err}"))?,
+            ),
+            None => None,
+        };
+        let trials_val = serde_json::to_value(&detail.trial_fittings)
+            .map_err(|err| format!("failed to serialize trial fittings: {err}"))?;
+        let audits_val = serde_json::to_value(&detail.audit_logs)
+            .map_err(|err| format!("failed to serialize audit logs: {err}"))?;
+
+        let result = sidecar.export_rppack(
+            &output_path,
+            &task_val,
+            &design_val,
+            mat_val.as_ref(),
+            eq_val.as_ref(),
+            &trials_val,
+            &audits_val,
+            detail.project.photo_path.as_deref(),
+            detail.project.rectified_photo_path.as_deref(),
+            Some(0.1),
+        )?;
+
+        let exported_file = result
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&output_path);
+        let _ = database.record_task_audit_log(
+            task_id,
+            "rppack_exported",
+            &detail.task.assignee,
+            detail.material.as_ref().map(|m| m.name.as_str()).unwrap_or(""),
+            detail.material.as_ref().map(|m| m.status.as_str()).unwrap_or(""),
+            &format!(
+                "导出项目文件 {}",
+                Path::new(exported_file)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(exported_file)
+            ),
+            Some(&json!({ "file_path": exported_file }).to_string()),
+        );
+
+        Ok(result)
+    })
+    .await
+}
+
+fn parse_material_snapshot(val: &Value) -> Option<MaterialInput> {
+    let obj = val.as_object()?;
+    let name = obj.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let specs: Vec<f64> = obj
+        .get("thickness_specs_mm")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .collect()
+        })
+        .unwrap_or_else(|| vec![10.0, 20.0, 30.0, 50.0]);
+    Some(MaterialInput {
+        name,
+        material_type: obj
+            .get("material_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cushion")
+            .to_string(),
+        grade: obj
+            .get("grade")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        supplier: obj
+            .get("supplier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        density_kg_m3: obj.get("density_kg_m3").and_then(|v| v.as_f64()),
+        thickness_specs_mm: if specs.is_empty() {
+            vec![10.0, 20.0, 30.0, 50.0]
+        } else {
+            specs
+        },
+        ph_value: obj.get("ph_value").and_then(|v| v.as_f64()),
+        test_report_no: obj
+            .get("test_report_no")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        test_report_valid_until: obj
+            .get("test_report_valid_until")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        status: obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("draft")
+            .to_string(),
+    })
+}
+
+fn parse_equipment_snapshot(val: &Value) -> Option<EquipmentInput> {
+    let obj = val.as_object()?;
+    let name = obj.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(EquipmentInput {
+        name,
+        equipment_type: obj
+            .get("equipment_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("oscillating_knife")
+            .to_string(),
+        model: obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        bed_length_mm: obj
+            .get("bed_length_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2500.0),
+        bed_width_mm: obj
+            .get("bed_width_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1600.0),
+        max_thickness_mm: obj
+            .get("max_thickness_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(50.0),
+        kerf_mm: obj.get("kerf_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        output_format: obj
+            .get("output_format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("dxf")
+            .to_string(),
+        status: obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("draft")
+            .to_string(),
+    })
+}
+
+fn import_rppack_into_database(
+    rppack_path: &str,
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+    paths: &AppPaths,
+) -> Result<ImportRppackResponse, String> {
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let staging_dir = paths.rppack_staging_dir.join(format!("import_{epoch_ms}"));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|err| format!("failed to create rppack staging directory: {err}"))?;
+
+    let unpack_res = sidecar.unpack_rppack(rppack_path, &staging_dir.display().to_string());
+    let unpacked = match unpack_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+    };
+
+    let mut copied_files: Vec<PathBuf> = Vec::new();
+    let result = (|| -> Result<ImportRppackResponse, String> {
+        let task_obj = unpacked
+            .get("task")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "项目文件缺少 task 数据".to_string())?;
+        let design_obj = unpacked
+            .get("design_params")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "项目文件缺少 design_params 数据".to_string())?;
+
+        let orig_photo_dest = copy_managed_photo_for_clone(
+            unpacked
+                .get("extracted_original_photo_path")
+                .and_then(|v| v.as_str()),
+            &paths.photos_dir,
+            &format!("rppack_{epoch_ms}_orig"),
+        )?;
+        if let Some(ref p) = orig_photo_dest {
+            copied_files.push(PathBuf::from(p));
+        }
+
+        let rect_photo_dest = copy_managed_photo_for_clone(
+            unpacked
+                .get("extracted_rectified_photo_path")
+                .and_then(|v| v.as_str()),
+            &paths.photos_dir,
+            &format!("rppack_{epoch_ms}_rectified"),
+        )?;
+        if let Some(ref p) = rect_photo_dest {
+            copied_files.push(PathBuf::from(p));
+        }
+
+        let mut imported_trials: Vec<ImportedTrialRecord> = Vec::new();
+        if let Some(arr) = unpacked.get("trial_fittings").and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(t) = item.as_object() else {
+                    continue;
+                };
+                let trial_photo_dest = copy_managed_photo_for_clone(
+                    t.get("extracted_photo_path").and_then(|v| v.as_str()),
+                    &paths.trial_photos_dir,
+                    &format!("rppack_{epoch_ms}_trial_{idx}"),
+                )?;
+                if let Some(ref p) = trial_photo_dest {
+                    copied_files.push(PathBuf::from(p));
+                }
+                imported_trials.push(ImportedTrialRecord {
+                    recorded_at: t
+                        .get("recorded_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    fit_rating: t
+                        .get("fit_rating")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("good")
+                        .to_string(),
+                    gap_adjustment_mm: t
+                        .get("gap_adjustment_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    notes: t
+                        .get("notes")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    operator: t
+                        .get("operator")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    photo_path: trial_photo_dest,
+                    photo_filename: t
+                        .get("photo_filename")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                });
+            }
+        }
+
+        let mut imported_audits: Vec<ImportedAuditLogRecord> = Vec::new();
+        if let Some(arr) = unpacked.get("audit_logs").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(a) = item.as_object() else {
+                    continue;
+                };
+                imported_audits.push(ImportedAuditLogRecord {
+                    action: a
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("event")
+                        .to_string(),
+                    actor: a
+                        .get("actor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    material_name: a
+                        .get("material_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    material_status: a
+                        .get("material_status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    reason: a
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    details_json: a
+                        .get("details_json")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    created_at: a
+                        .get("created_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+
+        let artifact_name = task_obj
+            .get("artifact_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("导入文物任务")
+            .to_string();
+        let task_code = task_obj
+            .get("task_code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("PS-IMPORT")
+            .to_string();
+        let project_name = design_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{task_code} {artifact_name}"));
+
+        let source_filename = unpacked
+            .get("source_filename")
+            .and_then(|v| v.as_str())
+            .unwrap_or("project.rppack")
+            .to_string();
+
+        let pkg = ImportedTaskPackage {
+            task_uid: task_obj
+                .get("task_uid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            task_group_uid: task_obj
+                .get("task_group_uid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            version_no: task_obj
+                .get("version_no")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1),
+            artifact_name,
+            task_code,
+            artifact_type: task_obj
+                .get("artifact_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            length_mm: task_obj.get("length_mm").and_then(|v| v.as_f64()),
+            width_mm: task_obj.get("width_mm").and_then(|v| v.as_f64()),
+            height_mm: task_obj.get("height_mm").and_then(|v| v.as_f64()),
+            weight_g: task_obj.get("weight_g").and_then(|v| v.as_f64()),
+            packaging_level: task_obj
+                .get("packaging_level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("grade_2")
+                .to_string(),
+            status: task_obj
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("designing")
+                .to_string(),
+            assignee: task_obj
+                .get("assignee")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            notes: task_obj
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            is_locked: task_obj
+                .get("is_locked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            finalized_at: task_obj
+                .get("finalized_at")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            finalized_by: task_obj
+                .get("finalized_by")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            finalized_material_name: task_obj
+                .get("finalized_material_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            finalized_material_status: task_obj
+                .get("finalized_material_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            finalize_forced: task_obj
+                .get("finalize_forced")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            finalize_override_reason: task_obj
+                .get("finalize_override_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            project_name,
+            photo_path: orig_photo_dest,
+            photo_filename: design_obj
+                .get("photo_filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            photo_width_px: design_obj.get("photo_width_px").and_then(|v| v.as_i64()),
+            photo_height_px: design_obj.get("photo_height_px").and_then(|v| v.as_i64()),
+            calibration_p1_x_px: design_obj
+                .get("calibration_p1_x_px")
+                .and_then(|v| v.as_f64()),
+            calibration_p1_y_px: design_obj
+                .get("calibration_p1_y_px")
+                .and_then(|v| v.as_f64()),
+            calibration_p2_x_px: design_obj
+                .get("calibration_p2_x_px")
+                .and_then(|v| v.as_f64()),
+            calibration_p2_y_px: design_obj
+                .get("calibration_p2_y_px")
+                .and_then(|v| v.as_f64()),
+            calibration_length_mm: design_obj
+                .get("calibration_length_mm")
+                .and_then(|v| v.as_f64()),
+            px_per_mm: design_obj.get("px_per_mm").and_then(|v| v.as_f64()),
+            threshold_value: design_obj
+                .get("threshold_value")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(128),
+            foreground_mode: design_obj
+                .get("foreground_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_string(),
+            offset_mm: design_obj
+                .get("offset_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            tolerance_mm: design_obj
+                .get("tolerance_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5),
+            contour_result_json: design_obj
+                .get("contour_result_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            manual_control_points_json: design_obj
+                .get("manual_control_points_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            show_base_contour: design_obj
+                .get("show_base_contour")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            show_offset_contour: design_obj
+                .get("show_offset_contour")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            show_bbox: design_obj
+                .get("show_bbox")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            edit_nodes_mode: design_obj
+                .get("edit_nodes_mode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            calibration_mode: design_obj
+                .get("calibration_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_string(),
+            board_preset: design_obj
+                .get("board_preset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("A4")
+                .to_string(),
+            marker_center_dx_mm: design_obj
+                .get("marker_center_dx_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(240.0),
+            marker_center_dy_mm: design_obj
+                .get("marker_center_dy_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(150.0),
+            rectified_photo_path: rect_photo_dest,
+            rectified_width_px: design_obj.get("rectified_width_px").and_then(|v| v.as_i64()),
+            rectified_height_px: design_obj
+                .get("rectified_height_px")
+                .and_then(|v| v.as_i64()),
+            calibration_params_json: design_obj
+                .get("calibration_params_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            layer_design_json: design_obj
+                .get("layer_design_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            nesting_design_json: design_obj
+                .get("nesting_design_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            material_snapshot: unpacked
+                .get("material_snapshot")
+                .and_then(parse_material_snapshot),
+            equipment_snapshot: unpacked
+                .get("equipment_snapshot")
+                .and_then(parse_equipment_snapshot),
+            trial_fittings: imported_trials,
+            audit_logs: imported_audits,
+            source_filename: source_filename.clone(),
+        };
+
+        let outcome = database.import_task_package(&pkg)?;
+        let drawing_count = unpacked
+            .get("drawing_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let has_job_sheet = unpacked
+            .get("has_job_sheet")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        Ok(ImportRppackResponse {
+            detail: outcome.detail,
+            source_filename,
+            material_created: outcome.material_created,
+            equipment_created: outcome.equipment_created,
+            uid_reassigned: outcome.uid_reassigned,
+            drawing_count,
+            has_job_sheet,
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    if result.is_err() {
+        for f in copied_files {
+            let _ = fs::remove_file(f);
+        }
+    }
+    result
+}
+
+#[tauri::command]
+async fn import_task_rppack(
+    rppack_path: String,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<ImportRppackResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let paths = paths.inner().clone();
+    run_blocking(move || import_rppack_into_database(&rppack_path, &database, &sidecar, &paths))
+        .await
 }
 
 fn sanitize_default_dxf_filename(input: &str) -> String {
@@ -957,12 +1952,12 @@ fn resolve_db_path(app: &tauri::App) -> Result<PathBuf, String> {
     Ok(data_dir.join("packstudio.db"))
 }
 
-fn resolve_photos_dir(db_path: &Path) -> PathBuf {
+fn resolve_data_subdir(db_path: &Path, subdir: &str) -> PathBuf {
     db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .join("capture_photos")
+        .join(subdir)
 }
 
 pub fn run() {
@@ -973,10 +1968,16 @@ pub fn run() {
         .manage(sidecar_manager)
         .setup(|app| {
             let db_path = resolve_db_path(app)?;
-            let photos_dir = resolve_photos_dir(&db_path);
+            let photos_dir = resolve_data_subdir(&db_path, "capture_photos");
+            let trial_photos_dir = resolve_data_subdir(&db_path, "trial_photos");
+            let rppack_staging_dir = resolve_data_subdir(&db_path, "rppack_staging");
             let db_state = DatabaseState::open_and_migrate(db_path)?;
             app.manage(db_state);
-            app.manage(AppPaths { photos_dir });
+            app.manage(AppPaths {
+                photos_dir,
+                trial_photos_dir,
+                rppack_staging_dir,
+            });
 
             // Best-effort pre-warm of the Python sidecar; UI call will retry if needed.
             let _ = app.state::<SidecarManager>().start();
@@ -1017,7 +2018,25 @@ pub fn run() {
             pick_job_sheet_pdf_path,
             pick_outsource_zip_path,
             generate_job_sheet_pdf,
-            export_outsource_package
+            export_outsource_package,
+            list_tasks,
+            get_task_detail,
+            get_task_by_capture_project,
+            create_task,
+            update_task,
+            delete_task,
+            finalize_task,
+            mark_task_packed,
+            create_task_version,
+            create_trial_fitting,
+            upload_trial_fitting_photo,
+            read_trial_fitting_photo_bytes,
+            delete_trial_fitting,
+            apply_trial_gap_adjustment,
+            pick_rppack_save_path,
+            pick_rppack_open_path,
+            export_task_rppack,
+            import_task_rppack
         ])
         .build(tauri::generate_context!())
         .expect("error while building PackStudio Tauri application");
@@ -1027,4 +2046,424 @@ pub fn run() {
             app_handle.state::<SidecarManager>().shutdown();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_minimal_png(path: &Path) {
+        // Generate a real valid PNG via OpenCV or minimal valid 1x1 PNG?
+        // Better: write a crisp 400x300 RGB PNG using a tiny uncompressed zlib-stored PNG encoder
+        // or let Python sidecar / BMP? Wait: validate_image_extension accepts .png/.jpg,
+        // and OpenCV reads standard PNGs cleanly. Let's encode a valid 320x240 RGB PNG with a dark rectangle!
+        let width: u32 = 320;
+        let height: u32 = 240;
+        let mut raw = Vec::with_capacity((height * (1 + width * 3)) as usize);
+        for y in 0..height {
+            raw.push(0u8); // filter type 0 (None)
+            for x in 0..width {
+                let inside = x >= 80 && x < 240 && y >= 60 && y < 180;
+                let c: u8 = if inside { 30 } else { 245 };
+                raw.push(c);
+                raw.push(c);
+                raw.push(c);
+            }
+        }
+
+        // Build minimal uncompressed zlib stream (RFC 1950 + stored DEFLATE blocks + Adler-32)
+        let mut zlib = Vec::new();
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65535);
+            let is_last = offset + chunk_len >= raw.len();
+            zlib.push(if is_last { 0x01 } else { 0x00 });
+            let len_u16 = chunk_len as u16;
+            zlib.extend_from_slice(&len_u16.to_le_bytes());
+            zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        fs::write(path, png).expect("write test png");
+    }
+
+    #[test]
+    fn acceptance_full_lifecycle_export_rppack_delete_and_reimport_restores_all_state() {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "packstudio_acceptance_pack06_{}_{}",
+            std::process::id(),
+            epoch_ms
+        ));
+        let db_path = root.join("packstudio.db");
+        let paths = AppPaths {
+            photos_dir: root.join("capture_photos"),
+            trial_photos_dir: root.join("trial_photos"),
+            rppack_staging_dir: root.join("rppack_staging"),
+        };
+        fs::create_dir_all(&paths.photos_dir).unwrap();
+        fs::create_dir_all(&paths.trial_photos_dir).unwrap();
+
+        let database = DatabaseState::open_and_migrate(db_path).expect("open db");
+        let sidecar = SidecarManager::new(resolve_sidecar_dir());
+
+        // 1. Create a finalized custom material & custom equipment
+        let custom_mat = database
+            .create_material(&MaterialInput {
+                name: "馆藏无酸EVA-35".to_string(),
+                material_type: "cushion".to_string(),
+                grade: "EVA-35A".to_string(),
+                supplier: "文保专供".to_string(),
+                density_kg_m3: Some(35.0),
+                thickness_specs_mm: vec![10.0, 20.0, 30.0, 50.0],
+                ph_value: Some(7.0),
+                test_report_no: "ODD-2026-888".to_string(),
+                test_report_valid_until: "2029-12-31".to_string(),
+                status: "active".to_string(),
+            })
+            .expect("create active material");
+
+        let custom_eq = database
+            .create_equipment(&EquipmentInput {
+                name: "精雕振动刀-2号".to_string(),
+                equipment_type: "oscillating_knife".to_string(),
+                model: "JD-2516".to_string(),
+                bed_length_mm: 2500.0,
+                bed_width_mm: 1600.0,
+                max_thickness_mm: 50.0,
+                kerf_mm: 0.2,
+                output_format: "dxf".to_string(),
+                status: "active".to_string(),
+            })
+            .expect("create equipment");
+
+        // 2. Create task bound to custom material & equipment
+        let created = database
+            .create_task(&TaskInput {
+                artifact_name: "明青花龙纹梅瓶".to_string(),
+                task_code: "RP-2026-088".to_string(),
+                artifact_type: "陶瓷器".to_string(),
+                length_mm: Some(80.0),
+                width_mm: Some(60.0),
+                height_mm: Some(90.0),
+                weight_g: Some(1850.0),
+                packaging_level: "grade_1".to_string(),
+                status: "draft".to_string(),
+                assignee: "王工".to_string(),
+                notes: "釉面脆弱，需加软质内衬".to_string(),
+                material_id: Some(custom_mat.id),
+                equipment_id: Some(custom_eq.id),
+            })
+            .expect("create task");
+
+        // 3. Import original photo onto task's capture project & run full contour -> layers -> nesting
+        let photo_dest = paths
+            .photos_dir
+            .join(format!("project_{}_orig.png", created.project.id));
+        write_minimal_png(&photo_dest);
+        let orig_photo_bytes = fs::read(&photo_dest).unwrap();
+
+        let _with_photo = database
+            .update_capture_project_photo(
+                created.project.id,
+                &photo_dest.display().to_string(),
+                "meiping_ortho.png",
+                320,
+                240,
+                128,
+            )
+            .expect("attach photo");
+
+        let contour = sidecar
+            .extract_contour(
+                &photo_dest.display().to_string(),
+                2.0,
+                128,
+                "auto",
+                4.0,
+                0.5,
+                None,
+            )
+            .expect("extract contour");
+
+        let base_poly: Vec<[f64; 2]> = contour["base_contour"]["polyline_mm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pt| [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap()])
+            .collect();
+
+        let layer_plan = sidecar
+            .generate_layer_plan(&base_poly, 90.0, 30.0, 4.0, 0.5, None)
+            .expect("generate layer plan");
+        let nesting = sidecar
+            .nest_layers(&layer_plan["layers"], 1200.0, 1000.0, 10.0, 10.0, 0.2, true)
+            .expect("nest layers");
+
+        let layer_design_json = json!({
+            "artifact_height_mm": 90.0,
+            "material_id": custom_mat.id,
+            "sheet_thickness_mm": 30.0,
+            "export_mode": "multi_layer",
+            "plan": layer_plan,
+        })
+        .to_string();
+        let nesting_design_json = json!({
+            "equipment_id": custom_eq.id,
+            "sheet_length_mm": 1200.0,
+            "sheet_width_mm": 1000.0,
+            "margin_mm": 10.0,
+            "part_gap_mm": 10.0,
+            "allow_rotation": true,
+            "result": nesting,
+        })
+        .to_string();
+
+        database
+            .save_capture_project(&SaveCaptureProjectInput {
+                id: created.project.id,
+                name: "RP-2026-088 明青花龙纹梅瓶".to_string(),
+                calibration_p1_x_px: Some(80.0),
+                calibration_p1_y_px: Some(60.0),
+                calibration_p2_x_px: Some(240.0),
+                calibration_p2_y_px: Some(60.0),
+                calibration_length_mm: Some(80.0),
+                px_per_mm: Some(2.0),
+                threshold_value: 128,
+                foreground_mode: "auto".to_string(),
+                offset_mm: 4.0,
+                tolerance_mm: 0.5,
+                contour_result_json: Some(contour.to_string()),
+                manual_control_points_json: None,
+                show_base_contour: true,
+                show_offset_contour: true,
+                show_bbox: true,
+                edit_nodes_mode: true,
+                calibration_mode: "manual".to_string(),
+                board_preset: "A4".to_string(),
+                marker_center_dx_mm: 240.0,
+                marker_center_dy_mm: 150.0,
+                calibration_params_json: None,
+                layer_design_json: Some(layer_design_json),
+                nesting_design_json: Some(nesting_design_json),
+            })
+            .expect("save design state");
+
+        // 4. Add trial fitting record with trial photo
+        let trial = database
+            .create_trial_fitting(&TrialFittingInput {
+                task_id: created.task.id,
+                fit_rating: "good".to_string(),
+                gap_adjustment_mm: 0.5,
+                notes: "试装贴合顺畅，底部支撑稳固".to_string(),
+                operator: "王工".to_string(),
+            })
+            .expect("create trial fitting");
+        let trial_photo_dest = paths.trial_photos_dir.join("trial_1.png");
+        write_minimal_png(&trial_photo_dest);
+        let trial_photo_bytes = fs::read(&trial_photo_dest).unwrap();
+        database
+            .update_trial_fitting_photo(
+                trial.id,
+                &trial_photo_dest.display().to_string(),
+                "trial_1.png",
+            )
+            .expect("attach trial photo");
+
+        // 5. Finalize task (passes active material check, locks design)
+        let finalized = database
+            .finalize_task(&FinalizeTaskInput {
+                task_id: created.task.id,
+                actor: "王工".to_string(),
+                force_unfinalized: false,
+                override_reason: "".to_string(),
+            })
+            .expect("finalize task with active material");
+        assert!(finalized.task.is_locked);
+        assert_eq!(finalized.task.status, "finalized");
+
+        // 6. Export .rppack
+        let rppack_file = root.join("RP-2026-088_明青花龙纹梅瓶_v1.rppack");
+        let exp_res = sidecar
+            .export_rppack(
+                &rppack_file.display().to_string(),
+                &serde_json::to_value(&finalized.task).unwrap(),
+                &serde_json::to_value(&finalized.project).unwrap(),
+                finalized
+                    .material
+                    .as_ref()
+                    .map(|m| serde_json::to_value(m).unwrap())
+                    .as_ref(),
+                finalized
+                    .equipment
+                    .as_ref()
+                    .map(|e| serde_json::to_value(e).unwrap())
+                    .as_ref(),
+                &serde_json::to_value(&finalized.trial_fittings).unwrap(),
+                &serde_json::to_value(&finalized.audit_logs).unwrap(),
+                finalized.project.photo_path.as_deref(),
+                finalized.project.rectified_photo_path.as_deref(),
+                Some(0.1),
+            )
+            .expect("export .rppack should succeed");
+        assert!(rppack_file.is_file());
+        assert_eq!(exp_res["has_original_photo"].as_bool(), Some(true));
+        assert_eq!(exp_res["has_job_sheet"].as_bool(), Some(true));
+        assert!(exp_res["drawing_count"].as_u64().unwrap_or(0) >= 2);
+
+        // 7. Delete local task, local photos, AND delete custom material/equipment (simulate fresh machine!)
+        let deleted_files = database.delete_task(finalized.task.id).expect("delete task");
+        if let Some(p) = deleted_files.photo_path {
+            cleanup_managed_photo(&paths.photos_dir, &p);
+        }
+        for tp in deleted_files.trial_photo_paths {
+            cleanup_managed_photo(&paths.trial_photos_dir, &tp);
+        }
+        database
+            .delete_material(custom_mat.id)
+            .expect("delete custom material");
+        database
+            .delete_equipment(custom_eq.id)
+            .expect("delete custom equipment");
+
+        assert!(database.list_tasks().unwrap().is_empty());
+        assert!(!photo_dest.exists());
+        assert!(!trial_photo_dest.exists());
+
+        // 8. Re-import .rppack and verify COMPLETE restoration!
+        let imported = import_rppack_into_database(
+            &rppack_file.display().to_string(),
+            &database,
+            &sidecar,
+            &paths,
+        )
+        .expect("import .rppack should succeed");
+
+        assert!(imported.material_created);
+        assert!(imported.equipment_created);
+        assert!(!imported.uid_reassigned);
+        assert!(imported.has_job_sheet);
+        assert!(imported.drawing_count >= 2);
+
+        let restored = imported.detail;
+        assert_eq!(restored.task.task_code, "RP-2026-088");
+        assert_eq!(restored.task.artifact_name, "明青花龙纹梅瓶");
+        assert_eq!(restored.task.artifact_type, "陶瓷器");
+        assert_eq!(restored.task.length_mm, Some(80.0));
+        assert_eq!(restored.task.width_mm, Some(60.0));
+        assert_eq!(restored.task.height_mm, Some(90.0));
+        assert_eq!(restored.task.weight_g, Some(1850.0));
+        assert_eq!(restored.task.packaging_level, "grade_1");
+        assert_eq!(restored.task.status, "finalized");
+        assert!(restored.task.is_locked);
+        assert_eq!(restored.task.assignee, "王工");
+        assert_eq!(restored.task.version_no, 1);
+        assert_eq!(
+            restored.material.as_ref().map(|m| m.name.as_str()),
+            Some("馆藏无酸EVA-35")
+        );
+        assert_eq!(
+            restored.equipment.as_ref().map(|e| e.name.as_str()),
+            Some("精雕振动刀-2号")
+        );
+
+        // Verify original photo restored byte-for-byte on disk
+        let restored_photo_path = restored
+            .project
+            .photo_path
+            .as_deref()
+            .expect("restored photo_path");
+        assert_eq!(fs::read(restored_photo_path).unwrap(), orig_photo_bytes);
+        assert!(restored.project.contour_result_json.is_some());
+        assert!(restored.project.layer_design_json.is_some());
+        assert!(restored.project.nesting_design_json.is_some());
+        assert!((restored.project.offset_mm - 4.0).abs() < 1e-6);
+
+        // Verify trial fitting & trial photo restored byte-for-byte
+        assert_eq!(restored.trial_fittings.len(), 1);
+        assert_eq!(restored.trial_fittings[0].fit_rating, "good");
+        let restored_trial_photo = restored.trial_fittings[0]
+            .photo_path
+            .as_deref()
+            .expect("restored trial photo");
+        assert_eq!(fs::read(restored_trial_photo).unwrap(), trial_photo_bytes);
+
+        // Verify audit trail restored + rppack_imported logged
+        assert!(restored
+            .audit_logs
+            .iter()
+            .any(|l| l.action == "finalized"));
+        assert!(restored
+            .audit_logs
+            .iter()
+            .any(|l| l.action == "rppack_imported"));
+
+        // 9. Verify imported finalized task can spawn v2 to continue editing on the new machine!
+        let copied_photo = copy_managed_photo_for_clone(
+            restored.project.photo_path.as_deref(),
+            &paths.photos_dir,
+            "v2_orig",
+        )
+        .unwrap();
+        let v2 = database
+            .create_task_version(
+                restored.task.id,
+                "赵工",
+                "新机器导入后新建 v2 继续微调",
+                copied_photo.as_deref(),
+                None,
+            )
+            .expect("create v2 on imported task");
+        assert_eq!(v2.task.version_no, 2);
+        assert!(!v2.task.is_locked);
+        assert_eq!(v2.task.status, "designing");
+        assert!(v2.project.photo_path.is_some());
+
+        sidecar.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

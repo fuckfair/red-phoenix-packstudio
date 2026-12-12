@@ -1,19 +1,24 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
+import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   autoCalibrateCapturePhoto,
   calibrateCaptureScale,
   createCaptureProject,
+  createTaskVersion,
   deleteCaptureProject,
   exportCaptureDxf,
   exportLayeredDxf,
   exportNestedDxf,
   exportOutsourcePackage,
+  exportTaskRppack,
   extractCaptureContour,
   generateCalibrationBoardPdf,
   generateJobSheetPdf,
   generateLayerPlan,
+  getTaskByCaptureProject,
   importCapturePhoto,
   inspectCapturePhoto,
   listCaptureProjects,
@@ -25,6 +30,7 @@ import {
   pickDxfSavePath,
   pickJobSheetPdfPath,
   pickOutsourceZipPath,
+  pickRppackSavePath,
   readCapturePhotoObjectUrl,
   refitCaptureManualContour,
   saveCaptureProject,
@@ -55,11 +61,13 @@ import {
   type NestedSheetMm,
   type NestingResult,
   type OutsourcePackageResult,
+  type PackagingTask,
   type PhotoQualityIssue,
   type PhotoQualityReport,
   type StoredCalibrationParams,
   type StoredLayerDesign,
   type StoredNestingDesign,
+  type TaskStatus,
 } from "../lib/tauri";
 
 const PREVIEW_MAX_DIM_PX = 1200;
@@ -115,9 +123,29 @@ const BOARD_PRESET_SPECS: Record<"A4" | "A3", { dxMm: number; dyMm: number }> = 
   A3: { dxMm: 340, dyMm: 220 },
 };
 
+const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
+  draft: "草稿",
+  designing: "设计中",
+  trial_pending: "待试装",
+  finalized: "已定稿",
+  packed: "已装箱",
+};
+
+const props = defineProps<{
+  initialProjectId?: number | null;
+}>();
+
 const emit = defineEmits<{
   (e: "db-updated"): void;
+  (e: "back-to-task", taskId: number): void;
+  (e: "task-version-created", task: PackagingTask): void;
 }>();
+
+// Bound task metadata & lock state
+const boundTask = ref<PackagingTask | null>(null);
+const isTaskLocked = computed<boolean>(() => Boolean(boundTask.value?.is_locked));
+const taskActionBusy = ref<boolean>(false);
+const taskNotice = ref<string | null>(null);
 
 // Project list & active project state
 const projects = ref<CaptureProject[]>([]);
@@ -1068,6 +1096,10 @@ function onViewportPointerLeave(): void {
 
 async function persistProjectNow(): Promise<void> {
   if (activeProjectId.value === null) return;
+  if (isTaskLocked.value) {
+    saveState.value = "saved";
+    return;
+  }
   if (saveTimer !== null) {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -1119,6 +1151,7 @@ async function persistProjectNow(): Promise<void> {
 }
 
 async function handleExplicitSave(): Promise<void> {
+  if (isTaskLocked.value) return;
   cancelPendingCompute();
   // If the current contour is still a downsampled preview, finalize once on original image before saving.
   if (
@@ -1246,6 +1279,11 @@ function applySheetPreset(lengthMm: number, widthMm: number): void {
 }
 
 async function runNestingLayout(): Promise<void> {
+  if (nestingBusy.value || isTaskRunning("capture:nesting")) return;
+  if (isTaskLocked.value) {
+    nestingError.value = "任务已定稿锁定，不能修改排版；如需修改请先新建版本。";
+    return;
+  }
   if (!layerPlan.value || layerPlan.value.layers.length === 0) {
     nestingError.value = "请先在步骤 5 生成分层方案，再执行整板排版。";
     return;
@@ -1266,28 +1304,43 @@ async function runNestingLayout(): Promise<void> {
   nestingBusy.value = true;
   nestingError.value = null;
   try {
-    const kerf = selectedEquipment.value?.kerf_mm ?? 0;
-    const res = await nestLayers({
-      layers: layerPlan.value.layers,
-      sheetLengthMm: sLen,
-      sheetWidthMm: sWid,
-      marginMm: margin,
-      partGapMm: gap,
-      kerfMm: kerf,
-      allowRotation: allowNestingRotation.value,
-    });
-    nestingResult.value = res;
-    activeSheetIndex.value = res.sheets[0]?.sheet_index ?? 1;
-    await persistProjectNow();
-  } catch (err) {
-    nestingError.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:nesting",
+        label: "正在排版与碰撞校验…",
+        errorTitle: "排版与碰撞校验失败",
+        onError: (msg) => {
+          nestingError.value = msg;
+        },
+      },
+      async () => {
+        const kerf = selectedEquipment.value?.kerf_mm ?? 0;
+        const res = await nestLayers({
+          layers: layerPlan.value!.layers,
+          sheetLengthMm: sLen,
+          sheetWidthMm: sWid,
+          marginMm: margin,
+          partGapMm: gap,
+          kerfMm: kerf,
+          allowRotation: allowNestingRotation.value,
+        });
+        nestingResult.value = res;
+        activeSheetIndex.value = res.sheets[0]?.sheet_index ?? 1;
+        await persistProjectNow();
+      }
+    );
   } finally {
     nestingBusy.value = false;
   }
 }
 
 async function handleExportNestedDxf(): Promise<void> {
-  if (!nestingResult.value || nestingResult.value.sheets.length === 0 || exportingNestedDxf.value) {
+  if (
+    !nestingResult.value ||
+    nestingResult.value.sheets.length === 0 ||
+    exportingNestedDxf.value ||
+    isTaskRunning("capture:export-nested-dxf")
+  ) {
     return;
   }
   if (isSelectedEquipmentCnc.value) {
@@ -1310,19 +1363,31 @@ async function handleExportNestedDxf(): Promise<void> {
     }
     if (!chosenPath) return;
 
-    const res = await exportNestedDxf({
-      outputPath: chosenPath,
-      nestingResult: nestingResult.value,
-      projectName: effectiveProject,
-      taskCode: effectiveTask,
-      materialName: selectedMaterial.value?.name ?? "EPE-DEFAULT",
-      materialStatus: selectedMaterial.value?.status ?? "draft",
-      equipmentName: selectedEquipment.value?.name ?? "",
-      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
-    });
-    lastNestedDxfResult.value = res;
-  } catch (err) {
-    nestingError.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:export-nested-dxf",
+        label: "正在导出整板排版 DXF 图纸…",
+        errorTitle: "排版 DXF 导出失败",
+        successToast: (res) => `已导出整板排版 DXF（共 ${res.sheet_count} 张板材）。`,
+        onError: (msg) => {
+          nestingError.value = msg;
+        },
+      },
+      async () => {
+        const res = await exportNestedDxf({
+          outputPath: chosenPath!,
+          nestingResult: nestingResult.value!,
+          projectName: effectiveProject,
+          taskCode: effectiveTask,
+          materialName: selectedMaterial.value?.name ?? "EPE-DEFAULT",
+          materialStatus: selectedMaterial.value?.status ?? "draft",
+          equipmentName: selectedEquipment.value?.name ?? "",
+          chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+        });
+        lastNestedDxfResult.value = res;
+        return res;
+      }
+    );
   } finally {
     exportingNestedDxf.value = false;
   }
@@ -1342,7 +1407,9 @@ function buildDefaultNamedFile(
 }
 
 async function handleGenerateJobSheetPdf(): Promise<void> {
-  if (!contourResult.value || generatingJobSheet.value) return;
+  if (!contourResult.value || generatingJobSheet.value || isTaskRunning("capture:job-sheet-pdf")) {
+    return;
+  }
   jobSheetError.value = null;
   const effectiveProject = projectName.value.trim() || "未命名取型项目";
   const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
@@ -1354,34 +1421,53 @@ async function handleGenerateJobSheetPdf(): Promise<void> {
     const chosenPath = await pickJobSheetPdfPath(defaultName);
     if (!chosenPath) return;
 
-    const res = await generateJobSheetPdf({
-      outputPath: chosenPath,
-      projectId: activeProjectId.value,
-      taskCode: effectiveTask,
-      projectName: effectiveProject,
-      contourSummary: contourResult.value,
-      material: selectedMaterial.value,
-      equipment: selectedEquipment.value,
-      layerPlan: layerPlan.value,
-      nestingResult: nestingResult.value,
-      offsetMm: normalizedOffsetMm(),
-      toleranceMm: normalizedToleranceMm(),
-      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
-      calibrationMode: calibrationMode.value,
-      pxPerMm: pxPerMm.value,
-    });
-    lastJobSheetResult.value = res;
-  } catch (err) {
-    jobSheetError.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:job-sheet-pdf",
+        label: "正在生成作业单 PDF（嵌入中文字体与二维码）…",
+        errorTitle: "作业单 PDF 生成失败",
+        successToast: () => `作业单 PDF 已导出：${chosenPath}`,
+        onError: (msg) => {
+          jobSheetError.value = msg;
+        },
+      },
+      async () => {
+        const res = await generateJobSheetPdf({
+          outputPath: chosenPath,
+          projectId: activeProjectId.value,
+          taskCode: effectiveTask,
+          projectName: effectiveProject,
+          contourSummary: contourResult.value,
+          material: selectedMaterial.value,
+          equipment: selectedEquipment.value,
+          layerPlan: layerPlan.value,
+          nestingResult: nestingResult.value,
+          offsetMm: normalizedOffsetMm(),
+          toleranceMm: normalizedToleranceMm(),
+          chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+          calibrationMode: calibrationMode.value,
+          pxPerMm: pxPerMm.value,
+        });
+        lastJobSheetResult.value = res;
+        return res;
+      }
+    );
   } finally {
     generatingJobSheet.value = false;
   }
 }
 
 async function handleExportOutsourceZip(): Promise<void> {
-  if (!contourResult.value || exportingOutsourceZip.value) return;
+  if (
+    !contourResult.value ||
+    exportingOutsourceZip.value ||
+    isTaskRunning("capture:outsource-zip")
+  ) {
+    return;
+  }
   if (isSelectedEquipmentCnc.value) {
-    outsourceZipError.value = "数控铣设备仅建档案、不生成刀路，请切换至「外协-默认」或「振动刀-默认」后导出外协包。";
+    outsourceZipError.value =
+      "数控铣设备仅建档案、不生成刀路，请切换至「外协-默认」或「振动刀-默认」后导出外协包。";
     return;
   }
   outsourceZipError.value = null;
@@ -1395,25 +1481,37 @@ async function handleExportOutsourceZip(): Promise<void> {
     const chosenPath = await pickOutsourceZipPath(defaultName);
     if (!chosenPath) return;
 
-    const res = await exportOutsourcePackage({
-      outputPath: chosenPath,
-      projectId: activeProjectId.value,
-      taskCode: effectiveTask,
-      projectName: effectiveProject,
-      contourSummary: contourResult.value,
-      material: selectedMaterial.value,
-      equipment: selectedEquipment.value,
-      layerPlan: layerPlan.value,
-      nestingResult: nestingResult.value,
-      offsetMm: normalizedOffsetMm(),
-      toleranceMm: normalizedToleranceMm(),
-      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
-      calibrationMode: calibrationMode.value,
-      pxPerMm: pxPerMm.value,
-    });
-    lastOutsourceZipResult.value = res;
-  } catch (err) {
-    outsourceZipError.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:outsource-zip",
+        label: "正在打包外协包 ZIP（DXF + 作业单 PDF + 材料表）…",
+        errorTitle: "外协包导出失败",
+        successToast: (res) => `外协包已导出（含 ${res.dxf_files.length} 份 DXF 与作业单 PDF）。`,
+        onError: (msg) => {
+          outsourceZipError.value = msg;
+        },
+      },
+      async () => {
+        const res = await exportOutsourcePackage({
+          outputPath: chosenPath,
+          projectId: activeProjectId.value,
+          taskCode: effectiveTask,
+          projectName: effectiveProject,
+          contourSummary: contourResult.value,
+          material: selectedMaterial.value,
+          equipment: selectedEquipment.value,
+          layerPlan: layerPlan.value,
+          nestingResult: nestingResult.value,
+          offsetMm: normalizedOffsetMm(),
+          toleranceMm: normalizedToleranceMm(),
+          chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+          calibrationMode: calibrationMode.value,
+          pxPerMm: pxPerMm.value,
+        });
+        lastOutsourceZipResult.value = res;
+        return res;
+      }
+    );
   } finally {
     exportingOutsourceZip.value = false;
   }
@@ -1482,6 +1580,11 @@ async function runGenerateLayerPlan(options?: {
   preserveOverrides?: boolean;
   overrides?: LayerOverrideInput[];
 }): Promise<void> {
+  if (generatingLayers.value || isTaskRunning("capture:layers")) return;
+  if (isTaskLocked.value) {
+    layerError.value = "任务已定稿锁定，不能修改分层方案；如需修改请先新建版本。";
+    return;
+  }
   const res = contourResult.value;
   if (!res || res.base_contour.polyline_mm.length < 3) {
     layerError.value = "请先完成取型轮廓提取，再生成分层方案。";
@@ -1501,38 +1604,48 @@ async function runGenerateLayerPlan(options?: {
   generatingLayers.value = true;
   layerError.value = null;
   try {
-    let overrides: LayerOverrideInput[] | null = null;
-    if (options?.overrides) {
-      overrides = options.overrides;
-    } else if (options?.preserveOverrides && layerPlan.value) {
-      overrides = layerPlan.value.layers.map((l) => ({
-        layer_index: l.layer_index,
-        scale_ratio: l.scale_ratio,
-        offset_mm: l.offset_mm,
-      }));
-    }
+    await runAsyncTask(
+      {
+        key: "capture:layers",
+        label: "正在生成分层内衬方案…",
+        errorTitle: "分层方案生成失败",
+        onError: (msg) => {
+          layerError.value = msg;
+        },
+      },
+      async () => {
+        let overrides: LayerOverrideInput[] | null = null;
+        if (options?.overrides) {
+          overrides = options.overrides;
+        } else if (options?.preserveOverrides && layerPlan.value) {
+          overrides = layerPlan.value.layers.map((l) => ({
+            layer_index: l.layer_index,
+            scale_ratio: l.scale_ratio,
+            offset_mm: l.offset_mm,
+          }));
+        }
 
-    const plan = await generateLayerPlan({
-      basePolylineMm: res.base_contour.polyline_mm,
-      artifactHeightMm: hMm,
-      sheetThicknessMm: tMm,
-      defaultOffsetMm: normalizedOffsetMm(),
-      toleranceMm: normalizedToleranceMm(),
-      layerOverrides: overrides,
-    });
-    layerPlan.value = plan;
-    layerPlanBaseSignature.value = buildBaseContourSignature(res);
-    syncLayerDraftValues(plan);
-    if (
-      selectedLayerIndex.value === null ||
-      !plan.layers.some((l) => l.layer_index === selectedLayerIndex.value)
-    ) {
-      selectedLayerIndex.value = plan.layers[0]?.layer_index ?? null;
-    }
-    showLayerPreview.value = true;
-    await persistProjectNow();
-  } catch (err) {
-    layerError.value = err instanceof Error ? err.message : String(err);
+        const plan = await generateLayerPlan({
+          basePolylineMm: res.base_contour.polyline_mm,
+          artifactHeightMm: hMm,
+          sheetThicknessMm: tMm,
+          defaultOffsetMm: normalizedOffsetMm(),
+          toleranceMm: normalizedToleranceMm(),
+          layerOverrides: overrides,
+        });
+        layerPlan.value = plan;
+        layerPlanBaseSignature.value = buildBaseContourSignature(res);
+        syncLayerDraftValues(plan);
+        if (
+          selectedLayerIndex.value === null ||
+          !plan.layers.some((l) => l.layer_index === selectedLayerIndex.value)
+        ) {
+          selectedLayerIndex.value = plan.layers[0]?.layer_index ?? null;
+        }
+        showLayerPreview.value = true;
+        await persistProjectNow();
+      }
+    );
   } finally {
     generatingLayers.value = false;
   }
@@ -1584,26 +1697,9 @@ function resetLayersToDefaultOffset(): void {
 }
 
 async function handleExportDxf(): Promise<void> {
-  if (!contourResult.value || exportingDxf.value) return;
+  if (!contourResult.value || exportingDxf.value || isTaskRunning("capture:export-dxf")) return;
   cancelPendingCompute();
   exportError.value = null;
-
-  // Ensure full-resolution original image precision before exporting DXF.
-  if (
-    hasPhoto.value &&
-    isCalibrated.value &&
-    !manualControlPointsMm.value &&
-    contourResult.value.is_preview
-  ) {
-    await runContourExtraction({ preview: false, saveImmediately: true });
-  }
-
-  const res = contourResult.value;
-  const target = res?.offset_contour ?? res?.base_contour ?? null;
-  if (!res || !target || target.polyline_mm.length < 3) {
-    exportError.value = "当前暂无可导出的有效轮廓，请先完成标定与轮廓提取。";
-    return;
-  }
 
   const effectiveProject = projectName.value.trim() || "未命名取型项目";
   const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
@@ -1617,32 +1713,71 @@ async function handleExportDxf(): Promise<void> {
       return;
     }
 
-    const exported = await exportCaptureDxf({
-      outputPath: chosenPath,
-      polylineMm: target.polyline_mm,
-      projectName: effectiveProject,
-      taskCode: effectiveTask,
-      offsetMm: res.offset_mm,
-      toleranceMm: res.tolerance_mm,
-      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
-      materialName: selectedMaterial.value?.name ?? null,
-      materialStatus: selectedMaterial.value?.status ?? null,
-    });
+    const needsFullRes = Boolean(
+      hasPhoto.value &&
+        isCalibrated.value &&
+        !manualControlPointsMm.value &&
+        contourResult.value?.is_preview
+    );
 
-    lastExportResult.value = exported;
-    lastExportSignature.value = buildCurrentExportSignature();
-    copiedExportPath.value = false;
-    await nextTick();
-    exportPanelRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  } catch (err) {
-    exportError.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:export-dxf",
+        label: needsFullRes ? "正在精算原图轮廓并导出 DXF…" : "正在导出 DXF 图纸…",
+        initialProgress: needsFullRes ? 20 : null,
+        errorTitle: "DXF 导出失败",
+        successToast: () => `DXF 图纸已导出：${chosenPath}`,
+        onError: (msg) => {
+          exportError.value = msg;
+        },
+      },
+      async (ctx) => {
+        if (needsFullRes) {
+          await runContourExtraction({ preview: false, saveImmediately: true });
+          ctx.setProgress(65, "正在写入 DXF 图纸…");
+        }
+
+        const res = contourResult.value;
+        const target = res?.offset_contour ?? res?.base_contour ?? null;
+        if (!res || !target || target.polyline_mm.length < 3) {
+          throw new Error("当前暂无可导出的有效轮廓，请先完成标定与轮廓提取。");
+        }
+
+        const exported = await exportCaptureDxf({
+          outputPath: chosenPath,
+          polylineMm: target.polyline_mm,
+          projectName: effectiveProject,
+          taskCode: effectiveTask,
+          offsetMm: res.offset_mm,
+          toleranceMm: res.tolerance_mm,
+          chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+          materialName: selectedMaterial.value?.name ?? null,
+          materialStatus: selectedMaterial.value?.status ?? null,
+        });
+        if (needsFullRes) ctx.setProgress(100);
+
+        lastExportResult.value = exported;
+        lastExportSignature.value = buildCurrentExportSignature();
+        copiedExportPath.value = false;
+        await nextTick();
+        exportPanelRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        return exported;
+      }
+    );
   } finally {
     exportingDxf.value = false;
   }
 }
 
 async function handleExportLayeredDxf(): Promise<void> {
-  if (!layerPlan.value || layerPlan.value.layers.length === 0 || exportingDxf.value) return;
+  if (
+    !layerPlan.value ||
+    layerPlan.value.layers.length === 0 ||
+    exportingDxf.value ||
+    isTaskRunning("capture:export-layered-dxf")
+  ) {
+    return;
+  }
   if (layerEditTimer !== null) {
     clearTimeout(layerEditTimer);
     layerEditTimer = null;
@@ -1673,27 +1808,39 @@ async function handleExportLayeredDxf(): Promise<void> {
 
     if (!chosenPath) return;
 
-    const exported = await exportLayeredDxf({
-      outputPath: chosenPath,
-      exportMode: layerExportMode.value,
-      layers: plan.layers,
-      projectName: effectiveProject,
-      taskCode: effectiveTask,
-      artifactHeightMm: plan.artifact_height_mm,
-      sheetThicknessMm: plan.sheet_thickness_mm,
-      toleranceMm: plan.tolerance_mm,
-      chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
-      materialName: matName,
-      materialStatus: matStatus,
-      filenamePrefix: safePrefix,
-    });
+    await runAsyncTask(
+      {
+        key: "capture:export-layered-dxf",
+        label: `正在导出分层 DXF 图纸（共 ${plan.layer_count} 层）…`,
+        errorTitle: "分层 DXF 导出失败",
+        successToast: (res) => `已导出分层 DXF（${res.output_files.length} 个文件）。`,
+        onError: (msg) => {
+          exportError.value = msg;
+        },
+      },
+      async () => {
+        const exported = await exportLayeredDxf({
+          outputPath: chosenPath!,
+          exportMode: layerExportMode.value,
+          layers: plan.layers,
+          projectName: effectiveProject,
+          taskCode: effectiveTask,
+          artifactHeightMm: plan.artifact_height_mm,
+          sheetThicknessMm: plan.sheet_thickness_mm,
+          toleranceMm: plan.tolerance_mm,
+          chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+          materialName: matName,
+          materialStatus: matStatus,
+          filenamePrefix: safePrefix,
+        });
 
-    lastLayeredExportResult.value = exported;
-    copiedExportPath.value = false;
-    await nextTick();
-    exportPanelRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  } catch (err) {
-    exportError.value = err instanceof Error ? err.message : String(err);
+        lastLayeredExportResult.value = exported;
+        copiedExportPath.value = false;
+        await nextTick();
+        exportPanelRef.value?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        return exported;
+      }
+    );
   } finally {
     exportingDxf.value = false;
   }
@@ -1726,7 +1873,7 @@ async function copyLayeredExportPath(): Promise<void> {
 }
 
 function scheduleAutoSave(): void {
-  if (hydrating || activeProjectId.value === null) return;
+  if (hydrating || activeProjectId.value === null || isTaskLocked.value) return;
   if (saveTimer !== null) {
     clearTimeout(saveTimer);
   }
@@ -1782,23 +1929,40 @@ async function loadActivePhotoUrl(projectId: number, useRectified: boolean): Pro
 }
 
 async function handleGenerateBoardPdf(paperSize: "A4" | "A3"): Promise<void> {
-  if (generatingBoardPdf.value) return;
+  if (generatingBoardPdf.value || isTaskRunning("capture:board-pdf")) return;
   boardPdfError.value = null;
   generatingBoardPdf.value = true;
   try {
     const defaultName = `PackStudio_ArUco_Board_${paperSize}.pdf`;
     const chosenPath = await pickCalibrationBoardPdfPath(defaultName);
     if (!chosenPath) return;
-    const res = await generateCalibrationBoardPdf(chosenPath, paperSize);
-    lastBoardPdfResult.value = res;
-  } catch (err) {
-    boardPdfError.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:board-pdf",
+        label: `正在生成 ${paperSize} ArUco 标定板 PDF…`,
+        errorTitle: "标定板 PDF 生成失败",
+        successToast: () => `${paperSize} 标定板 PDF 已保存：${chosenPath}`,
+        onError: (msg) => {
+          boardPdfError.value = msg;
+        },
+      },
+      async () => {
+        const res = await generateCalibrationBoardPdf(chosenPath, paperSize);
+        lastBoardPdfResult.value = res;
+        return res;
+      }
+    );
   } finally {
     generatingBoardPdf.value = false;
   }
 }
 
 async function runAutoCalibrationAndExtract(): Promise<void> {
+  if (autoCalibratingBusy.value || isTaskRunning("capture:auto-calibrate")) return;
+  if (isTaskLocked.value) {
+    errorMessage.value = "任务已定稿锁定，不能重新标定；如需修改请先新建版本。";
+    return;
+  }
   if (activeProjectId.value === null || origPhotoWidthPx.value <= 0) return;
   const dxMm = normalizedMarkerDxMm();
   const dyMm = normalizedMarkerDyMm();
@@ -1809,38 +1973,51 @@ async function runAutoCalibrationAndExtract(): Promise<void> {
   calibratingMode.value = false;
 
   try {
-    const { project, calibration } = await autoCalibrateCapturePhoto({
-      projectId: activeProjectId.value,
-      boardPreset: boardPreset.value,
-      markerCenterDxMm: dxMm,
-      markerCenterDyMm: dyMm,
-    });
-    upsertProjectInList(project);
-    calibrationMode.value = "auto";
-    boardPreset.value = project.board_preset;
-    markerCenterDxMm.value = project.marker_center_dx_mm;
-    markerCenterDyMm.value = project.marker_center_dy_mm;
-    rectifiedPhotoPath.value = project.rectified_photo_path;
-    rectifiedWidthPx.value = project.rectified_width_px ?? 0;
-    rectifiedHeightPx.value = project.rectified_height_px ?? 0;
-    calibrationParams.value = parseCalibrationParams(project.calibration_params_json);
-    manualControlPointsMm.value = null;
-    clearNodeHistory();
-    resetComputeKeys();
-    contourResult.value = null;
+    await runAsyncTask(
+      {
+        key: "capture:auto-calibrate",
+        label: "正在识别 ArUco 标定板并透视校正…",
+        initialProgress: 25,
+        errorTitle: "自动标定与透视校正失败",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async (ctx) => {
+        const { project, calibration } = await autoCalibrateCapturePhoto({
+          projectId: activeProjectId.value!,
+          boardPreset: boardPreset.value,
+          markerCenterDxMm: dxMm,
+          markerCenterDyMm: dyMm,
+        });
+        ctx.setProgress(65, "正在加载校正图像并提取轮廓…");
+        upsertProjectInList(project);
+        calibrationMode.value = "auto";
+        boardPreset.value = project.board_preset;
+        markerCenterDxMm.value = project.marker_center_dx_mm;
+        markerCenterDyMm.value = project.marker_center_dy_mm;
+        rectifiedPhotoPath.value = project.rectified_photo_path;
+        rectifiedWidthPx.value = project.rectified_width_px ?? 0;
+        rectifiedHeightPx.value = project.rectified_height_px ?? 0;
+        calibrationParams.value = parseCalibrationParams(project.calibration_params_json);
+        manualControlPointsMm.value = null;
+        clearNodeHistory();
+        resetComputeKeys();
+        contourResult.value = null;
 
-    if (calibration.success && project.rectified_photo_path && project.px_per_mm) {
-      pxPerMm.value = project.px_per_mm;
-      thresholdValue.value = project.threshold_value;
-      await loadActivePhotoUrl(project.id, true);
-      await runContourExtraction({ preview: false, saveImmediately: true });
-    } else {
-      pxPerMm.value = null;
-      await loadActivePhotoUrl(project.id, false);
-    }
-    emit("db-updated");
-  } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err);
+        if (calibration.success && project.rectified_photo_path && project.px_per_mm) {
+          pxPerMm.value = project.px_per_mm;
+          thresholdValue.value = project.threshold_value;
+          await loadActivePhotoUrl(project.id, true);
+          await runContourExtraction({ preview: false, saveImmediately: true });
+        } else {
+          pxPerMm.value = null;
+          await loadActivePhotoUrl(project.id, false);
+        }
+        ctx.setProgress(100);
+        emit("db-updated");
+      }
+    );
   } finally {
     autoCalibratingBusy.value = false;
   }
@@ -1934,6 +2111,11 @@ function onMarkerSpacingCommit(): void {
 }
 
 async function runCalibrationAndExtract(): Promise<void> {
+  if (calibratingBusy.value || isTaskRunning("capture:manual-calibrate")) return;
+  if (isTaskLocked.value) {
+    errorMessage.value = "任务已定稿锁定，不能修改标定；如需修改请先新建版本。";
+    return;
+  }
   if (!p1Px.value || !p2Px.value) {
     errorMessage.value = "请先在照片上点选标定尺的两个端点。";
     return;
@@ -1948,19 +2130,33 @@ async function runCalibrationAndExtract(): Promise<void> {
   calibratingBusy.value = true;
   errorMessage.value = null;
   try {
-    const res = await calibrateCaptureScale(p1Px.value, p2Px.value, lenMm);
-    const scaleChanged = pxPerMm.value === null || Math.abs(pxPerMm.value - res.px_per_mm) > 1e-6;
-    pxPerMm.value = res.px_per_mm;
-    calibrationPixelDist.value = res.pixel_distance_px;
-    calibratingMode.value = false;
-    if (scaleChanged) {
-      manualControlPointsMm.value = null;
-      clearNodeHistory();
-      resetComputeKeys();
-    }
-    await runContourExtraction({ preview: false, saveImmediately: true });
-  } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:manual-calibrate",
+        label: "正在计算标定比例并提取轮廓…",
+        initialProgress: 30,
+        errorTitle: "手动标定与轮廓提取失败",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async (ctx) => {
+        const res = await calibrateCaptureScale(p1Px.value!, p2Px.value!, lenMm);
+        const scaleChanged =
+          pxPerMm.value === null || Math.abs(pxPerMm.value - res.px_per_mm) > 1e-6;
+        pxPerMm.value = res.px_per_mm;
+        calibrationPixelDist.value = res.pixel_distance_px;
+        calibratingMode.value = false;
+        if (scaleChanged) {
+          manualControlPointsMm.value = null;
+          clearNodeHistory();
+          resetComputeKeys();
+        }
+        ctx.setProgress(65, "正在提取轮廓并拟合样条…");
+        await runContourExtraction({ preview: false, saveImmediately: true });
+        ctx.setProgress(100);
+      }
+    );
   } finally {
     calibratingBusy.value = false;
   }
@@ -2007,32 +2203,44 @@ async function runContourExtraction(options: {
   errorMessage.value = null;
 
   try {
-    const res = await extractCaptureContour({
-      projectId: activeProjectId.value,
-      pxPerMm: scale,
-      threshold: normalizedThreshold(),
-      foregroundMode: foregroundMode.value,
-      offsetMm: normalizedOffsetMm(),
-      toleranceMm: normalizedToleranceMm(),
-      previewMaxDim: options.preview ? PREVIEW_MAX_DIM_PX : null,
-      useRectified: isUsingRectifiedPhoto.value,
-    });
+    await runAsyncTask(
+      {
+        key: "capture:contour",
+        label: options.preview ? "正在预览轮廓提取…" : "正在提取原图轮廓与样条拟合…",
+        allowConcurrent: true,
+        errorTitle: "轮廓提取失败",
+        onError: (msg) => {
+          if (mySeq === computeSeq) {
+            errorMessage.value = msg;
+          }
+        },
+      },
+      async () => {
+        const res = await extractCaptureContour({
+          projectId: activeProjectId.value!,
+          pxPerMm: scale,
+          threshold: normalizedThreshold(),
+          foregroundMode: foregroundMode.value,
+          offsetMm: normalizedOffsetMm(),
+          toleranceMm: normalizedToleranceMm(),
+          previewMaxDim: options.preview ? PREVIEW_MAX_DIM_PX : null,
+          useRectified: isUsingRectifiedPhoto.value,
+        });
 
-    if (mySeq !== computeSeq) return;
-    contourResult.value = res;
-    lastPreviewKey = key;
-    if (!options.preview || !res.is_preview) {
-      lastFullResKey = key;
-    }
+        if (mySeq !== computeSeq) return;
+        contourResult.value = res;
+        lastPreviewKey = key;
+        if (!options.preview || !res.is_preview) {
+          lastFullResKey = key;
+        }
 
-    if (options.saveImmediately) {
-      await persistProjectNow();
-    } else if (!options.preview) {
-      scheduleAutoSave();
-    }
-  } catch (err) {
-    if (mySeq !== computeSeq) return;
-    errorMessage.value = err instanceof Error ? err.message : String(err);
+        if (options.saveImmediately) {
+          await persistProjectNow();
+        } else if (!options.preview) {
+          scheduleAutoSave();
+        }
+      }
+    );
   } finally {
     if (mySeq === computeSeq) {
       extracting.value = false;
@@ -2067,35 +2275,47 @@ async function runManualContourRefit(saveImmediately = false): Promise<void> {
   errorMessage.value = null;
 
   try {
-    const resolvedMode =
-      contourResult.value?.resolved_foreground_mode ??
-      (foregroundMode.value === "light" ? "light" : "dark");
+    await runAsyncTask(
+      {
+        key: "capture:manual-refit",
+        label: "正在重新拟合手工轮廓与外扩…",
+        allowConcurrent: true,
+        errorTitle: "轮廓重拟合失败",
+        onError: (msg) => {
+          if (mySeq === computeSeq) {
+            errorMessage.value = msg;
+          }
+        },
+      },
+      async () => {
+        const resolvedMode =
+          contourResult.value?.resolved_foreground_mode ??
+          (foregroundMode.value === "light" ? "light" : "dark");
 
-    const res = await refitCaptureManualContour({
-      controlPointsMm: nodes,
-      pxPerMm: scale,
-      imageWidthPx: photoWidthPx.value,
-      imageHeightPx: photoHeightPx.value,
-      threshold: normalizedThreshold(),
-      foregroundMode: foregroundMode.value,
-      resolvedForegroundMode: resolvedMode,
-      offsetMm: normalizedOffsetMm(),
-      toleranceMm: normalizedToleranceMm(),
-    });
+        const res = await refitCaptureManualContour({
+          controlPointsMm: nodes,
+          pxPerMm: scale,
+          imageWidthPx: photoWidthPx.value,
+          imageHeightPx: photoHeightPx.value,
+          threshold: normalizedThreshold(),
+          foregroundMode: foregroundMode.value,
+          resolvedForegroundMode: resolvedMode,
+          offsetMm: normalizedOffsetMm(),
+          toleranceMm: normalizedToleranceMm(),
+        });
 
-    if (mySeq !== computeSeq) return;
-    contourResult.value = res;
-    manualControlPointsMm.value = res.base_contour.control_points_mm;
-    lastManualKey = buildManualParamKey(res.base_contour.control_points_mm);
+        if (mySeq !== computeSeq) return;
+        contourResult.value = res;
+        manualControlPointsMm.value = res.base_contour.control_points_mm;
+        lastManualKey = buildManualParamKey(res.base_contour.control_points_mm);
 
-    if (saveImmediately) {
-      await persistProjectNow();
-    } else {
-      scheduleAutoSave();
-    }
-  } catch (err) {
-    if (mySeq !== computeSeq) return;
-    errorMessage.value = err instanceof Error ? err.message : String(err);
+        if (saveImmediately) {
+          await persistProjectNow();
+        } else {
+          scheduleAutoSave();
+        }
+      }
+    );
   } finally {
     if (mySeq === computeSeq) {
       extracting.value = false;
@@ -2335,11 +2555,21 @@ async function applyOtsuThreshold(): Promise<void> {
 }
 
 function triggerFilePicker(): void {
+  if (isTaskLocked.value) {
+    errorMessage.value = "当前任务已定稿锁定，不能更换照片；请先点击顶部「新建版本以修改」。";
+    return;
+  }
   fileInputRef.value?.click();
 }
 
 async function handleSelectedFile(file: File): Promise<void> {
-  if (activeProjectId.value === null) return;
+  if (activeProjectId.value === null || photoLoading.value || isTaskRunning("capture:import-photo")) {
+    return;
+  }
+  if (isTaskLocked.value) {
+    errorMessage.value = "当前任务已定稿锁定，不能导入或更换照片；请先新建版本。";
+    return;
+  }
   const lower = file.name.toLowerCase();
   if (!lower.endsWith(".jpg") && !lower.endsWith(".jpeg") && !lower.endsWith(".png")) {
     errorMessage.value = "仅支持导入 JPG / PNG 格式的照片。";
@@ -2349,14 +2579,28 @@ async function handleSelectedFile(file: File): Promise<void> {
   photoLoading.value = true;
   errorMessage.value = null;
   try {
-    const { project } = await importCapturePhoto(activeProjectId.value, file);
-    upsertProjectInList(project);
-    await hydrateProject(project);
-    // Requirement 2: automatically detect 4 ArUco markers & rectify right after photo import.
-    await runAutoCalibrationAndExtract();
-    emit("db-updated");
-  } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err);
+    await runAsyncTask(
+      {
+        key: "capture:import-photo",
+        label: "正在导入并解析正射照片…",
+        initialProgress: 20,
+        errorTitle: "照片导入失败",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async (ctx) => {
+        const { project } = await importCapturePhoto(activeProjectId.value!, file);
+        upsertProjectInList(project);
+        ctx.setProgress(50, "正在准备自动标定与透视校正…");
+        await hydrateProject(project);
+        ctx.setProgress(70, "正在识别 ArUco 标定板并提取轮廓…");
+        // Requirement 2: automatically detect 4 ArUco markers & rectify right after photo import.
+        await runAutoCalibrationAndExtract();
+        ctx.setProgress(100);
+        emit("db-updated");
+      }
+    );
   } finally {
     photoLoading.value = false;
   }
@@ -2374,9 +2618,76 @@ function onFileInputChange(event: Event): void {
 function onCanvasDrop(event: DragEvent): void {
   event.preventDefault();
   dragOverCanvas.value = false;
+  if (isTaskLocked.value) {
+    errorMessage.value = "当前任务已定稿锁定，不能替换照片；请先新建版本。";
+    return;
+  }
   const file = event.dataTransfer?.files?.[0];
   if (file) {
     void handleSelectedFile(file);
+  }
+}
+
+async function handleCreateVersionFromCapture(): Promise<void> {
+  if (!boundTask.value || taskActionBusy.value) return;
+  taskActionBusy.value = true;
+  errorMessage.value = null;
+  taskNotice.value = null;
+  try {
+    const nextDetail = await createTaskVersion(
+      boundTask.value.id,
+      boundTask.value.assignee,
+      "在取型工作区新建可编辑版本"
+    );
+    const list = await listCaptureProjects();
+    projects.value = list;
+    const nextProj = list.find((p) => p.id === nextDetail.project.id) ?? nextDetail.project;
+    await hydrateProject(nextProj);
+    taskNotice.value = `已新建可编辑版本 v${nextDetail.task.version_no}，现在可以继续修改设计。`;
+    emit("task-version-created", nextDetail.task);
+    emit("db-updated");
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    taskActionBusy.value = false;
+  }
+}
+
+async function handleExportBoundTaskRppack(): Promise<void> {
+  if (!boundTask.value || taskActionBusy.value || isTaskRunning("rppack:export")) return;
+  errorMessage.value = null;
+  taskNotice.value = null;
+  if (!isTaskLocked.value) {
+    await handleExplicitSave();
+  }
+  const t = boundTask.value;
+  taskActionBusy.value = true;
+  try {
+    const savePath = await pickRppackSavePath(
+      `${t.task_code}_${t.artifact_name}_v${t.version_no}.rppack`
+    );
+    if (!savePath) return;
+
+    await runAsyncTask(
+      {
+        key: "rppack:export",
+        label: "正在打包导出 .rppack 项目文件（含照片、图纸与作业单）…",
+        errorTitle: ".rppack 项目文件导出失败",
+        successToast: (res) =>
+          `项目文件已导出（含 ${res.drawing_count} 份图纸、${res.has_job_sheet ? "作业单 PDF" : "无作业单"}）。`,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async () => {
+        const res = await exportTaskRppack(t.id, savePath);
+        taskNotice.value = `已导出项目文件：${res.file_path}（含 ${res.drawing_count} 份图纸、${res.has_job_sheet ? "作业单 PDF" : "无作业单"}）`;
+        emit("db-updated");
+        return res;
+      }
+    );
+  } finally {
+    taskActionBusy.value = false;
   }
 }
 
@@ -2393,7 +2704,13 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
 
   activeProjectId.value = project.id;
   projectName.value = project.name;
-  taskCode.value = defaultTaskCodeForProject(project.id);
+  taskNotice.value = null;
+  try {
+    boundTask.value = await getTaskByCaptureProject(project.id);
+  } catch {
+    boundTask.value = null;
+  }
+  taskCode.value = boundTask.value?.task_code || defaultTaskCodeForProject(project.id);
   exportError.value = null;
   lastExportResult.value = null;
   lastExportSignature.value = null;
@@ -2513,7 +2830,10 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     syncLayerDraftValues(layerPlan.value);
     selectedLayerIndex.value = layerPlan.value?.layers[0]?.layer_index ?? null;
   } else {
-    artifactHeightMm.value = 90;
+    artifactHeightMm.value =
+      boundTask.value?.height_mm && boundTask.value.height_mm > 0
+        ? boundTask.value.height_mm
+        : 90;
     const defMat = chooseDefaultMaterial(materials.value);
     selectedMaterialId.value = defMat ? defMat.id : null;
     alignThicknessWithMaterial(defMat, 30);
@@ -2604,9 +2924,12 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
   }
 
   saveState.value = "saved";
+  if (boundTask.value?.is_locked) {
+    editNodesMode.value = false;
+  }
   hydrating = false;
 
-  if (hasPhoto.value && isCalibrated.value && !contourResult.value) {
+  if (!isTaskLocked.value && hasPhoto.value && isCalibrated.value && !contourResult.value) {
     if (manualControlPointsMm.value) {
       void runManualContourRefit(true);
     } else {
@@ -2636,6 +2959,10 @@ async function handleCreateProject(): Promise<void> {
 
 async function handleDeleteProject(): Promise<void> {
   if (activeProjectId.value === null) return;
+  if (isTaskLocked.value) {
+    errorMessage.value = "已定稿锁定的任务请在「任务」页签执行管理操作。";
+    return;
+  }
   const currentId = activeProjectId.value;
   await deleteCaptureProject(currentId);
   projects.value = projects.value.filter((p) => p.id !== currentId);
@@ -2657,11 +2984,33 @@ async function initProjects(): Promise<void> {
       list = [created];
     }
     projects.value = list;
-    await hydrateProject(list[0]);
+    const preferred =
+      props.initialProjectId !== null && props.initialProjectId !== undefined
+        ? list.find((p) => p.id === props.initialProjectId)
+        : null;
+    await hydrateProject(preferred ?? list[0]);
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
   }
 }
+
+watch(
+  () => props.initialProjectId,
+  async (nextId) => {
+    if (nextId === null || nextId === undefined || nextId === activeProjectId.value) return;
+    try {
+      await Promise.all([loadMaterialsCatalog(), loadEquipmentCatalog()]);
+      const list = await listCaptureProjects();
+      projects.value = list;
+      const found = list.find((p) => p.id === nextId);
+      if (found) {
+        await hydrateProject(found);
+      }
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : String(err);
+    }
+  }
+);
 
 watch(projectName, () => {
   scheduleAutoSave();
@@ -2697,6 +3046,53 @@ onBeforeUnmount(() => {
   <div class="capture-layout">
     <!-- Left main canvas area -->
     <section class="canvas-column">
+      <!-- Bound Task Context Bar -->
+      <div v-if="boundTask" :class="['task-context-bar', { 'task-context-locked': isTaskLocked }]">
+        <div class="task-context-left">
+          <span class="task-ctx-code">{{ boundTask.task_code }}</span>
+          <span class="task-ctx-ver">v{{ boundTask.version_no }}</span>
+          <strong class="task-ctx-name">{{ boundTask.artifact_name }}</strong>
+          <span class="task-ctx-status">{{ TASK_STATUS_LABELS[boundTask.status] }}</span>
+          <span v-if="boundTask.assignee" class="task-ctx-meta">负责人：{{ boundTask.assignee }}</span>
+          <span v-if="isTaskLocked" class="task-ctx-lock">
+            🔒 已定稿锁定（只读模式，修改须新建版本）
+          </span>
+        </div>
+        <div class="task-context-actions">
+          <ActionButton
+            v-if="isTaskLocked"
+            type="button"
+            class="btn btn-primary"
+            :loading="taskActionBusy"
+            loading-text="创建中…"
+            @click="handleCreateVersionFromCapture"
+          >
+            新建版本以修改
+          </ActionButton>
+          <ActionButton
+            type="button"
+            class="btn btn-subtle"
+            task-key="rppack:export"
+            :disabled="taskActionBusy"
+            loading-text="导出中…"
+            @click="handleExportBoundTaskRppack"
+          >
+            导出 .rppack
+          </ActionButton>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            @click="emit('back-to-task', boundTask.id)"
+          >
+            返回任务详情
+          </button>
+        </div>
+      </div>
+
+      <div v-if="taskNotice" class="task-notice-bar">
+        {{ taskNotice }}
+      </div>
+
       <!-- Project & Canvas Toolbar -->
       <div class="toolbar">
         <div class="toolbar-group">
@@ -2717,6 +3113,7 @@ onBeforeUnmount(() => {
             class="project-name-input"
             placeholder="项目名称"
             aria-label="项目名称"
+            :disabled="isTaskLocked"
             @blur="persistProjectNow"
           />
 
@@ -2726,13 +3123,13 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-subtle"
-            :disabled="saveState === 'saving' || extracting"
+            :disabled="isTaskLocked || saveState === 'saving' || extracting"
             @click="handleExplicitSave"
           >
-            保存
+            {{ isTaskLocked ? "已锁定" : "保存" }}
           </button>
           <button
-            v-if="projects.length > 1"
+            v-if="projects.length > 1 && !boundTask"
             type="button"
             class="btn btn-subtle btn-danger-text"
             title="删除当前项目"
@@ -2769,19 +3166,23 @@ onBeforeUnmount(() => {
             class="hidden-input"
             @change="onFileInputChange"
           />
-          <button
+          <ActionButton
             type="button"
             class="btn btn-primary"
-            :disabled="photoLoading"
+            :loading="photoLoading"
+            :disabled="isTaskLocked"
+            loading-text="导入中…"
             @click="triggerFilePicker"
           >
             {{ hasPhoto ? "更换照片" : "导入照片 (JPG/PNG)" }}
-          </button>
+          </ActionButton>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-accent-outline"
+            :loading="exportingDxf"
             :disabled="layerPlan ? !canExportLayeredDxf : !canExportDxf"
+            loading-text="导出中…"
             :title="
               layerPlan
                 ? '导出当前分层方案 DXF（毫米单位）'
@@ -2790,13 +3191,11 @@ onBeforeUnmount(() => {
             @click="layerPlan ? handleExportLayeredDxf() : handleExportDxf()"
           >
             {{
-              exportingDxf
-                ? "导出中…"
-                : layerPlan
-                  ? `导出分层 DXF (${layerPlan.layer_count}层)`
-                  : "导出 DXF"
+              layerPlan
+                ? `导出分层 DXF (${layerPlan.layer_count}层)`
+                : "导出 DXF"
             }}
-          </button>
+          </ActionButton>
 
           <div v-if="hasPhoto" class="zoom-controls">
             <button type="button" class="btn btn-icon" title="缩小" @click="zoomByFactor(1 / 1.25)">
@@ -3284,22 +3683,24 @@ onBeforeUnmount(() => {
         <div class="board-pdf-box">
           <div class="board-pdf-title">可打印 ArUco 标定板 PDF（DICT_4X4_50 · ID 0/1/2/3）</div>
           <div class="btn-row">
-            <button
+            <ActionButton
               type="button"
               class="btn btn-subtle"
-              :disabled="generatingBoardPdf"
+              :loading="generatingBoardPdf"
+              loading-text="生成中…"
               @click="handleGenerateBoardPdf('A4')"
             >
               生成 A4 标定板
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               class="btn btn-subtle"
-              :disabled="generatingBoardPdf"
+              :loading="generatingBoardPdf"
+              loading-text="生成中…"
               @click="handleGenerateBoardPdf('A3')"
             >
               生成 A3 标定板
-            </button>
+            </ActionButton>
           </div>
           <p v-if="boardPdfError" class="hint-line text-err">PDF 生成失败：{{ boardPdfError }}</p>
           <div v-else-if="lastBoardPdfResult" class="board-pdf-saved">
@@ -3401,14 +3802,16 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-full btn-accent-outline"
-            :disabled="origPhotoWidthPx <= 0 || autoCalibratingBusy"
+            :loading="autoCalibratingBusy"
+            :disabled="origPhotoWidthPx <= 0"
+            loading-text="正在识别并正射校正…"
             @click="runAutoCalibrationAndExtract"
           >
-            {{ autoCalibratingBusy ? "正在识别并正射校正…" : "自动检测四角并透视校正" }}
-          </button>
+            自动检测四角并透视校正
+          </ActionButton>
 
           <!-- Photo Quality Alert / Failure Box -->
           <div
@@ -3569,14 +3972,16 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-full btn-accent-outline"
-            :disabled="!p1Px || !p2Px || calibratingBusy || calibrationLengthMm <= 0"
+            :loading="calibratingBusy"
+            :disabled="!p1Px || !p2Px || calibrationLengthMm <= 0"
+            loading-text="计算中…"
             @click="runCalibrationAndExtract"
           >
-            {{ calibratingBusy ? "计算中…" : "计算换算比例并提取轮廓" }}
-          </button>
+            计算换算比例并提取轮廓
+          </ActionButton>
 
           <div class="kv-grid">
             <div class="kv-item">
@@ -4043,14 +4448,16 @@ onBeforeUnmount(() => {
         </p>
 
         <div class="btn-row">
-          <button
+          <ActionButton
             type="button"
             class="btn btn-primary btn-grow"
+            :loading="generatingLayers"
             :disabled="!canGenerateLayers"
+            loading-text="正在生成分层…"
             @click="runGenerateLayerPlan({ preserveOverrides: false })"
           >
-            {{ generatingLayers ? "正在生成分层…" : layerPlan ? "重新生成分层方案" : "生成分层方案" }}
-          </button>
+            {{ layerPlan ? "重新生成分层方案" : "生成分层方案" }}
+          </ActionButton>
           <button
             v-if="layerPlan"
             type="button"
@@ -4352,20 +4759,20 @@ onBeforeUnmount(() => {
           </span>
         </label>
 
-        <button
+        <ActionButton
           type="button"
           class="btn btn-full btn-primary"
+          :loading="nestingBusy"
           :disabled="!canRunNesting"
+          loading-text="正在排版并执行轮廓碰撞校验…"
           @click="runNestingLayout"
         >
           {{
-            nestingBusy
-              ? "正在排版并执行轮廓碰撞校验…"
-              : nestingResult
-                ? "重新排版与碰撞校验"
-                : "执行整板排版（包围盒 + 轮廓碰撞校验）"
+            nestingResult
+              ? "重新排版与碰撞校验"
+              : "执行整板排版（包围盒 + 轮廓碰撞校验）"
           }}
-        </button>
+        </ActionButton>
 
         <div v-if="nestingError" class="alert-err">
           排版失败：{{ nestingError }}
@@ -4520,21 +4927,20 @@ onBeforeUnmount(() => {
             </svg>
           </div>
 
-          <button
+          <ActionButton
             v-if="nestingResult.sheets.length > 0 && !isSelectedEquipmentCnc"
             type="button"
             class="btn btn-full btn-subtle"
-            :disabled="exportingNestedDxf"
+            :loading="exportingNestedDxf"
+            loading-text="正在导出排版 DXF…"
             @click="handleExportNestedDxf"
           >
             {{
-              exportingNestedDxf
-                ? "正在导出排版 DXF…"
-                : nestingResult.sheet_count > 1
-                  ? `导出整板排版 DXF（${nestingResult.sheet_count} 张板材）…`
-                  : "导出整板排版 DXF…"
+              nestingResult.sheet_count > 1
+                ? `导出整板排版 DXF（${nestingResult.sheet_count} 张板材）…`
+                : "导出整板排版 DXF…"
             }}
-          </button>
+          </ActionButton>
 
           <div v-if="lastNestedDxfResult" class="board-pdf-saved">
             <div>已导出排版 DXF（{{ lastNestedDxfResult.sheet_count }} 张板）</div>
@@ -4613,29 +5019,31 @@ onBeforeUnmount(() => {
             }}
           </p>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-full btn-primary"
+            :loading="exportingDxf"
             :disabled="!canExportLayeredDxf"
+            loading-text="正在导出分层 DXF…"
             @click="handleExportLayeredDxf"
           >
             {{
-              exportingDxf
-                ? "正在导出分层 DXF…"
-                : layerExportMode === "multi_layer"
-                  ? `导出分层 DXF（一文件 ${layerPlan.layer_count} 图层）…`
-                  : `导出分层 DXF（${layerPlan.layer_count} 个独立文件）…`
+              layerExportMode === "multi_layer"
+                ? `导出分层 DXF（一文件 ${layerPlan.layer_count} 图层）…`
+                : `导出分层 DXF（${layerPlan.layer_count} 个独立文件）…`
             }}
-          </button>
+          </ActionButton>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-full btn-subtle"
+            :loading="exportingDxf"
             :disabled="!canExportDxf"
+            loading-text="正在导出 DXF…"
             @click="handleExportDxf"
           >
             仅导出单层取型轮廓 DXF…
-          </button>
+          </ActionButton>
         </template>
 
         <template v-else>
@@ -4647,14 +5055,16 @@ onBeforeUnmount(() => {
             }}
           </p>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-full btn-primary"
+            :loading="exportingDxf"
             :disabled="!canExportDxf"
+            loading-text="正在生成 DXF…"
             @click="handleExportDxf"
           >
-            {{ exportingDxf ? "正在生成 DXF…" : "导出 DXF 文件…" }}
-          </button>
+            导出 DXF 文件…
+          </ActionButton>
         </template>
 
         <div v-if="exportError" class="alert-err">
@@ -4824,29 +5234,31 @@ onBeforeUnmount(() => {
             作业单 PDF（一页 A4）：含样品照片、轮廓图与关键尺寸、材料表、分层表、间隙参数、设备档案名、试装验收勾选栏与任务二维码。
           </p>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-full btn-accent-outline"
+            :loading="generatingJobSheet"
             :disabled="!canGenerateJobSheet"
+            loading-text="正在生成作业单 PDF…"
             @click="handleGenerateJobSheetPdf"
           >
-            {{ generatingJobSheet ? "正在生成作业单 PDF…" : "导出作业单 PDF（一页一任务）…" }}
-          </button>
+            导出作业单 PDF（一页一任务）…
+          </ActionButton>
 
-          <button
+          <ActionButton
             type="button"
             class="btn btn-full btn-primary"
+            :loading="exportingOutsourceZip"
             :disabled="!canExportOutsourceZip"
+            loading-text="正在打包外协 ZIP…"
             @click="handleExportOutsourceZip"
           >
             {{
-              exportingOutsourceZip
-                ? "正在打包外协 ZIP…"
-                : isSelectedEquipmentCnc
-                  ? "数控铣仅建档案（不导出外协刀路包）"
-                  : "导出外协包 ZIP（DXF + 作业单 PDF + 材料表）…"
+              isSelectedEquipmentCnc
+                ? "数控铣仅建档案（不导出外协刀路包）"
+                : "导出外协包 ZIP（DXF + 作业单 PDF + 材料表）…"
             }}
-          </button>
+          </ActionButton>
 
           <div v-if="jobSheetError" class="alert-err">
             作业单 PDF 生成失败：{{ jobSheetError }}
@@ -6355,5 +6767,83 @@ onBeforeUnmount(() => {
 
 .zip-entry-item {
   word-break: break-all;
+}
+
+.task-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.task-context-locked {
+  background: #fffbeb;
+  border-bottom-color: #fde68a;
+}
+
+.task-context-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.task-ctx-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.task-ctx-ver {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.task-ctx-name {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.task-ctx-status {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #075985;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.task-ctx-meta {
+  color: var(--text-secondary);
+}
+
+.task-ctx-lock {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-weight: 600;
+}
+
+.task-context-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.task-notice-bar {
+  padding: 6px 14px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-bottom: 1px solid rgba(31, 122, 76, 0.2);
+  font-size: 12px;
 }
 </style>

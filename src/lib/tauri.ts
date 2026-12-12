@@ -955,3 +955,259 @@ export async function exportLayeredDxf(params: {
     filenamePrefix: params.filenamePrefix ?? null,
   });
 }
+
+// ============================================================================
+// Task Management, Trial Fitting Records, Versioning, Audit Trail & .rppack
+// ============================================================================
+
+export type TaskStatus = "draft" | "designing" | "trial_pending" | "finalized" | "packed";
+export type PackagingLevel = "grade_1" | "grade_2" | "grade_3" | "custom";
+export type TrialFitRating =
+  | "too_tight"
+  | "slightly_tight"
+  | "good"
+  | "slightly_loose"
+  | "too_loose";
+
+export interface PackagingTask {
+  id: number;
+  task_uid: string;
+  task_group_uid: string;
+  version_no: number;
+  parent_task_id: number | null;
+  artifact_name: string;
+  task_code: string;
+  artifact_type: string;
+  length_mm: number | null;
+  width_mm: number | null;
+  height_mm: number | null;
+  weight_g: number | null;
+  packaging_level: PackagingLevel;
+  status: TaskStatus;
+  assignee: string;
+  notes: string;
+  capture_project_id: number;
+  material_id: number | null;
+  equipment_id: number | null;
+  is_locked: boolean;
+  finalized_at: string | null;
+  finalized_by: string;
+  finalized_material_name: string;
+  finalized_material_status: string;
+  finalize_forced: boolean;
+  finalize_override_reason: string;
+  created_at: string;
+  updated_at: string;
+  has_photo: boolean;
+  has_contour: boolean;
+  has_layer_plan: boolean;
+  has_nesting: boolean;
+  trial_count: number;
+  material_name: string | null;
+  material_status: MaterialStatus | null;
+  equipment_name: string | null;
+}
+
+export interface TaskInput {
+  artifact_name: string;
+  task_code: string;
+  artifact_type: string;
+  length_mm: number | null;
+  width_mm: number | null;
+  height_mm: number | null;
+  weight_g: number | null;
+  packaging_level: PackagingLevel;
+  status: TaskStatus;
+  assignee: string;
+  notes: string;
+  material_id: number | null;
+  equipment_id: number | null;
+}
+
+export interface TrialFittingRecord {
+  id: number;
+  task_id: number;
+  recorded_at: string;
+  fit_rating: TrialFitRating;
+  gap_adjustment_mm: number;
+  notes: string;
+  operator: string;
+  photo_path: string | null;
+  photo_filename: string | null;
+  created_at: string;
+}
+
+export interface TrialFittingInput {
+  task_id: number;
+  fit_rating: TrialFitRating;
+  gap_adjustment_mm: number;
+  notes: string;
+  operator: string;
+}
+
+export interface TaskAuditLog {
+  id: number;
+  task_id: number;
+  action: string;
+  actor: string;
+  material_name: string;
+  material_status: string;
+  reason: string;
+  details_json: string | null;
+  created_at: string;
+}
+
+export interface FinalizeTaskInput {
+  task_id: number;
+  actor: string;
+  force_unfinalized: boolean;
+  override_reason: string;
+}
+
+export interface TaskDetail {
+  task: PackagingTask;
+  project: CaptureProject;
+  material: MaterialProfile | null;
+  equipment: EquipmentProfile | null;
+  trial_fittings: TrialFittingRecord[];
+  audit_logs: TaskAuditLog[];
+  versions: PackagingTask[];
+}
+
+export interface RppackExportResult {
+  file_path: string;
+  unit: "mm";
+  file_size_bytes: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  exported_at: string;
+  has_original_photo: boolean;
+  has_rectified_photo: boolean;
+  drawing_count: number;
+  drawings: string[];
+  has_job_sheet: boolean;
+  job_sheet_pdf: string | null;
+  trial_count: number;
+  audit_log_count: number;
+  archive_entries: string[];
+}
+
+export interface RppackImportResult {
+  detail: TaskDetail;
+  source_filename: string;
+  material_created: boolean;
+  equipment_created: boolean;
+  uid_reassigned: boolean;
+  drawing_count: number;
+  has_job_sheet: boolean;
+}
+
+export async function listTasks(): Promise<PackagingTask[]> {
+  return invoke<PackagingTask[]>("list_tasks");
+}
+
+export async function getTaskDetail(taskId: number): Promise<TaskDetail> {
+  return invoke<TaskDetail>("get_task_detail", { taskId });
+}
+
+export async function getTaskByCaptureProject(
+  projectId: number
+): Promise<PackagingTask | null> {
+  return invoke<PackagingTask | null>("get_task_by_capture_project", { projectId });
+}
+
+export async function createTask(input: TaskInput): Promise<TaskDetail> {
+  return invoke<TaskDetail>("create_task", { input });
+}
+
+export async function updateTask(id: number, input: TaskInput): Promise<TaskDetail> {
+  return invoke<TaskDetail>("update_task", { id, input });
+}
+
+export async function deleteTask(taskId: number): Promise<void> {
+  return invoke<void>("delete_task", { taskId });
+}
+
+export async function finalizeTask(input: FinalizeTaskInput): Promise<TaskDetail> {
+  return invoke<TaskDetail>("finalize_task", { input });
+}
+
+export async function markTaskPacked(taskId: number, actor: string): Promise<TaskDetail> {
+  return invoke<TaskDetail>("mark_task_packed", { taskId, actor });
+}
+
+export async function createTaskVersion(
+  sourceTaskId: number,
+  actor: string,
+  versionNote: string
+): Promise<TaskDetail> {
+  return invoke<TaskDetail>("create_task_version", {
+    sourceTaskId,
+    actor,
+    versionNote,
+  });
+}
+
+export async function createTrialFitting(
+  input: TrialFittingInput
+): Promise<TrialFittingRecord> {
+  return invoke<TrialFittingRecord>("create_trial_fitting", { input });
+}
+
+export async function uploadTrialFittingPhoto(
+  trialId: number,
+  file: File
+): Promise<TrialFittingRecord> {
+  const bytes = await file.arrayBuffer();
+  return invoke<TrialFittingRecord>("upload_trial_fitting_photo", bytes, {
+    headers: {
+      "x-trial-id": String(trialId),
+      "x-photo-filename": encodeURIComponent(file.name),
+    },
+  });
+}
+
+export async function readTrialFittingPhotoObjectUrl(
+  trialId: number,
+  filename?: string | null
+): Promise<string> {
+  const buffer = await invoke<ArrayBuffer>("read_trial_fitting_photo_bytes", {
+    trialId,
+  });
+  const lower = (filename ?? "").toLowerCase();
+  const mime =
+    lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "image/jpeg" : "image/png";
+  const blob = new Blob([buffer], { type: mime });
+  return URL.createObjectURL(blob);
+}
+
+export async function deleteTrialFitting(trialId: number): Promise<void> {
+  return invoke<void>("delete_trial_fitting", { trialId });
+}
+
+export async function applyTrialGapAdjustment(
+  taskId: number,
+  trialId: number
+): Promise<TaskDetail> {
+  return invoke<TaskDetail>("apply_trial_gap_adjustment", { taskId, trialId });
+}
+
+export async function pickRppackSavePath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_rppack_save_path", { defaultFilename });
+}
+
+export async function pickRppackOpenPath(): Promise<string | null> {
+  return invoke<string | null>("pick_rppack_open_path");
+}
+
+export async function exportTaskRppack(
+  taskId: number,
+  outputPath: string
+): Promise<RppackExportResult> {
+  return invoke<RppackExportResult>("export_task_rppack", { taskId, outputPath });
+}
+
+export async function importTaskRppack(rppackPath: string): Promise<RppackImportResult> {
+  return invoke<RppackImportResult>("import_task_rppack", { rppackPath });
+}

@@ -4,7 +4,7 @@ use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarVersionInfo {
@@ -146,21 +146,39 @@ impl RunningSidecar {
     }
 }
 
-pub struct SidecarManager {
+struct SidecarManagerInner {
     sidecar_dir: PathBuf,
     process: Mutex<Option<RunningSidecar>>,
+}
+
+impl Drop for SidecarManagerInner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.process.lock() {
+            if let Some(mut proc) = guard.take() {
+                proc.shutdown();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SidecarManager {
+    inner: Arc<SidecarManagerInner>,
 }
 
 impl SidecarManager {
     pub fn new(sidecar_dir: PathBuf) -> Self {
         Self {
-            sidecar_dir,
-            process: Mutex::new(None),
+            inner: Arc::new(SidecarManagerInner {
+                sidecar_dir,
+                process: Mutex::new(None),
+            }),
         }
     }
 
     pub fn start(&self) -> Result<(), String> {
         let mut guard = self
+            .inner
             .process
             .lock()
             .map_err(|_| "sidecar mutex poisoned".to_string())?;
@@ -169,12 +187,13 @@ impl SidecarManager {
                 return Ok(());
             }
         }
-        *guard = Some(RunningSidecar::spawn(&self.sidecar_dir)?);
+        *guard = Some(RunningSidecar::spawn(&self.inner.sidecar_dir)?);
         Ok(())
     }
 
     pub fn call(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
         let mut guard = self
+            .inner
             .process
             .lock()
             .map_err(|_| "sidecar mutex poisoned".to_string())?;
@@ -185,7 +204,7 @@ impl SidecarManager {
         };
 
         if needs_spawn {
-            *guard = Some(RunningSidecar::spawn(&self.sidecar_dir)?);
+            *guard = Some(RunningSidecar::spawn(&self.inner.sidecar_dir)?);
         }
 
         let proc = guard
@@ -541,18 +560,51 @@ impl SidecarManager {
         self.call("export_outsource_package", Some(payload))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_rppack(
+        &self,
+        output_path: &str,
+        task: &Value,
+        design_params: &Value,
+        material: Option<&Value>,
+        equipment: Option<&Value>,
+        trial_fittings: &Value,
+        audit_logs: &Value,
+        original_photo_path: Option<&str>,
+        rectified_photo_path: Option<&str>,
+        chord_tolerance_mm: Option<f64>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "output_path": output_path,
+            "task": task,
+            "design_params": design_params,
+            "material": material,
+            "equipment": equipment,
+            "trial_fittings": trial_fittings,
+            "audit_logs": audit_logs,
+            "original_photo_path": original_photo_path,
+            "rectified_photo_path": rectified_photo_path,
+        });
+        if let (Some(obj), Some(ct)) = (payload.as_object_mut(), chord_tolerance_mm) {
+            obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+        }
+        self.call("export_rppack", Some(payload))
+    }
+
+    pub fn unpack_rppack(&self, rppack_path: &str, extract_dir: &str) -> Result<Value, String> {
+        let payload = json!({
+            "rppack_path": rppack_path,
+            "extract_dir": extract_dir,
+        });
+        self.call("unpack_rppack", Some(payload))
+    }
+
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.process.lock() {
+        if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {
                 proc.shutdown();
             }
         }
-    }
-}
-
-impl Drop for SidecarManager {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 

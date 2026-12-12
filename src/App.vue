@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { onMounted, ref } from "vue";
+import ActionButton from "./components/ActionButton.vue";
 import CaptureWorkspace from "./components/CaptureWorkspace.vue";
 import EquipmentWorkspace from "./components/EquipmentWorkspace.vue";
+import GlobalFeedbackOverlay from "./components/GlobalFeedbackOverlay.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
+import TasksWorkspace from "./components/TasksWorkspace.vue";
 import {
   fetchDatabaseStatus,
   fetchSidecarVersion,
   type DatabaseStatus,
+  type PackagingTask,
   type SidecarVersionInfo,
 } from "./lib/tauri";
 
@@ -46,10 +50,25 @@ const tabs: TabItem[] = [
   },
 ];
 
-const activeTab = ref<TabKey>("capture");
-const currentTab = computed<TabItem>(
-  () => tabs.find((item) => item.key === activeTab.value) ?? tabs[0]
-);
+const activeTab = ref<TabKey>("tasks");
+const selectedTaskId = ref<number | null>(null);
+const activeCaptureProjectId = ref<number | null>(null);
+
+function handleOpenTaskDesign(task: PackagingTask): void {
+  selectedTaskId.value = task.id;
+  activeCaptureProjectId.value = task.capture_project_id;
+  activeTab.value = "capture";
+}
+
+function handleBackToTask(taskId: number): void {
+  selectedTaskId.value = taskId;
+  activeTab.value = "tasks";
+}
+
+function handleTaskVersionCreated(newTask: PackagingTask): void {
+  selectedTaskId.value = newTask.id;
+  activeCaptureProjectId.value = newTask.capture_project_id;
+}
 
 const sidecarLoading = ref<boolean>(false);
 const sidecarInfo = ref<SidecarVersionInfo | null>(null);
@@ -133,27 +152,34 @@ onMounted(() => {
         >
           侧车未连接
         </span>
-        <button
+        <ActionButton
           type="button"
           class="refresh-btn"
-          :disabled="sidecarLoading"
+          :loading="sidecarLoading"
+          loading-text="检测中…"
           @click="loadSidecarVersion"
         >
           检测侧车
-        </button>
+        </ActionButton>
       </div>
     </header>
 
     <main
-      class="workspace"
-      :class="{
-        'workspace-capture':
-          activeTab === 'capture' || activeTab === 'materials' || activeTab === 'equipment',
-      }"
+      class="workspace workspace-capture"
       role="tabpanel"
     >
+      <TasksWorkspace
+        v-if="activeTab === 'tasks'"
+        :selected-task-id="selectedTaskId"
+        @select-task="(id) => (selectedTaskId = id)"
+        @open-task-design="handleOpenTaskDesign"
+        @db-updated="loadDatabaseStatus"
+      />
       <CaptureWorkspace
-        v-if="activeTab === 'capture'"
+        v-else-if="activeTab === 'capture'"
+        :initial-project-id="activeCaptureProjectId"
+        @back-to-task="handleBackToTask"
+        @task-version-created="handleTaskVersionCreated"
         @db-updated="loadDatabaseStatus"
       />
       <MaterialsWorkspace
@@ -164,15 +190,6 @@ onMounted(() => {
         v-else-if="activeTab === 'equipment'"
         @db-updated="loadDatabaseStatus"
       />
-      <section v-else class="empty-card">
-        <div class="empty-tag">{{ currentTab.label }}</div>
-        <h2 class="empty-title">{{ currentTab.emptyTitle }}</h2>
-        <p class="empty-desc">{{ currentTab.emptyDescription }}</p>
-
-        <div v-if="sidecarError" class="error-banner">
-          Python 侧车调用失败：{{ sidecarError }}
-        </div>
-      </section>
     </main>
 
     <footer class="statusbar">
@@ -198,6 +215,8 @@ onMounted(() => {
         <span v-else>初始化中…</span>
       </div>
     </footer>
+
+    <GlobalFeedbackOverlay />
   </div>
 </template>
 
