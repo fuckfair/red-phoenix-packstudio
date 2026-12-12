@@ -7,6 +7,7 @@ millimetres (mm). Pixel-to-mm conversion is explicitly maintained via
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import platform
@@ -41,6 +42,7 @@ from .nesting import (
     nest_layers_on_sheets,
 )
 from .outsource_pack import export_outsource_package
+from .project_package import export_rppack, unpack_rppack
 
 
 def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
@@ -323,8 +325,64 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
+        if method == "export_rppack":
+            params = _require_params(request)
+            raw_exp_at = params.get("exported_at")
+            exp_at = str(raw_exp_at) if raw_exp_at is not None else None
+            result = export_rppack(
+                output_path=str(params["output_path"]),
+                task=params["task"],
+                design_params=params["design_params"],
+                material=params.get("material"),
+                equipment=params.get("equipment"),
+                trial_fittings=params.get("trial_fittings") or [],
+                audit_logs=params.get("audit_logs") or [],
+                original_photo_path=params.get("original_photo_path"),
+                rectified_photo_path=params.get("rectified_photo_path"),
+                chord_tolerance_mm=float(
+                    params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
+                ),
+                exported_at=exp_at,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "unpack_rppack":
+            params = _require_params(request)
+            result = unpack_rppack(
+                rppack_path=str(params["rppack_path"]),
+                extract_dir=str(params["extract_dir"]),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+    except PermissionError as exc:
+        target = getattr(exc, "filename", None)
+        detail = f"（{target}）" if target else ""
+        return (
+            _error_response(
+                req_id,
+                "PERMISSION_DENIED",
+                f"目标路径无写入或访问权限{detail}，请更换有权限的目录后重试。",
+            ),
+            False,
+        )
     except FileNotFoundError as exc:
         return (_error_response(req_id, "FILE_NOT_FOUND", str(exc)), False)
+    except OSError as exc:
+        target = getattr(exc, "filename", None)
+        detail = f"（{target}）" if target else ""
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            msg = f"目标路径无写入或访问权限{detail}，请更换有权限的目录后重试。"
+            code = "PERMISSION_DENIED"
+        elif exc.errno == errno.EROFS:
+            msg = f"目标位置为只读文件系统{detail}，无法写入文件，请更换保存目录。"
+            code = "PERMISSION_DENIED"
+        elif exc.errno == errno.ENOSPC:
+            msg = f"目标磁盘空间不足{detail}，请清理空间或更换保存位置。"
+            code = "IO_ERROR"
+        else:
+            msg = f"文件读写失败{detail}：{exc.strerror or exc}"
+            code = "IO_ERROR"
+        return (_error_response(req_id, code, msg), False)
     except (KeyError, TypeError, ValueError) as exc:
         return (_error_response(req_id, "INVALID_PARAMS", str(exc)), False)
     except Exception as exc:  # pragma: no cover - defensive fallback

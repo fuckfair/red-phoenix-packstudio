@@ -72,12 +72,16 @@ red-phoenix-packstudio/
 │   ├── style.css                     # 基础样式（无第三方 CSS 框架）
 │   ├── env.d.ts                      # Vite 类型声明
 │   ├── components/
+│   │   ├── ActionButton.vue          # 统一带加载动画与防重复点击按钮组件
+│   │   ├── GlobalFeedbackOverlay.vue # 全局非阻塞耗时进度提示（超过约 1s 自动浮现，支持百分比/不定进度）与中文错误/成功 Toast
 │   │   ├── ResizableRightPane.vue    # 统一右侧可调宽（320–720px）/可收起持久化侧栏容器（双击恢复默认宽度）
-│   │   ├── CaptureWorkspace.vue      # 取型工作区：ArUco 标定、轮廓提取、分层内衬、整板排版、DXF/作业单 PDF/外协包 ZIP 导出
+│   │   ├── TasksWorkspace.vue        # 任务页签：任务增删改查、设计绑定、试装记录、未定版材料定稿校验与留痕、版本管理与 .rppack 导出导入
+│   │   ├── CaptureWorkspace.vue      # 取型工作区：绑定任务上下文与锁定只读态、ArUco 标定、轮廓提取、分层内衬、整板排版与导出
 │   │   ├── MaterialsWorkspace.vue    # 材料库页签：材料档案增删改、板厚规格（mm）、检测报告及定版状态管理
 │   │   └── EquipmentWorkspace.vue    # 设备库页签：振动刀/数控铣/激光/外协设备档案增删改（台面/切厚/刀宽 mm、输出格式与工艺约束）
 │   └── lib/
-│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 项目/材料/设备、标定、轮廓、分层、排版、作业单与外协包接口）
+│       ├── asyncTask.ts              # 统一异步加载状态管理、防连点去重、超 1s 进度反馈与中文错误格式化工具
+│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 任务/试装/留痕/项目/材料/设备、标定、轮廓、分层、排版与 .rppack 接口）
 ├── src-tauri/                        # Tauri 2 Rust 桌面壳
 │   ├── Cargo.toml                    # Rust 精确锁定依赖
 │   ├── Cargo.lock                    # Cargo 锁文件
@@ -93,11 +97,13 @@ red-phoenix-packstudio/
 │   │   ├── 0004_display_toggles.sql  # 画布图层显示开关持久化字段
 │   │   ├── 0005_aruco_calibration.sql # ArUco 自动标定方式、标记中心距（mm）与透视校正参数持久化字段
 │   │   ├── 0006_materials_and_layers.sql # 材料库表（内置 EPE-DEFAULT 未定版占位档案）与分层方案持久化字段
-│   │   └── 0007_equipment_and_nesting.sql # 设备档案表（内置振动刀-默认、外协-默认）与排版持久化字段
+│   │   ├── 0007_equipment_and_nesting.sql # 设备档案表（内置振动刀-默认、外协-默认）与排版持久化字段
+│   │   └── 0008_tasks_and_trial_fittings.sql # 包装任务表、试装记录表、版本链与定稿审计留痕表
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
-│       ├── lib.rs                    # Tauri 初始化、取型/材料库/设备库/分层/排版/作业单/外协包/DXF 命令注册与退出清理
-│       ├── db.rs                     # SQLite 建库、顺序事务迁移、取型项目/材料/设备 CRUD 与单元测试
+│       ├── lib.rs                    # Tauri 初始化、任务/试装/定稿/版本/.rppack 及取型/材料/设备/DXF 命令注册与集成测试
+│       ├── db.rs                     # SQLite 建库、顺序事务迁移、取型项目/材料/设备 CRUD、锁定守卫与单元测试
+│       ├── tasks_db.rs               # 任务 CRUD、试装记录、未定版材料定稿校验与留痕、版本复制及 .rppack 数据库导入
 │       └── sidecar.rs                # Python 侧车进程生命周期管理与 stdio JSON-RPC
 └── sidecar/                          # Python 几何计算侧车进程
     ├── .python-version               # 锁定 Python 3.13.17
@@ -114,15 +120,17 @@ red-phoenix-packstudio/
     │   ├── pdf_fonts.py              # TrueType 中文字体子集嵌入与 /ToUnicode CMap 生成（作业单与标定板 PDF 共用）
     │   ├── job_sheet.py              # 一页一任务 A4 作业单 PDF 生成（含样品照片、矢量轮廓、材料表、分层表、验收勾选与二维码）
     │   ├── outsource_pack.py         # 外协包 ZIP 打包（分层/排版 DXF + 作业单 PDF + 材料表 CSV/JSON + 清单说明）
+    │   ├── project_package.py        # 本地单文件项目包 .rppack（ZIP 容器，含 manifest.json、照片、轮廓参数、图纸、作业单与 SHA-256 校验）
     │   ├── dxf_export.py             # ezdxf 毫米 DXF 导出（0.1mm 弦高抽稀、单层/一层一文件/一文件多图层、层号与材料未定版标记）
-    │   └── server.py                 # stdio JSON-Lines 服务（含标定、轮廓、分层、排版、作业单、外协包与 DXF 导出方法）
+    │   └── server.py                 # stdio JSON-Lines 服务（含标定、轮廓、分层、排版、作业单、外协包、.rppack 与 DXF 导出方法）
     └── tests/
         ├── test_server.py            # 侧车协议单元测试
         ├── test_calibration.py       # A4/A3 标定板 PDF、透视校正精度（≤2mm）与拍摄质量检查单元测试
         ├── test_contour.py           # 标定、轮廓精度、+5mm 外扩与样条误差单元测试
         ├── test_dxf_export.py        # DXF 图层、毫米单位、方向一致性与尺寸精度单元测试
         ├── test_layers.py            # 分层算层、逐层改间隙/缩放、两种分层 DXF 导出、材料未定版标记与 0.1mm 抽稀单元测试
-        └── test_workshop.py          # 整板排版不重叠/自动分板、激光+EPE警告、QR解码、作业单 PDF 信息完整度与外协包 ZIP 单元测试
+        ├── test_workshop.py          # 整板排版不重叠/自动分板、激光+EPE警告、QR解码、作业单 PDF 信息完整度与外协包 ZIP 单元测试
+        └── test_project_package.py   # .rppack 打包/解包无损恢复、SHA-256 防篡改、路径穿越防护与 RPC 单元测试
 ```
 
 ## 本地启动（macOS）
@@ -149,8 +157,14 @@ source "$HOME/.cargo/env"
 npm run tauri dev
 ```
 
-启动后将打开标题为 **PackStudio** 的 macOS 桌面窗口（默认进入 **取型** 页签）：
-- 顶部显示四个页签：**任务**（占位）、**取型**（正射照片轮廓提取、分层内衬、整板排版与导出）、**材料库**（本地 SQLite 材料档案管理）、**设备库**（本地 SQLite 设备档案管理）。
+启动后将打开标题为 **PackStudio** 的 macOS 桌面窗口（默认进入 **任务** 页签）：
+- 顶部显示四个页签：**任务**（包装任务全流程管理与 `.rppack` 项目文件）、**取型**（正射照片轮廓提取、分层内衬、整板排版与导出）、**材料库**（本地 SQLite 材料档案管理）、**设备库**（本地 SQLite 设备档案管理）。
+- 在 **任务** 页签中可完成：
+  1. 任务增删改查，字段涵盖文物名称、编号、类型、尺寸（长/宽/高 `mm`）、重量（`g`）、包装等级、状态（草稿 / 设计中 / 待试装 / 已定稿 / 已装箱）、负责人与绑定材料/设备。
+  2. 点击任意任务的「打开设计」即跳转至 **取型** 页签并完整恢复该任务绑定的照片、标定、轮廓、分层、材料、设备与排版状态。
+  3. 试装记录：上传试装照片（JPG/PNG）、填写贴合评价与间隙修正值（`mm`），支持一键将间隙修正应用到设计参数。
+  4. 定稿与版本锁定：定稿时自动校验绑定材料状态——未定版材料默认拦截，强制通过必须勾选确认并填写理由永久记入审计留痕；定稿后锁定当前版本设计（只读），如需修改须点击「新建版本」创建 `v2/v3...` 可编辑副本；已定稿任务支持标记「已装箱」。
+  5. 本地项目文件 `.rppack` 导出与导入：单文件 ZIP 容器（含 `manifest.json`、任务与设计参数、材料/设备档案快照、原始/校正/试装照片、DXF 图纸与作业单 PDF，带 SHA-256 校验）；换一台机器导入时自动恢复全部状态及缺失材料/设备档案。
 - 在 **材料库** 页签中可完成：
   1. 维护材料档案（增删改、按类型/状态筛选与关键字搜索），涵盖名称、类型（表面 / 缓冲 / 阻隔 / 箱体）、牌号、供应商、密度（`kg/m³`）、板厚规格（`mm`）、pH、检测报告编号与有效期、状态（在用 / 未定版 / 停用）。
   2. 系统内置占位档案 `EPE-DEFAULT`（类型：缓冲，状态：未定版，板厚规格：`10 / 20 / 30 / 50 mm`）。

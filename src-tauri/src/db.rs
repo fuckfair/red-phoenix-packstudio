@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct Migration {
     pub version: i64,
@@ -45,6 +45,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "0007_equipment_and_nesting",
         sql: include_str!("../migrations/0007_equipment_and_nesting.sql"),
+    },
+    Migration {
+        version: 8,
+        name: "0008_tasks_and_trial_fittings",
+        sql: include_str!("../migrations/0008_tasks_and_trial_fittings.sql"),
     },
 ];
 
@@ -287,9 +292,10 @@ fn row_to_equipment(row: &Row<'_>) -> rusqlite::Result<EquipmentProfile> {
     })
 }
 
+#[derive(Clone)]
 pub struct DatabaseState {
     db_path: PathBuf,
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl DatabaseState {
@@ -313,7 +319,7 @@ impl DatabaseState {
 
         Ok(Self {
             db_path,
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
         })
     }
 
@@ -501,6 +507,202 @@ impl DatabaseState {
             .map_err(|_| "database mutex poisoned".to_string())?;
         delete_equipment_conn(&conn, id)
     }
+
+    pub fn list_tasks(&self) -> Result<Vec<crate::tasks_db::PackagingTask>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::list_tasks_conn(&conn)
+    }
+
+    pub fn get_task_detail(&self, id: i64) -> Result<crate::tasks_db::TaskDetail, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::get_task_detail_conn(&conn, id)
+    }
+
+    pub fn get_task_by_capture_project(
+        &self,
+        project_id: i64,
+    ) -> Result<Option<crate::tasks_db::PackagingTask>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::get_task_by_capture_project_conn(&conn, project_id)
+    }
+
+    pub fn create_task(
+        &self,
+        input: &crate::tasks_db::TaskInput,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::create_task_conn(&mut conn, input)
+    }
+
+    pub fn update_task(
+        &self,
+        id: i64,
+        input: &crate::tasks_db::TaskInput,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::update_task_conn(&mut conn, id, input)
+    }
+
+    pub fn delete_task(&self, id: i64) -> Result<crate::tasks_db::DeletedTaskFiles, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::delete_task_conn(&mut conn, id)
+    }
+
+    pub fn finalize_task(
+        &self,
+        input: &crate::tasks_db::FinalizeTaskInput,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::finalize_task_conn(&mut conn, input)
+    }
+
+    pub fn mark_task_packed(
+        &self,
+        task_id: i64,
+        actor: &str,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::mark_task_packed_conn(&mut conn, task_id, actor)
+    }
+
+    pub fn create_task_version(
+        &self,
+        source_task_id: i64,
+        actor: &str,
+        version_note: &str,
+        copied_photo_path: Option<&str>,
+        copied_rectified_path: Option<&str>,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::create_task_version_conn(
+            &mut conn,
+            source_task_id,
+            actor,
+            version_note,
+            copied_photo_path,
+            copied_rectified_path,
+        )
+    }
+
+    pub fn create_trial_fitting(
+        &self,
+        input: &crate::tasks_db::TrialFittingInput,
+    ) -> Result<crate::tasks_db::TrialFittingRecord, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::create_trial_fitting_conn(&mut conn, input)
+    }
+
+    pub fn get_trial_fitting(
+        &self,
+        trial_id: i64,
+    ) -> Result<crate::tasks_db::TrialFittingRecord, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::get_trial_fitting_conn(&conn, trial_id)
+    }
+
+    pub fn update_trial_fitting_photo(
+        &self,
+        trial_id: i64,
+        photo_path: &str,
+        photo_filename: &str,
+    ) -> Result<crate::tasks_db::TrialFittingRecord, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::update_trial_fitting_photo_conn(&conn, trial_id, photo_path, photo_filename)
+    }
+
+    pub fn delete_trial_fitting(&self, trial_id: i64) -> Result<Option<String>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::delete_trial_fitting_conn(&conn, trial_id)
+    }
+
+    pub fn apply_trial_gap_adjustment(
+        &self,
+        task_id: i64,
+        trial_id: i64,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::apply_trial_gap_adjustment_conn(&mut conn, task_id, trial_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_task_audit_log(
+        &self,
+        task_id: i64,
+        action: &str,
+        actor: &str,
+        material_name: &str,
+        material_status: &str,
+        reason: &str,
+        details_json: Option<&str>,
+    ) -> Result<crate::tasks_db::TaskAuditLog, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::insert_audit_log_conn(
+            &conn,
+            task_id,
+            action,
+            actor,
+            material_name,
+            material_status,
+            reason,
+            details_json,
+        )
+    }
+
+    pub fn import_task_package(
+        &self,
+        pkg: &crate::tasks_db::ImportedTaskPackage,
+    ) -> Result<crate::tasks_db::ImportTaskPackageOutcome, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::import_task_package_conn(&mut conn, pkg)
+    }
 }
 
 fn list_capture_projects_conn(conn: &Connection) -> Result<Vec<CaptureProject>, String> {
@@ -521,7 +723,7 @@ fn list_capture_projects_conn(conn: &Connection) -> Result<Vec<CaptureProject>, 
     Ok(out)
 }
 
-fn get_capture_project_conn(conn: &Connection, id: i64) -> Result<CaptureProject, String> {
+pub(crate) fn get_capture_project_conn(conn: &Connection, id: i64) -> Result<CaptureProject, String> {
     let sql = format!("SELECT {CAPTURE_PROJECT_COLUMNS} FROM capture_projects WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_capture_project)
         .optional()
@@ -555,6 +757,7 @@ fn update_capture_project_photo_conn(
     photo_height_px: i64,
     suggested_threshold: i64,
 ) -> Result<CaptureProject, String> {
+    crate::tasks_db::ensure_capture_project_unlocked(conn, id)?;
     let clamped_threshold = suggested_threshold.clamp(0, 255);
     let updated = conn
         .execute(
@@ -592,6 +795,7 @@ fn update_capture_project_photo_conn(
     if updated == 0 {
         return Err(format!("capture project {id} not found"));
     }
+    let _ = crate::tasks_db::sync_task_from_capture_project_conn(conn, id, None, None, true);
     get_capture_project_conn(conn, id)
 }
 
@@ -599,6 +803,7 @@ fn save_capture_project_conn(
     conn: &Connection,
     input: &SaveCaptureProjectInput,
 ) -> Result<CaptureProject, String> {
+    crate::tasks_db::ensure_capture_project_unlocked(conn, input.id)?;
     let name = input.name.trim();
     let final_name = if name.is_empty() {
         "未命名取型项目"
@@ -703,6 +908,13 @@ fn save_capture_project_conn(
     if updated == 0 {
         return Err(format!("capture project {} not found", input.id));
     }
+    let _ = crate::tasks_db::sync_task_from_capture_project_conn(
+        conn,
+        input.id,
+        input.layer_design_json.as_deref(),
+        input.nesting_design_json.as_deref(),
+        false,
+    );
     get_capture_project_conn(conn, input.id)
 }
 
@@ -721,6 +933,7 @@ fn update_capture_project_auto_calibration_conn(
     calibration_params_json: Option<&str>,
     success: bool,
 ) -> Result<CaptureProject, String> {
+    crate::tasks_db::ensure_capture_project_unlocked(conn, id)?;
     let preset = match board_preset {
         "A4" | "A3" | "custom" => board_preset,
         _ => "A4",
@@ -892,7 +1105,7 @@ fn validate_material_input(input: &MaterialInput) -> Result<ValidatedMaterialInp
     })
 }
 
-fn list_materials_conn(conn: &Connection) -> Result<Vec<MaterialProfile>, String> {
+pub(crate) fn list_materials_conn(conn: &Connection) -> Result<Vec<MaterialProfile>, String> {
     let sql = format!(
         "SELECT {MATERIAL_COLUMNS} FROM materials
          ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,
@@ -912,7 +1125,7 @@ fn list_materials_conn(conn: &Connection) -> Result<Vec<MaterialProfile>, String
     Ok(out)
 }
 
-fn get_material_conn(conn: &Connection, id: i64) -> Result<MaterialProfile, String> {
+pub(crate) fn get_material_conn(conn: &Connection, id: i64) -> Result<MaterialProfile, String> {
     let sql = format!("SELECT {MATERIAL_COLUMNS} FROM materials WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_material)
         .optional()
@@ -920,7 +1133,7 @@ fn get_material_conn(conn: &Connection, id: i64) -> Result<MaterialProfile, Stri
         .ok_or_else(|| format!("material {id} not found"))
 }
 
-fn create_material_conn(
+pub(crate) fn create_material_conn(
     conn: &Connection,
     input: &MaterialInput,
 ) -> Result<MaterialProfile, String> {
@@ -1082,7 +1295,7 @@ fn validate_equipment_input(input: &EquipmentInput) -> Result<ValidatedEquipment
     })
 }
 
-fn list_equipment_conn(conn: &Connection) -> Result<Vec<EquipmentProfile>, String> {
+pub(crate) fn list_equipment_conn(conn: &Connection) -> Result<Vec<EquipmentProfile>, String> {
     let sql = format!(
         "SELECT {EQUIPMENT_COLUMNS} FROM equipment_profiles
          ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,
@@ -1102,7 +1315,7 @@ fn list_equipment_conn(conn: &Connection) -> Result<Vec<EquipmentProfile>, Strin
     Ok(out)
 }
 
-fn get_equipment_conn(conn: &Connection, id: i64) -> Result<EquipmentProfile, String> {
+pub(crate) fn get_equipment_conn(conn: &Connection, id: i64) -> Result<EquipmentProfile, String> {
     let sql = format!("SELECT {EQUIPMENT_COLUMNS} FROM equipment_profiles WHERE id = ?1");
     conn.query_row(&sql, params![id], row_to_equipment)
         .optional()
@@ -1110,7 +1323,7 @@ fn get_equipment_conn(conn: &Connection, id: i64) -> Result<EquipmentProfile, St
         .ok_or_else(|| format!("equipment {id} not found"))
 }
 
-fn create_equipment_conn(
+pub(crate) fn create_equipment_conn(
     conn: &Connection,
     input: &EquipmentInput,
 ) -> Result<EquipmentProfile, String> {
@@ -1289,14 +1502,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 7);
+        assert_eq!(v1, 8);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 7);
+        assert_eq!(v2, 8);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 7);
-        assert_eq!(status.applied_migrations, 7);
+        assert_eq!(status.schema_version, 8);
+        assert_eq!(status.applied_migrations, 8);
         assert!(!status.sqlite_version.is_empty());
 
         // Built-in placeholder EPE-DEFAULT must exist with draft status and 10/20/30/50mm specs.
@@ -1502,8 +1715,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v7 should succeed");
-        assert_eq!(ver, 7);
+        let ver = run_migrations(&mut conn).expect("upgrade to v8 should succeed");
+        assert_eq!(ver, 8);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
@@ -1669,5 +1882,226 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|e| e.name == "振动刀-默认"));
         assert!(remaining.iter().any(|e| e.name == "外协-默认"));
+    }
+
+    #[test]
+    fn task_crud_trial_fittings_material_gate_lock_and_versioning() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
+        configure_connection(&conn).expect("pragmas should succeed");
+        run_migrations(&mut conn).expect("migrations should succeed");
+
+        let materials = list_materials_conn(&conn).expect("list materials");
+        let draft_mat = materials
+            .iter()
+            .find(|m| m.name == "EPE-DEFAULT")
+            .expect("built-in draft material");
+        assert_eq!(draft_mat.status, "draft");
+
+        let active_mat = create_material_conn(
+            &conn,
+            &MaterialInput {
+                name: "无酸缓冲EVA-定版".to_string(),
+                material_type: "cushion".to_string(),
+                grade: "EVA-35".to_string(),
+                supplier: "文保材料甲".to_string(),
+                density_kg_m3: Some(35.0),
+                thickness_specs_mm: vec![10.0, 20.0, 30.0],
+                ph_value: Some(7.0),
+                test_report_no: "ODD-2026-01".to_string(),
+                test_report_valid_until: "2029-12-31".to_string(),
+                status: "active".to_string(),
+            },
+        )
+        .expect("create active material");
+
+        let equipment = list_equipment_conn(&conn).expect("list equipment");
+        let eq_id = equipment[0].id;
+
+        // 1. Create task bound to unfinalized material
+        let created = crate::tasks_db::create_task_conn(
+            &mut conn,
+            &crate::tasks_db::TaskInput {
+                artifact_name: "西周青铜鼎".to_string(),
+                task_code: "RP-2026-001".to_string(),
+                artifact_type: "青铜器".to_string(),
+                length_mm: Some(210.5),
+                width_mm: Some(165.0),
+                height_mm: Some(90.0),
+                weight_g: Some(3200.0),
+                packaging_level: "grade_1".to_string(),
+                status: "draft".to_string(),
+                assignee: "张工".to_string(),
+                notes: "双耳脆弱".to_string(),
+                material_id: Some(draft_mat.id),
+                equipment_id: Some(eq_id),
+            },
+        )
+        .expect("create task should succeed");
+
+        assert_eq!(created.task.version_no, 1);
+        assert!(!created.task.is_locked);
+        assert_eq!(created.task.material_id, Some(draft_mat.id));
+        assert_eq!(created.task.equipment_id, Some(eq_id));
+        assert!(created.project.layer_design_json.is_some());
+        assert!(created.project.nesting_design_json.is_some());
+
+        // 2. Record trial fitting and apply gap adjustment (+1.5 mm)
+        let trial = crate::tasks_db::create_trial_fitting_conn(
+            &mut conn,
+            &crate::tasks_db::TrialFittingInput {
+                task_id: created.task.id,
+                fit_rating: "slightly_tight".to_string(),
+                gap_adjustment_mm: 1.5,
+                notes: "耳部偏紧，增加 1.5mm 外扩".to_string(),
+                operator: "李工".to_string(),
+            },
+        )
+        .expect("create trial fitting");
+        assert!((trial.gap_adjustment_mm - 1.5).abs() < 1e-6);
+
+        let after_gap =
+            crate::tasks_db::apply_trial_gap_adjustment_conn(&mut conn, created.task.id, trial.id)
+                .expect("apply gap adjustment");
+        assert!((after_gap.project.offset_mm - 1.5).abs() < 1e-6);
+
+        // 3. Finalize with unfinalized material MUST fail without force_unfinalized
+        assert!(crate::tasks_db::finalize_task_conn(
+            &mut conn,
+            &crate::tasks_db::FinalizeTaskInput {
+                task_id: created.task.id,
+                actor: "张工".to_string(),
+                force_unfinalized: false,
+                override_reason: "".to_string(),
+            },
+        )
+        .is_err());
+
+        // Forced pass with empty reason MUST also fail
+        assert!(crate::tasks_db::finalize_task_conn(
+            &mut conn,
+            &crate::tasks_db::FinalizeTaskInput {
+                task_id: created.task.id,
+                actor: "张工".to_string(),
+                force_unfinalized: true,
+                override_reason: " ".to_string(),
+            },
+        )
+        .is_err());
+
+        // Forced pass WITH explicit reason succeeds and records audit trail
+        let finalized_v1 = crate::tasks_db::finalize_task_conn(
+            &mut conn,
+            &crate::tasks_db::FinalizeTaskInput {
+                task_id: created.task.id,
+                actor: "张工".to_string(),
+                force_unfinalized: true,
+                override_reason: "馆长特批外展应急使用临时垫材".to_string(),
+            },
+        )
+        .expect("forced finalize with reason should succeed");
+
+        assert_eq!(finalized_v1.task.status, "finalized");
+        assert!(finalized_v1.task.is_locked);
+        assert!(finalized_v1.task.finalize_forced);
+        assert_eq!(
+            finalized_v1.task.finalize_override_reason,
+            "馆长特批外展应急使用临时垫材"
+        );
+        assert!(finalized_v1
+            .audit_logs
+            .iter()
+            .any(|l| l.action == "finalized_forced_unfinalized_material"
+                && l.reason.contains("馆长特批")));
+
+        // 4. Locked task MUST reject design mutations & task edits
+        assert!(save_capture_project_conn(
+            &conn,
+            &SaveCaptureProjectInput {
+                id: finalized_v1.project.id,
+                name: "篡改测试".to_string(),
+                calibration_p1_x_px: None,
+                calibration_p1_y_px: None,
+                calibration_p2_x_px: None,
+                calibration_p2_y_px: None,
+                calibration_length_mm: None,
+                px_per_mm: Some(2.0),
+                threshold_value: 128,
+                foreground_mode: "auto".to_string(),
+                offset_mm: 5.0,
+                tolerance_mm: 0.5,
+                contour_result_json: None,
+                manual_control_points_json: None,
+                show_base_contour: true,
+                show_offset_contour: true,
+                show_bbox: true,
+                edit_nodes_mode: true,
+                calibration_mode: "auto".to_string(),
+                board_preset: "A4".to_string(),
+                marker_center_dx_mm: 240.0,
+                marker_center_dy_mm: 150.0,
+                calibration_params_json: None,
+                layer_design_json: None,
+                nesting_design_json: None,
+            },
+        )
+        .is_err());
+
+        // Transition finalized -> packed works and remains locked
+        let packed_v1 = crate::tasks_db::mark_task_packed_conn(&mut conn, finalized_v1.task.id, "张工")
+            .expect("mark packed should succeed");
+        assert_eq!(packed_v1.task.status, "packed");
+        assert!(packed_v1.task.is_locked);
+
+        // 5. Create new version v2 (unlocked), switch to active material, finalize cleanly
+        let v2 = crate::tasks_db::create_task_version_conn(
+            &mut conn,
+            packed_v1.task.id,
+            "张工",
+            "更换已定版材料并重新定稿",
+            None,
+            None,
+        )
+        .expect("create v2 should succeed");
+        assert_eq!(v2.task.version_no, 2);
+        assert_eq!(v2.task.status, "designing");
+        assert!(!v2.task.is_locked);
+        assert_eq!(v2.versions.len(), 2);
+        assert!((v2.project.offset_mm - 1.5).abs() < 1e-6);
+
+        let v2_updated = crate::tasks_db::update_task_conn(
+            &mut conn,
+            v2.task.id,
+            &crate::tasks_db::TaskInput {
+                artifact_name: "西周青铜鼎".to_string(),
+                task_code: "RP-2026-001".to_string(),
+                artifact_type: "青铜器".to_string(),
+                length_mm: Some(210.5),
+                width_mm: Some(165.0),
+                height_mm: Some(90.0),
+                weight_g: Some(3200.0),
+                packaging_level: "grade_1".to_string(),
+                status: "trial_pending".to_string(),
+                assignee: "张工".to_string(),
+                notes: "更换定版材料".to_string(),
+                material_id: Some(active_mat.id),
+                equipment_id: Some(eq_id),
+            },
+        )
+        .expect("update v2 should succeed");
+
+        let v2_finalized = crate::tasks_db::finalize_task_conn(
+            &mut conn,
+            &crate::tasks_db::FinalizeTaskInput {
+                task_id: v2_updated.task.id,
+                actor: "张工".to_string(),
+                force_unfinalized: false,
+                override_reason: "".to_string(),
+            },
+        )
+        .expect("finalize v2 with active material should succeed without force");
+        assert_eq!(v2_finalized.task.status, "finalized");
+        assert!(v2_finalized.task.is_locked);
+        assert!(!v2_finalized.task.finalize_forced);
+        assert_eq!(v2_finalized.task.finalized_material_name, "无酸缓冲EVA-定版");
     }
 }
