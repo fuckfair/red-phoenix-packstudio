@@ -5,6 +5,7 @@ on:
     branches: ["**"]
   push:
     branches: ["main"]
+    tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
@@ -18,6 +19,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify semantic version consistency
+        run: python3 scripts/check_versions.py
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -80,3 +84,154 @@ jobs:
 
       - name: Run Cargo unit & sidecar integration tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  package-build:
+    name: Package Build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            os: macos-latest
+            bundles: dmg,app
+          - platform: windows
+            os: windows-latest
+            bundles: msi,nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-package-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-package-cargo-
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Sync Python sidecar frozen environment
+        shell: bash
+        run: (cd sidecar && uv sync --frozen)
+
+      - name: Verify semantic version parity (and git tag on release)
+        shell: bash
+        run: |
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            PY_BIN="sidecar/.venv/Scripts/python.exe"
+          else
+            PY_BIN="sidecar/.venv/bin/python"
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            "$PY_BIN" scripts/check_versions.py --tag "${{ github.ref }}"
+          else
+            "$PY_BIN" scripts/check_versions.py
+          fi
+
+      - name: Run Windows Python & Rust tests
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          (cd sidecar && .venv/Scripts/python.exe -m unittest discover -s tests -v)
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri installers (includes bundled Python sidecar runtime)
+        run: npx tauri build --bundles ${{ matrix.bundles }}
+
+      - name: Verify installer outputs and bundled sidecar runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            count=0
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              cp "$f" release-artifacts/
+              count=$((count + 1))
+            done < <(find src-tauri/target/release/bundle/dmg -maxdepth 2 -name "*.dmg" -type f)
+            test "$count" -ge 1
+            APP_DIR=$(find src-tauri/target/release/bundle/macos -maxdepth 2 -name "*.app" -type d | head -n 1)
+            test -d "$APP_DIR/Contents/Resources/sidecar-runtime"
+            test -f "$APP_DIR/Contents/Resources/sidecar-runtime/run_sidecar.py"
+            (cd release-artifacts && shasum -a 256 *.dmg > SHA256SUMS-macos.txt && cat SHA256SUMS-macos.txt)
+          else
+            msi_count=0
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              cp "$f" release-artifacts/
+              msi_count=$((msi_count + 1))
+            done < <(find src-tauri/target/release/bundle/msi -maxdepth 2 -name "*.msi" -type f)
+            nsis_count=0
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              cp "$f" release-artifacts/
+              nsis_count=$((nsis_count + 1))
+            done < <(find src-tauri/target/release/bundle/nsis -maxdepth 2 -name "*.exe" -type f)
+            test "$msi_count" -ge 1
+            test "$nsis_count" -ge 1
+            test -f "src-tauri/resources/sidecar-runtime/run_sidecar.py"
+            test -f "src-tauri/resources/sidecar-runtime/python/python.exe"
+            (cd release-artifacts && sha256sum *.msi *.exe > SHA256SUMS-windows.txt && cat SHA256SUMS-windows.txt)
+          fi
+          ls -lh release-artifacts/
+
+      - name: Upload installer artifacts (tag or manual dispatch)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packstudio-installers-${{ matrix.platform }}
+          path: release-artifacts/*
+          retention-days: 90
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [frontend-build, python-unittest, rust-cargo-test, package-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh dist-release/
+
+      - name: Create or update GitHub Release with installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist-release/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG_NAME" dist-release/* \
+              --repo "${{ github.repository }}" \
+              --title "PackStudio $TAG_NAME" \
+              --generate-notes
+          fi

@@ -146,6 +146,7 @@ export interface StoredNestingDesign {
   part_gap_mm: number;
   allow_rotation: boolean;
   result: NestingResult | null;
+  active_sheet_index?: number;
 }
 
 export interface NestedDxfExportResult {
@@ -268,6 +269,8 @@ export interface StoredLayerDesign {
   sheet_thickness_mm: number;
   export_mode: LayerExportMode;
   plan: LayerPlanResult | null;
+  selected_layer_index?: number | null;
+  show_layer_preview?: boolean;
 }
 
 export interface LayeredDxfLayerSummary {
@@ -1210,4 +1213,146 @@ export async function exportTaskRppack(
 
 export async function importTaskRppack(rppackPath: string): Promise<RppackImportResult> {
   return invoke<RppackImportResult>("import_task_rppack", { rppackPath });
+}
+
+export interface AppRuntimeInfo {
+  product_name: string;
+  version: string;
+  identifier: string;
+  publisher: string;
+  target_os: string;
+  target_arch: string;
+  sidecar_mode: "bundled_runtime" | "dev_venv" | string;
+  sidecar_path: string;
+  db_path: string;
+  photos_dir: string;
+  trial_photos_dir: string;
+  updater_status: string;
+  unit: string;
+}
+
+export interface WorkspaceSessionState {
+  active_tab: "tasks" | "capture" | "materials" | "equipment" | "settings";
+  selected_task_id: number | null;
+  active_capture_project_id: number | null;
+  task_draft_json: string | null;
+}
+
+export interface BackupDataCounts {
+  tasks: number;
+  projects: number;
+  materials: number;
+  equipment: number;
+  trial_fittings: number;
+  capture_photos: number;
+  trial_photos: number;
+}
+
+export interface BackupConfig {
+  backup_dir: string;
+  effective_backup_dir: string;
+  default_backup_dir: string;
+  pre_restore_dir: string;
+  auto_backup_enabled: boolean;
+  retain_count: number;
+  last_auto_backup_at: string | null;
+  last_auto_backup_date: string | null;
+  last_backup_at: string | null;
+  last_backup_path: string | null;
+  last_backup_error: string | null;
+}
+
+export interface UpdateBackupConfigInput {
+  backup_dir: string;
+  auto_backup_enabled: boolean;
+  retain_count: number;
+}
+
+export interface BackupEntrySummary {
+  backup_path: string;
+  folder_name: string;
+  kind: "manual" | "auto" | "pre_restore" | string;
+  created_at: string;
+  app_version: string;
+  counts: BackupDataCounts;
+  total_size_bytes: number;
+  is_safety_copy: boolean;
+}
+
+export interface CreateBackupResult {
+  entry: BackupEntrySummary;
+  pruned_auto_backups: string[];
+}
+
+export interface RestorePreview {
+  backup_path: string;
+  folder_name: string;
+  kind: string;
+  created_at: string;
+  app_version: string;
+  backup_counts: BackupDataCounts;
+  current_counts: BackupDataCounts;
+  total_size_bytes: number;
+  verified: boolean;
+  verification_message: string;
+}
+
+export interface RestoreResult {
+  restored_from: string;
+  safety_backup_path: string;
+  restored_counts: BackupDataCounts;
+  rebased_photo_count: number;
+}
+
+export async function fetchAppInfo(): Promise<AppRuntimeInfo> {
+  return invoke<AppRuntimeInfo>("get_app_info");
+}
+
+export async function fetchWorkspaceSession(): Promise<WorkspaceSessionState> {
+  return invoke<WorkspaceSessionState>("get_workspace_session");
+}
+
+export async function saveWorkspaceSession(state: WorkspaceSessionState): Promise<void> {
+  return invoke<void>("save_workspace_session", { state });
+}
+
+export async function saveTaskDraft(draftJson: string | null): Promise<void> {
+  return invoke<void>("save_task_draft", { draftJson });
+}
+
+export async function fetchBackupConfig(): Promise<BackupConfig> {
+  return invoke<BackupConfig>("get_backup_config");
+}
+
+export async function saveBackupConfig(input: UpdateBackupConfigInput): Promise<BackupConfig> {
+  return invoke<BackupConfig>("save_backup_config", { input });
+}
+
+export async function pickBackupDirectory(title?: string): Promise<string | null> {
+  return invoke<string | null>("pick_backup_directory", { title: title ?? null });
+}
+
+export async function createBackupNow(params?: {
+  targetDir?: string | null;
+  kind?: "manual" | "auto";
+}): Promise<CreateBackupResult> {
+  return invoke<CreateBackupResult>("create_backup_now", {
+    targetDir: params?.targetDir ?? null,
+    kind: params?.kind ?? "manual",
+  });
+}
+
+export async function listBackups(): Promise<BackupEntrySummary[]> {
+  return invoke<BackupEntrySummary[]>("list_backups");
+}
+
+export async function inspectBackupDir(backupPath: string): Promise<RestorePreview> {
+  return invoke<RestorePreview>("inspect_backup_dir", { backupPath });
+}
+
+export async function restoreFromBackup(
+  backupPath: string,
+  confirmed: boolean
+): Promise<RestoreResult> {
+  return invoke<RestoreResult>("restore_from_backup", { backupPath, confirmed });
 }

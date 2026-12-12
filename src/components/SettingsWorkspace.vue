@@ -1,0 +1,1393 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import ActionButton from "./ActionButton.vue";
+import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
+import {
+  createBackupNow,
+  fetchAppInfo,
+  fetchBackupConfig,
+  inspectBackupDir,
+  listBackups,
+  pickBackupDirectory,
+  restoreFromBackup,
+  saveBackupConfig,
+  type AppRuntimeInfo,
+  type BackupConfig,
+  type BackupEntrySummary,
+  type DatabaseStatus,
+  type RestorePreview,
+  type RestoreResult,
+  type SidecarVersionInfo,
+} from "../lib/tauri";
+
+const props = defineProps<{
+  sidecarInfo: SidecarVersionInfo | null;
+  dbStatus: DatabaseStatus | null;
+}>();
+
+const emit = defineEmits<{
+  (e: "data-restored", result: RestoreResult): void;
+  (e: "db-updated"): void;
+}>();
+
+const appInfo = ref<AppRuntimeInfo | null>(null);
+const config = ref<BackupConfig | null>(null);
+const backups = ref<BackupEntrySummary[]>([]);
+
+const formBackupDir = ref<string>("");
+const formAutoEnabled = ref<boolean>(true);
+const formRetainCount = ref<number>(7);
+
+const loading = ref<boolean>(false);
+const savingConfig = ref<boolean>(false);
+const backingUp = ref<boolean>(false);
+const inspectingRestore = ref<boolean>(false);
+const restoring = ref<boolean>(false);
+
+const errorMessage = ref<string | null>(null);
+const noticeMessage = ref<string | null>(null);
+const lastRestoreResult = ref<RestoreResult | null>(null);
+
+// Restore confirmation modal state
+const restorePreview = ref<RestorePreview | null>(null);
+const restoreConfirmedCheck = ref<boolean>(false);
+const restoreModalError = ref<string | null>(null);
+
+const KIND_LABELS: Record<string, string> = {
+  manual: "手动备份",
+  auto: "定时自动备份",
+  pre_restore: "恢复前安全副本",
+};
+
+const regularBackups = computed<BackupEntrySummary[]>(() =>
+  backups.value.filter((b) => !b.is_safety_copy)
+);
+
+const safetyBackups = computed<BackupEntrySummary[]>(() =>
+  backups.value.filter((b) => b.is_safety_copy)
+);
+
+const platformDisplay = computed<string>(() => {
+  if (!appInfo.value) return "—";
+  const osMap: Record<string, string> = {
+    macos: "macOS",
+    windows: "Windows",
+    linux: "Linux",
+  };
+  const osLabel = osMap[appInfo.value.target_os] ?? appInfo.value.target_os;
+  return `${osLabel} (${appInfo.value.target_arch})`;
+});
+
+const sidecarModeDisplay = computed<string>(() => {
+  if (!appInfo.value) return "—";
+  return appInfo.value.sidecar_mode === "bundled_runtime"
+    ? "随包内置独立 Python 运行时（免安装环境）"
+    : "开发环境虚拟环境（dev_venv）";
+});
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+async function loadAll(): Promise<void> {
+  loading.value = true;
+  errorMessage.value = null;
+  try {
+    const [info, cfg, list] = await Promise.all([
+      fetchAppInfo(),
+      fetchBackupConfig(),
+      listBackups(),
+    ]);
+    appInfo.value = info;
+    config.value = cfg;
+    backups.value = list;
+    formBackupDir.value = cfg.backup_dir;
+    formAutoEnabled.value = cfg.auto_backup_enabled;
+    formRetainCount.value = cfg.retain_count;
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function handleBrowseBackupDir(): Promise<void> {
+  errorMessage.value = null;
+  try {
+    const selected = await pickBackupDirectory(
+      "选择备份目录（支持本地磁盘或已挂载 NAS 共享目录）"
+    );
+    if (selected) {
+      formBackupDir.value = selected;
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function handleSaveConfig(): Promise<void> {
+  if (savingConfig.value) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  const retain = Math.max(1, Math.min(90, Math.round(Number(formRetainCount.value) || 7)));
+  formRetainCount.value = retain;
+
+  savingConfig.value = true;
+  try {
+    const updated = await saveBackupConfig({
+      backup_dir: formBackupDir.value.trim(),
+      auto_backup_enabled: formAutoEnabled.value,
+      retain_count: retain,
+    });
+    config.value = updated;
+    formBackupDir.value = updated.backup_dir;
+    backups.value = await listBackups();
+    noticeMessage.value = `备份设置已保存，生效备份目录：${updated.effective_backup_dir}`;
+    emit("db-updated");
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    savingConfig.value = false;
+  }
+}
+
+async function handleBackupNow(chooseCustomFolder: boolean): Promise<void> {
+  if (backingUp.value || isTaskRunning("settings:backup-now")) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+
+  let targetDir: string | null = null;
+  if (chooseCustomFolder) {
+    try {
+      const picked = await pickBackupDirectory("选择本次备份的目标文件夹（可指向 NAS 或移动盘）");
+      if (!picked) return;
+      targetDir = picked;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : String(err);
+      return;
+    }
+  }
+
+  backingUp.value = true;
+  try {
+    await runAsyncTask(
+      {
+        key: "settings:backup-now",
+        label: "正在生成一致性 SQLite 快照并备份照片目录…",
+        errorTitle: "数据备份失败",
+        successToast: (res) => `备份完成：${res.entry.folder_name}`,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async () => {
+        const res = await createBackupNow({ targetDir, kind: "manual" });
+        config.value = await fetchBackupConfig();
+        backups.value = await listBackups();
+        noticeMessage.value = `已完成完整备份：${res.entry.backup_path}（任务 ${res.entry.counts.tasks}、原图/校正图 ${res.entry.counts.capture_photos}、试装图 ${res.entry.counts.trial_photos}，共 ${formatBytes(res.entry.total_size_bytes)}）。`;
+        emit("db-updated");
+        return res;
+      }
+    );
+  } finally {
+    backingUp.value = false;
+  }
+}
+
+async function openRestorePreviewForPath(backupPath: string): Promise<void> {
+  if (inspectingRestore.value || isTaskRunning("settings:inspect-backup")) return;
+  errorMessage.value = null;
+  restoreModalError.value = null;
+  restoreConfirmedCheck.value = false;
+  inspectingRestore.value = true;
+  try {
+    await runAsyncTask(
+      {
+        key: "settings:inspect-backup",
+        label: "正在校验备份 SHA-256 与 SQLite 完整性…",
+        errorTitle: "备份校验失败",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async () => {
+        const preview = await inspectBackupDir(backupPath);
+        restorePreview.value = preview;
+        return preview;
+      }
+    );
+  } finally {
+    inspectingRestore.value = false;
+  }
+}
+
+async function handlePickFolderToRestore(): Promise<void> {
+  errorMessage.value = null;
+  try {
+    const picked = await pickBackupDirectory(
+      "选择要恢复的 PackStudio 备份文件夹（含 backup_manifest.json）"
+    );
+    if (!picked) return;
+    await openRestorePreviewForPath(picked);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function closeRestoreModal(): void {
+  if (restoring.value) return;
+  restorePreview.value = null;
+  restoreConfirmedCheck.value = false;
+  restoreModalError.value = null;
+}
+
+async function handleConfirmRestore(): Promise<void> {
+  if (!restorePreview.value || !restorePreview.value.verified || !restoreConfirmedCheck.value) {
+    return;
+  }
+  if (restoring.value || isTaskRunning("settings:restore-backup")) return;
+
+  const targetPath = restorePreview.value.backup_path;
+  restoreModalError.value = null;
+  restoring.value = true;
+  try {
+    await runAsyncTask(
+      {
+        key: "settings:restore-backup",
+        label: "正在自动留存当前数据安全副本并恢复备份…",
+        errorTitle: "备份恢复失败",
+        successToast: "数据与照片已完整恢复。",
+        onError: (msg) => {
+          restoreModalError.value = msg;
+        },
+      },
+      async () => {
+        const res = await restoreFromBackup(targetPath, true);
+        lastRestoreResult.value = res;
+        restorePreview.value = null;
+        restoreConfirmedCheck.value = false;
+        noticeMessage.value = `恢复成功！共恢复 ${res.restored_counts.tasks} 个任务、${res.restored_counts.capture_photos} 张取型照片、${res.restored_counts.trial_photos} 张试装照片。恢复前自动留存的安全副本位于：${res.safety_backup_path}`;
+        await loadAll();
+        emit("data-restored", res);
+        return res;
+      }
+    );
+  } finally {
+    restoring.value = false;
+  }
+}
+
+onMounted(() => {
+  void loadAll();
+});
+</script>
+
+<template>
+  <div class="settings-page">
+    <div class="settings-container">
+      <!-- Page header -->
+      <header class="page-head">
+        <div>
+          <h2 class="page-title">系统设置、数据备份与关于</h2>
+          <p class="page-sub">
+            管理本地 SQLite 与照片目录的一键备份/安全恢复、每日自动备份（保留 7 份，可指向 NAS 共享目录）以及版本与运行环境信息。
+          </p>
+        </div>
+        <button type="button" class="btn btn-subtle" :disabled="loading" @click="loadAll">
+          {{ loading ? "刷新中…" : "刷新状态" }}
+        </button>
+      </header>
+
+      <div v-if="errorMessage" class="banner banner-err">
+        {{ errorMessage }}
+      </div>
+      <div v-if="noticeMessage" class="banner banner-ok">
+        {{ noticeMessage }}
+      </div>
+
+      <div class="settings-grid">
+        <!-- Left column: Backup & Restore -->
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3>数据备份与定时自动备份</h3>
+              <p class="card-sub">
+                使用 SQLite <code>VACUUM INTO</code> 一致性快照 + 照片全量复制 + SHA-256 校验，确保备份可完整恢复。
+              </p>
+            </div>
+            <span :class="['pill', formAutoEnabled ? 'pill-ok' : 'pill-neutral']">
+              {{ formAutoEnabled ? `自动备份已开启 · 保留 ${formRetainCount} 份` : "自动备份已关闭" }}
+            </span>
+          </div>
+
+          <div class="form-stack">
+            <div class="field">
+              <label class="field-label" for="backup-dir-input">
+                备份目标目录（支持本地路径或 NAS 共享目录，如 <code>\\NAS\packstudio</code> 或 <code>/Volumes/NAS/packstudio</code>）
+              </label>
+              <div class="input-row">
+                <input
+                  id="backup-dir-input"
+                  v-model="formBackupDir"
+                  type="text"
+                  class="text-input"
+                  :placeholder="`留空则使用默认目录：${config?.default_backup_dir ?? ''}`"
+                />
+                <button
+                  type="button"
+                  class="btn btn-subtle"
+                  @click="handleBrowseBackupDir"
+                >
+                  浏览目录…
+                </button>
+              </div>
+              <p class="field-hint">
+                当前生效目录：<code>{{ config?.effective_backup_dir ?? "加载中…" }}</code>
+              </p>
+            </div>
+
+            <div class="inline-settings">
+              <label class="checkbox-label">
+                <input v-model="formAutoEnabled" type="checkbox" />
+                <span>启用定时自动备份（每天自动备份一次）</span>
+              </label>
+
+              <label class="retain-field">
+                <span>保留最近自动备份份数：</span>
+                <input
+                  v-model.number="formRetainCount"
+                  type="number"
+                  min="1"
+                  max="90"
+                  step="1"
+                  class="num-input"
+                />
+                <span>份（仅清理过期自动备份，绝不删除手动备份）</span>
+              </label>
+            </div>
+
+            <div class="action-bar">
+              <ActionButton
+                type="button"
+                class="btn btn-primary"
+                :loading="savingConfig"
+                loading-text="保存中…"
+                @click="handleSaveConfig"
+              >
+                保存备份设置
+              </ActionButton>
+              <ActionButton
+                type="button"
+                class="btn btn-accent-outline"
+                :loading="backingUp"
+                loading-text="备份中…"
+                @click="handleBackupNow(false)"
+              >
+                一键立即备份
+              </ActionButton>
+              <button
+                type="button"
+                class="btn btn-subtle"
+                :disabled="backingUp"
+                @click="handleBackupNow(true)"
+              >
+                备份到指定文件夹…
+              </button>
+              <button
+                type="button"
+                class="btn btn-subtle"
+                :disabled="inspectingRestore || restoring"
+                @click="handlePickFolderToRestore"
+              >
+                从指定文件夹恢复…
+              </button>
+            </div>
+
+            <div v-if="config" class="status-kv">
+              <div class="kv-item">
+                <span class="kv-k">最近备份时间</span>
+                <span class="kv-v">{{ config.last_backup_at ?? "尚未执行备份" }}</span>
+              </div>
+              <div class="kv-item">
+                <span class="kv-k">最近自动备份</span>
+                <span class="kv-v">{{ config.last_auto_backup_at ?? "尚未执行（应用运行时每日自动触发）" }}</span>
+              </div>
+              <div class="kv-item kv-wide">
+                <span class="kv-k">恢复前安全副本目录（自动留底）</span>
+                <span class="kv-v mono">{{ config.pre_restore_dir }}</span>
+              </div>
+              <div v-if="config.last_backup_error" class="kv-item kv-wide">
+                <span class="kv-k text-err">上次备份错误</span>
+                <span class="kv-v text-err">{{ config.last_backup_error }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <!-- Backup list -->
+          <div class="list-header">
+            <h4>可用备份记录（{{ regularBackups.length }} 份）</h4>
+            <span class="list-hint">按时间倒序排列 · 恢复前自动校验 SHA-256 并为现有数据留底</span>
+          </div>
+
+          <div v-if="regularBackups.length === 0" class="empty-box">
+            当前备份目录暂无备份记录。点击上方「一键立即备份」可立即创建带时间戳的完整备份。
+          </div>
+
+          <div v-else class="backup-list">
+            <div
+              v-for="item in regularBackups"
+              :key="item.backup_path"
+              class="backup-row"
+            >
+              <div class="backup-main">
+                <div class="backup-title-row">
+                  <span :class="['kind-tag', `kind-${item.kind}`]">
+                    {{ KIND_LABELS[item.kind] ?? item.kind }}
+                  </span>
+                  <strong class="backup-name">{{ item.folder_name }}</strong>
+                  <span class="backup-size">{{ formatBytes(item.total_size_bytes) }}</span>
+                </div>
+                <div class="backup-meta">
+                  <span>时间：{{ item.created_at }}</span>
+                  <span>版本：v{{ item.app_version }}</span>
+                  <span>
+                    数据：{{ item.counts.tasks }} 任务 · {{ item.counts.projects }} 取型 ·
+                    {{ item.counts.capture_photos }} 原图/校正图 · {{ item.counts.trial_photos }} 试装图
+                  </span>
+                </div>
+                <div class="backup-path mono" :title="item.backup_path">
+                  {{ item.backup_path }}
+                </div>
+              </div>
+              <div class="backup-actions">
+                <button
+                  type="button"
+                  class="btn btn-subtle btn-sm"
+                  :disabled="inspectingRestore || restoring"
+                  @click="openRestorePreviewForPath(item.backup_path)"
+                >
+                  校验并恢复
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Safety pre-restore copies -->
+          <template v-if="safetyBackups.length > 0">
+            <div class="divider"></div>
+            <div class="list-header">
+              <h4>恢复前自动留底副本（{{ safetyBackups.length }} 份）</h4>
+              <span class="list-hint">每次执行恢复前系统自动保存的当前数据副本，可随时回滚</span>
+            </div>
+            <div class="backup-list">
+              <div
+                v-for="item in safetyBackups"
+                :key="item.backup_path"
+                class="backup-row backup-row-safety"
+              >
+                <div class="backup-main">
+                  <div class="backup-title-row">
+                    <span class="kind-tag kind-pre_restore">恢复前安全副本</span>
+                    <strong class="backup-name">{{ item.folder_name }}</strong>
+                    <span class="backup-size">{{ formatBytes(item.total_size_bytes) }}</span>
+                  </div>
+                  <div class="backup-meta">
+                    <span>时间：{{ item.created_at }}</span>
+                    <span>
+                      数据：{{ item.counts.tasks }} 任务 · {{ item.counts.capture_photos }} 原图 ·
+                      {{ item.counts.trial_photos }} 试装图
+                    </span>
+                  </div>
+                </div>
+                <div class="backup-actions">
+                  <button
+                    type="button"
+                    class="btn btn-subtle btn-sm"
+                    :disabled="inspectingRestore || restoring"
+                    @click="openRestorePreviewForPath(item.backup_path)"
+                  >
+                    回滚到此副本
+                  </button>
+                </div>
+              </div>
+            </div>
+          </template>
+        </section>
+
+        <!-- Right column: About & Runtime Info -->
+        <aside class="about-col">
+          <section class="card about-card">
+            <div class="about-brand">
+              <div class="about-icon" aria-hidden="true">PS</div>
+              <div>
+                <h3 class="about-name">{{ appInfo?.product_name ?? "PackStudio" }}</h3>
+                <div class="about-version-row">
+                  <span class="version-badge">v{{ appInfo?.version ?? "0.1.0" }}</span>
+                  <span class="unit-badge">统一单位：{{ appInfo?.unit ?? "mm" }}</span>
+                </div>
+              </div>
+            </div>
+
+            <p class="about-desc">
+              Red Phoenix 文物随型包装设计工具：正射照片 ArUco 自动标定与轮廓提取、EPE 随型内衬分层、整板排版、作业单 PDF、外协包 ZIP 与本地项目文件 <code>.rppack</code>。
+            </p>
+
+            <dl class="about-dl">
+              <div class="dl-row">
+                <dt>发行方</dt>
+                <dd>{{ appInfo?.publisher ?? "Red Phoenix" }}</dd>
+              </div>
+              <div class="dl-row">
+                <dt>应用标识</dt>
+                <dd class="mono">{{ appInfo?.identifier ?? "com.redphoenix.packstudio" }}</dd>
+              </div>
+              <div class="dl-row">
+                <dt>语义化版本</dt>
+                <dd class="mono">{{ appInfo?.version ?? "0.1.0" }}</dd>
+              </div>
+              <div class="dl-row">
+                <dt>运行平台</dt>
+                <dd>{{ platformDisplay }}</dd>
+              </div>
+              <div class="dl-row">
+                <dt>几何侧车运行模式</dt>
+                <dd>{{ sidecarModeDisplay }}</dd>
+              </div>
+              <div class="dl-row">
+                <dt>Python 侧车版本</dt>
+                <dd>
+                  <template v-if="props.sidecarInfo">
+                    v{{ props.sidecarInfo.version }} (Python {{ props.sidecarInfo.python_version }} · PID {{ props.sidecarInfo.pid }})
+                  </template>
+                  <template v-else>未连接</template>
+                </dd>
+              </div>
+              <div class="dl-row">
+                <dt>本地 SQLite</dt>
+                <dd>
+                  <template v-if="props.dbStatus">
+                    SQLite {{ props.dbStatus.sqlite_version }} · 迁移 v{{ props.dbStatus.schema_version }} (WAL + FULL 耐久)
+                  </template>
+                  <template v-else>—</template>
+                </dd>
+              </div>
+              <div class="dl-row">
+                <dt>软件升级方式</dt>
+                <dd>
+                  手动安装新版本升级（未启用自动更新服务器，已在配置中预留 Tauri updater 配置位）
+                </dd>
+              </div>
+            </dl>
+
+            <div class="divider"></div>
+
+            <div class="paths-box">
+              <div class="path-label">本地数据库文件</div>
+              <div class="path-val mono">{{ appInfo?.db_path ?? "—" }}</div>
+              <div class="path-label">取型照片目录</div>
+              <div class="path-val mono">{{ appInfo?.photos_dir ?? "—" }}</div>
+              <div class="path-label">试装照片目录</div>
+              <div class="path-val mono">{{ appInfo?.trial_photos_dir ?? "—" }}</div>
+              <div class="path-label">侧车运行路径</div>
+              <div class="path-val mono">{{ appInfo?.sidecar_path ?? "—" }}</div>
+            </div>
+          </section>
+
+          <section v-if="lastRestoreResult" class="card safety-summary-card">
+            <h4>最近一次恢复留底路径</h4>
+            <p class="card-sub">
+              恢复操作前系统已自动将当时的本地数据保存至以下安全副本目录：
+            </p>
+            <div class="path-val mono">{{ lastRestoreResult.safety_backup_path }}</div>
+          </section>
+        </aside>
+      </div>
+    </div>
+
+    <!-- Restore Confirmation Modal -->
+    <div v-if="restorePreview" class="modal-backdrop" @click.self="closeRestoreModal">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="restore-modal-title">
+        <div class="modal-head">
+          <h3 id="restore-modal-title">确认从备份恢复数据</h3>
+          <button
+            type="button"
+            class="icon-close"
+            :disabled="restoring"
+            @click="closeRestoreModal"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div
+          :class="[
+            'verify-box',
+            restorePreview.verified ? 'verify-ok' : 'verify-err',
+          ]"
+        >
+          <strong>{{ restorePreview.verified ? "✓ 备份完整性校验通过" : "✕ 备份校验未通过（已禁止恢复）" }}</strong>
+          <div>{{ restorePreview.verification_message }}</div>
+        </div>
+
+        <div class="modal-meta">
+          <div><strong>备份目录：</strong><span class="mono">{{ restorePreview.backup_path }}</span></div>
+          <div>
+            <strong>备份时间：</strong>{{ restorePreview.created_at }} ·
+            <strong>类型：</strong>{{ KIND_LABELS[restorePreview.kind] ?? restorePreview.kind }} ·
+            <strong>应用版本：</strong>v{{ restorePreview.app_version }} ·
+            <strong>大小：</strong>{{ formatBytes(restorePreview.total_size_bytes) }}
+          </div>
+        </div>
+
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th>数据项</th>
+              <th>当前本地数据（将被替换）</th>
+              <th>待恢复备份数据</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>包装任务</td>
+              <td>{{ restorePreview.current_counts.tasks }}</td>
+              <td><strong>{{ restorePreview.backup_counts.tasks }}</strong></td>
+            </tr>
+            <tr>
+              <td>取型设计项目</td>
+              <td>{{ restorePreview.current_counts.projects }}</td>
+              <td><strong>{{ restorePreview.backup_counts.projects }}</strong></td>
+            </tr>
+            <tr>
+              <td>材料档案 / 设备档案</td>
+              <td>{{ restorePreview.current_counts.materials }} / {{ restorePreview.current_counts.equipment }}</td>
+              <td><strong>{{ restorePreview.backup_counts.materials }} / {{ restorePreview.backup_counts.equipment }}</strong></td>
+            </tr>
+            <tr>
+              <td>试装记录</td>
+              <td>{{ restorePreview.current_counts.trial_fittings }}</td>
+              <td><strong>{{ restorePreview.backup_counts.trial_fittings }}</strong></td>
+            </tr>
+            <tr>
+              <td>取型原图 / 校正图</td>
+              <td>{{ restorePreview.current_counts.capture_photos }} 张</td>
+              <td><strong>{{ restorePreview.backup_counts.capture_photos }} 张</strong></td>
+            </tr>
+            <tr>
+              <td>试装照片</td>
+              <td>{{ restorePreview.current_counts.trial_photos }} 张</td>
+              <td><strong>{{ restorePreview.backup_counts.trial_photos }} 张</strong></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="safety-callout">
+          <strong>安全保护说明：</strong>
+          确认恢复后，系统会先自动将当前本地 SQLite 与所有照片完整备份到
+          <code>pre_restore_backups/</code> 目录，再写入备份内容，并自动将照片路径重定位到本机数据目录。
+        </div>
+
+        <label v-if="restorePreview.verified" class="confirm-check">
+          <input v-model="restoreConfirmedCheck" type="checkbox" :disabled="restoring" />
+          <span>我已核对上方数据对比，确认使用该备份替换当前本地数据（恢复前将自动保留当前数据副本）。</span>
+        </label>
+
+        <div v-if="restoreModalError" class="banner banner-err">
+          {{ restoreModalError }}
+        </div>
+
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="btn btn-subtle"
+            :disabled="restoring"
+            @click="closeRestoreModal"
+          >
+            取消
+          </button>
+          <ActionButton
+            type="button"
+            class="btn btn-danger"
+            :loading="restoring"
+            :disabled="!restorePreview.verified || !restoreConfirmedCheck"
+            loading-text="正在留底并恢复…"
+            @click="handleConfirmRestore"
+          >
+            确认恢复数据
+          </ActionButton>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.settings-page {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  padding: 20px 24px 32px;
+  background: var(--bg-app);
+}
+
+.settings-container {
+  max-width: 1320px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.page-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.page-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.banner {
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  word-break: break-word;
+}
+
+.banner-err {
+  background: var(--err-soft);
+  color: var(--err);
+  border: 1px solid rgba(180, 35, 24, 0.22);
+}
+
+.banner-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border: 1px solid rgba(31, 122, 76, 0.24);
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .settings-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.card-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.card-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pill-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.pill-neutral {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.text-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+
+.text-input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.field-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.inline-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.retain-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.num-input {
+  width: 68px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+  text-align: center;
+  background: var(--bg-surface);
+}
+
+.action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.btn {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 7px 13px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-sm {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.btn-accent-outline {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(184, 59, 42, 0.32);
+}
+
+.btn-accent-outline:hover:not(:disabled) {
+  background: #f5ddd8;
+}
+
+.btn-subtle {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
+
+.btn-subtle:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+.btn-danger {
+  background: var(--err);
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.status-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #fafbfc;
+}
+
+.kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.kv-wide {
+  grid-column: 1 / -1;
+}
+
+.kv-k {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.kv-v {
+  font-size: 12px;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.text-err {
+  color: var(--err);
+}
+
+.divider {
+  height: 1px;
+  background: var(--border);
+  margin: 16px 0;
+}
+
+.list-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.list-header h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.list-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.empty-box {
+  padding: 18px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.backup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.backup-row-safety {
+  background: #fcfbfa;
+  border-style: dashed;
+}
+
+.backup-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.backup-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.backup-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.backup-size {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.kind-tag {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.kind-manual {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.kind-auto {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.kind-pre_restore {
+  background: #fff4e5;
+  color: #9a5b13;
+}
+
+.backup-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.backup-path {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backup-actions {
+  flex-shrink: 0;
+}
+
+.about-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.about-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.about-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.about-name {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.about-version-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.version-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.unit-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.about-desc {
+  margin: 0 0 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.about-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dl-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 8px;
+  font-size: 12px;
+}
+
+.dl-row dt {
+  color: var(--text-secondary);
+}
+
+.dl-row dd {
+  margin: 0;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.paths-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.path-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 6px;
+}
+
+.path-label:first-child {
+  margin-top: 0;
+}
+
+.path-val {
+  font-size: 11px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.safety-summary-card h4 {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+
+/* Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 640px;
+  max-height: 90vh;
+  overflow: auto;
+  background: var(--bg-surface);
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  padding: 20px 22px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.modal-head h3 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.icon-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  font-size: 16px;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.verify-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.verify-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.verify-err {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.modal-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  word-break: break-all;
+}
+
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.compare-table th,
+.compare-table td {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.compare-table th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+
+.safety-callout {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fff8eb;
+  border: 1px solid #f0d7a7;
+  color: #7c4a03;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.confirm-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+</style>

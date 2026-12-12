@@ -19,6 +19,8 @@ sidecar/__pycache__/
 sidecar/**/__pycache__/
 sidecar/*.egg-info/
 *.py[cod]
+src-tauri/resources/sidecar-runtime/*
+!src-tauri/resources/sidecar-runtime/.gitkeep
 
 # Local SQLite databases
 *.db

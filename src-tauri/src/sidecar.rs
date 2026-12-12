@@ -2,9 +2,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub enum SidecarLaunchConfig {
+    /// Self-contained Python runtime + frozen site-packages bundled inside the installer.
+    BundledRuntime {
+        runtime_dir: PathBuf,
+        python_bin: PathBuf,
+        launcher_script: PathBuf,
+    },
+    /// Development / Cargo test mode running directly from `<repo>/sidecar`.
+    DevSource { sidecar_dir: PathBuf },
+}
+
+impl SidecarLaunchConfig {
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            SidecarLaunchConfig::BundledRuntime { .. } => "bundled_runtime",
+            SidecarLaunchConfig::DevSource { .. } => "dev_venv",
+        }
+    }
+
+    pub fn display_path(&self) -> String {
+        match self {
+            SidecarLaunchConfig::BundledRuntime { runtime_dir, .. } => {
+                runtime_dir.display().to_string()
+            }
+            SidecarLaunchConfig::DevSource { sidecar_dir } => sidecar_dir.display().to_string(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarVersionInfo {
@@ -38,23 +74,51 @@ struct RunningSidecar {
 }
 
 impl RunningSidecar {
-    fn spawn(sidecar_dir: &PathBuf) -> Result<Self, String> {
-        let python_bin = resolve_python_bin(sidecar_dir);
-        let mut cmd = Command::new(&python_bin);
-        cmd.arg("-u")
-            .arg("-m")
-            .arg("packstudio_sidecar")
-            .current_dir(sidecar_dir)
-            .env("PYTHONPATH", sidecar_dir)
+    fn spawn(config: &SidecarLaunchConfig) -> Result<Self, String> {
+        let mut cmd = match config {
+            SidecarLaunchConfig::BundledRuntime {
+                runtime_dir,
+                python_bin,
+                launcher_script,
+            } => {
+                let mut c = Command::new(python_bin);
+                c.arg("-I")
+                    .arg("-u")
+                    .arg(launcher_script)
+                    .current_dir(runtime_dir)
+                    .env_remove("PYTHONPATH")
+                    .env_remove("PYTHONHOME")
+                    .env_remove("VIRTUAL_ENV");
+                c
+            }
+            SidecarLaunchConfig::DevSource { sidecar_dir } => {
+                let python_bin = resolve_python_bin(sidecar_dir);
+                let mut c = Command::new(&python_bin);
+                c.arg("-u")
+                    .arg("-m")
+                    .arg("packstudio_sidecar")
+                    .current_dir(sidecar_dir)
+                    .env("PYTHONPATH", sidecar_dir);
+                c
+            }
+        };
+
+        cmd.env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
 
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         let mut child = cmd.spawn().map_err(|err| {
             format!(
-                "failed to spawn Python sidecar ({} in {}): {err}",
-                python_bin.display(),
-                sidecar_dir.display()
+                "failed to spawn Python sidecar (mode={}, path={}): {err}",
+                config.mode_label(),
+                config.display_path()
             )
         })?;
 
@@ -147,7 +211,7 @@ impl RunningSidecar {
 }
 
 struct SidecarManagerInner {
-    sidecar_dir: PathBuf,
+    launch_config: SidecarLaunchConfig,
     process: Mutex<Option<RunningSidecar>>,
 }
 
@@ -167,13 +231,25 @@ pub struct SidecarManager {
 }
 
 impl SidecarManager {
+    #[allow(dead_code)]
     pub fn new(sidecar_dir: PathBuf) -> Self {
+        Self::from_config(SidecarLaunchConfig::DevSource { sidecar_dir })
+    }
+
+    pub fn from_config(launch_config: SidecarLaunchConfig) -> Self {
         Self {
             inner: Arc::new(SidecarManagerInner {
-                sidecar_dir,
+                launch_config,
                 process: Mutex::new(None),
             }),
         }
+    }
+
+    pub fn runtime_mode_info(&self) -> (&'static str, String) {
+        (
+            self.inner.launch_config.mode_label(),
+            self.inner.launch_config.display_path(),
+        )
     }
 
     pub fn start(&self) -> Result<(), String> {
@@ -187,7 +263,7 @@ impl SidecarManager {
                 return Ok(());
             }
         }
-        *guard = Some(RunningSidecar::spawn(&self.inner.sidecar_dir)?);
+        *guard = Some(RunningSidecar::spawn(&self.inner.launch_config)?);
         Ok(())
     }
 
@@ -204,7 +280,7 @@ impl SidecarManager {
         };
 
         if needs_spawn {
-            *guard = Some(RunningSidecar::spawn(&self.inner.sidecar_dir)?);
+            *guard = Some(RunningSidecar::spawn(&self.inner.launch_config)?);
         }
 
         let proc = guard
@@ -608,6 +684,100 @@ impl SidecarManager {
     }
 }
 
+fn probe_bundled_runtime(candidate_dir: &Path) -> Option<SidecarLaunchConfig> {
+    let launcher_script = candidate_dir.join("run_sidecar.py");
+    if !launcher_script.is_file() {
+        return None;
+    }
+
+    let python_candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
+        vec![candidate_dir.join("python").join("python.exe")]
+    } else {
+        vec![
+            candidate_dir.join("python").join("bin").join("python3.13"),
+            candidate_dir.join("python").join("bin").join("python3"),
+            candidate_dir.join("python").join("bin").join("python"),
+        ]
+    };
+
+    for py in python_candidates {
+        if py.is_file() {
+            return Some(SidecarLaunchConfig::BundledRuntime {
+                runtime_dir: candidate_dir.to_path_buf(),
+                python_bin: py,
+                launcher_script,
+            });
+        }
+    }
+    None
+}
+
+pub fn resolve_sidecar_config(resource_dir: Option<&Path>) -> SidecarLaunchConfig {
+    // Explicit bundled runtime override (used by tests & packaged smoke checks)
+    if let Ok(custom_bundle) = env::var("PACKSTUDIO_SIDECAR_BUNDLE_DIR") {
+        if let Some(cfg) = probe_bundled_runtime(Path::new(&custom_bundle)) {
+            return cfg;
+        }
+    }
+
+    // Explicit dev source override
+    if let Ok(custom_dir) = env::var("PACKSTUDIO_SIDECAR_DIR") {
+        let path = PathBuf::from(custom_dir);
+        if path.exists() {
+            return SidecarLaunchConfig::DevSource { sidecar_dir: path };
+        }
+    }
+
+    // In release builds (installed app), always prefer the bundled self-contained Python runtime.
+    let mut bundle_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(res_dir) = resource_dir {
+        bundle_candidates.push(res_dir.join("sidecar-runtime"));
+        bundle_candidates.push(res_dir.join("resources").join("sidecar-runtime"));
+    }
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            bundle_candidates.push(exe_dir.join("sidecar-runtime"));
+            bundle_candidates.push(exe_dir.join("resources").join("sidecar-runtime"));
+            if let Some(parent) = exe_dir.parent() {
+                bundle_candidates.push(parent.join("Resources").join("sidecar-runtime"));
+                bundle_candidates.push(
+                    parent
+                        .join("Resources")
+                        .join("resources")
+                        .join("sidecar-runtime"),
+                );
+            }
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        for cand in &bundle_candidates {
+            if let Some(cfg) = probe_bundled_runtime(cand) {
+                return cfg;
+            }
+        }
+    }
+
+    // Development fallback: use `<repo>/sidecar` if present, otherwise try bundled candidates.
+    let dev_dir = resolve_sidecar_dir();
+    if dev_dir.join("packstudio_sidecar").is_dir() {
+        return SidecarLaunchConfig::DevSource {
+            sidecar_dir: dev_dir,
+        };
+    }
+
+    for cand in &bundle_candidates {
+        if let Some(cfg) = probe_bundled_runtime(cand) {
+            return cfg;
+        }
+    }
+
+    SidecarLaunchConfig::DevSource {
+        sidecar_dir: dev_dir,
+    }
+}
+
 pub fn resolve_sidecar_dir() -> PathBuf {
     if let Ok(custom) = env::var("PACKSTUDIO_SIDECAR_DIR") {
         let path = PathBuf::from(custom);
@@ -633,12 +803,20 @@ pub fn resolve_sidecar_dir() -> PathBuf {
     cwd_sidecar
 }
 
-fn resolve_python_bin(sidecar_dir: &PathBuf) -> PathBuf {
+fn resolve_python_bin(sidecar_dir: &Path) -> PathBuf {
     if let Ok(custom) = env::var("PACKSTUDIO_SIDECAR_PYTHON") {
         let path = PathBuf::from(custom);
         if path.exists() {
             return path;
         }
+    }
+
+    if cfg!(target_os = "windows") {
+        let win_venv = sidecar_dir.join(".venv").join("Scripts").join("python.exe");
+        if win_venv.exists() {
+            return win_venv;
+        }
+        return PathBuf::from("python");
     }
 
     let venv_python = sidecar_dir.join(".venv").join("bin").join("python");
