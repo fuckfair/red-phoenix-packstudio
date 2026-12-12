@@ -24,8 +24,8 @@ function resolveVenvPython() {
 
 let venvPython = resolveVenvPython();
 if (!fs.existsSync(venvPython)) {
-  console.log("[bundle-sidecar] sidecar/.venv missing, running `uv sync --frozen`...");
-  const syncRes = spawnSync("uv", ["sync", "--frozen"], {
+  console.log("[bundle-sidecar] sidecar/.venv missing, running `uv sync --frozen --managed-python`...");
+  const syncRes = spawnSync("uv", ["sync", "--frozen", "--managed-python"], {
     cwd: sidecarDir,
     stdio: "inherit",
     shell: isWin,

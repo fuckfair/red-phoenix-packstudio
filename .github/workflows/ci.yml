@@ -132,7 +132,7 @@ jobs:
 
       - name: Sync Python sidecar frozen environment
         shell: bash
-        run: (cd sidecar && uv sync --frozen)
+        run: (cd sidecar && uv sync --frozen --managed-python)
 
       - name: Verify semantic version parity (and git tag on release)
         shell: bash

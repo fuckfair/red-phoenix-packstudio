@@ -195,15 +195,29 @@ def _copy_python_runtime(base_prefix: Path, dst_python: Path) -> Path:
     dst_lib.mkdir(parents=True, exist_ok=True)
 
     # Copy libpython shared library if present (harmless if statically linked, required on Linux/some builds)
+    copied_lib_names = {
+        item.name
+        for item in src_lib.iterdir()
+        if item.name.startswith("libpython")
+        and (item.name.endswith(".dylib") or ".so" in item.name)
+    }
     for lib_item in src_lib.iterdir():
-        if lib_item.name.startswith("libpython") and (
-            lib_item.name.endswith(".dylib") or ".so" in lib_item.name
-        ):
-            if lib_item.is_symlink():
-                target_name = os.readlink(lib_item)
-                os.symlink(target_name, dst_lib / lib_item.name)
-            elif lib_item.is_file():
-                shutil.copy2(lib_item, dst_lib / lib_item.name)
+        if lib_item.name not in copied_lib_names:
+            continue
+        dst_item = dst_lib / lib_item.name
+        if lib_item.is_symlink():
+            target_name = os.readlink(lib_item)
+            # Only preserve intra-directory symlinks whose target is also copied;
+            # dereference external targets (e.g. macOS Python.framework's ../Python)
+            # so Tauri bundling never encounters a dangling symlink resource.
+            if "/" not in target_name and target_name in copied_lib_names:
+                os.symlink(target_name, dst_item)
+            else:
+                resolved = lib_item.resolve()
+                if resolved.is_file():
+                    shutil.copy2(resolved, dst_item)
+        elif lib_item.is_file():
+            shutil.copy2(lib_item, dst_item)
 
     src_stdlib = src_lib / py_ver
     dst_stdlib = dst_lib / py_ver
