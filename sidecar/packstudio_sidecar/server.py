@@ -16,6 +16,7 @@ from typing import Any, TextIO
 
 from . import PROTOCOL_VERSION, SERVICE_NAME, __version__
 from .box_calc import calculate_box_dimensions
+from .crate_loading import DEFAULT_GAP_MM, solve_crate_loading
 from .calibration import (
     auto_calibrate_aruco,
     generate_calibration_board_pdf,
@@ -35,6 +36,7 @@ from .dxf_export import (
 from .job_sheet import generate_job_sheet_pdf
 from .label_pdf import generate_labels_pdf
 from .layers import generate_layer_plan
+from .loading_pdf import generate_loading_work_order_pdf
 from .multi_nesting import (
     export_multi_task_nested_dxf,
     nest_multi_task_layers,
@@ -427,6 +429,27 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             result = unpack_rppack(
                 rppack_path=str(params["rppack_path"]),
                 extract_dir=str(params["extract_dir"]),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "solve_crate_loading":
+            params = _require_params(request)
+            result = solve_crate_loading(
+                crates=params.get("crates") or [],
+                items=params.get("items") or [],
+                gap_mm=float(params.get("gap_mm", DEFAULT_GAP_MM)),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "generate_loading_work_order_pdf":
+            params = _require_params(request)
+            raw_gen_at = params.get("generated_at")
+            gen_at = str(raw_gen_at) if raw_gen_at is not None else None
+            result = generate_loading_work_order_pdf(
+                output_path=str(params["output_path"]),
+                plan_meta=params.get("plan_meta") or {},
+                loading_result=params["loading_result"],
+                generated_at=gen_at,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

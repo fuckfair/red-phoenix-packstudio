@@ -66,6 +66,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0011_nesting_batches_and_cost",
         sql: include_str!("../migrations/0011_nesting_batches_and_cost.sql"),
     },
+    Migration {
+        version: 12,
+        name: "0012_outer_crates_and_loading",
+        sql: include_str!("../migrations/0012_outer_crates_and_loading.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -804,6 +809,85 @@ impl DatabaseState {
             .lock()
             .map_err(|_| "database mutex poisoned".to_string())?;
         crate::batches_db::get_monthly_cost_report_conn(&conn, month)
+    }
+
+    pub fn list_outer_crates(&self) -> Result<Vec<crate::loading_db::OuterCrateProfile>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::list_outer_crates_conn(&conn)
+    }
+
+    pub fn create_outer_crate(
+        &self,
+        input: &crate::loading_db::OuterCrateInput,
+    ) -> Result<crate::loading_db::OuterCrateProfile, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::create_outer_crate_conn(&conn, input)
+    }
+
+    pub fn update_outer_crate(
+        &self,
+        id: i64,
+        input: &crate::loading_db::OuterCrateInput,
+    ) -> Result<crate::loading_db::OuterCrateProfile, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::update_outer_crate_conn(&conn, id, input)
+    }
+
+    pub fn delete_outer_crate(&self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::delete_outer_crate_conn(&conn, id)
+    }
+
+    pub fn save_loading_plan(
+        &self,
+        input: &crate::loading_db::SaveLoadingPlanInput,
+    ) -> Result<crate::loading_db::LoadingPlanDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::save_loading_plan_conn(&mut conn, input)
+    }
+
+    pub fn list_loading_plans(
+        &self,
+    ) -> Result<Vec<crate::loading_db::LoadingPlanSummary>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::list_loading_plans_conn(&conn)
+    }
+
+    pub fn get_loading_plan_detail(
+        &self,
+        plan_id: i64,
+    ) -> Result<crate::loading_db::LoadingPlanDetail, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::get_loading_plan_detail_conn(&conn, plan_id)
+    }
+
+    pub fn delete_loading_plan(&self, plan_id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::loading_db::delete_loading_plan_conn(&conn, plan_id)
     }
 
     pub fn db_path(&self) -> &Path {
@@ -1921,15 +2005,20 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 11);
+        assert_eq!(v1, 12);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 11);
+        assert_eq!(v2, 12);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 11);
-        assert_eq!(status.applied_migrations, 11);
+        assert_eq!(status.schema_version, 12);
+        assert_eq!(status.applied_migrations, 12);
         assert!(!status.sqlite_version.is_empty());
+
+        let crates = crate::loading_db::list_outer_crates_conn(&conn)
+            .expect("list seeded outer crates should succeed");
+        assert!(crates.iter().any(|c| c.name == "标准木箱-大型"));
+        assert!(crates.iter().any(|c| c.crate_type == "flight_case"));
 
         // Built-in placeholder EPE-DEFAULT must exist with draft status and 10/20/30/50mm specs.
         let materials = list_materials_conn(&conn).expect("list materials should succeed");
@@ -2134,8 +2223,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v11 should succeed");
-        assert_eq!(ver, 11);
+        let ver = run_migrations(&mut conn).expect("upgrade to v12 should succeed");
+        assert_eq!(ver, 12);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects

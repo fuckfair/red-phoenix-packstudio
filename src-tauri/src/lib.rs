@@ -1,6 +1,7 @@
 mod backup;
 mod batches_db;
 mod db;
+mod loading_db;
 mod sidecar;
 mod tasks_db;
 
@@ -15,6 +16,9 @@ use batches_db::{
 use db::{
     CaptureProject, DatabaseState, DatabaseStatus, EquipmentInput, EquipmentProfile,
     MaterialInput, MaterialProfile, SaveCaptureProjectInput,
+};
+use loading_db::{
+    LoadingPlanDetail, LoadingPlanSummary, OuterCrateInput, OuterCrateProfile, SaveLoadingPlanInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2803,6 +2807,160 @@ fn get_app_info(
 }
 
 #[tauri::command]
+fn list_outer_crates(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<OuterCrateProfile>, String> {
+    database.list_outer_crates()
+}
+
+#[tauri::command]
+fn create_outer_crate(
+    input: OuterCrateInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<OuterCrateProfile, String> {
+    database.create_outer_crate(&input)
+}
+
+#[tauri::command]
+fn update_outer_crate(
+    id: i64,
+    input: OuterCrateInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<OuterCrateProfile, String> {
+    database.update_outer_crate(id, &input)
+}
+
+#[tauri::command]
+fn delete_outer_crate(
+    id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    database.delete_outer_crate(id)
+}
+
+#[tauri::command]
+async fn solve_crate_loading(
+    crates: Value,
+    items: Value,
+    gap_mm: f64,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || sidecar.solve_crate_loading(&crates, &items, gap_mm)).await
+}
+
+#[tauri::command]
+fn save_loading_plan(
+    input: SaveLoadingPlanInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<LoadingPlanDetail, String> {
+    database.save_loading_plan(&input)
+}
+
+#[tauri::command]
+fn list_loading_plans(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<LoadingPlanSummary>, String> {
+    database.list_loading_plans()
+}
+
+#[tauri::command]
+fn get_loading_plan_detail(
+    plan_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<LoadingPlanDetail, String> {
+    database.get_loading_plan_detail(plan_id)
+}
+
+#[tauri::command]
+fn delete_loading_plan(
+    plan_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    database.delete_loading_plan(plan_id)
+}
+
+#[tauri::command]
+async fn pick_loading_pdf_path(
+    default_filename: String,
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let suggested = if default_filename.trim().is_empty() {
+        "PackStudio_装箱作业单.pdf".to_string()
+    } else if default_filename.to_lowercase().ends_with(".pdf") {
+        default_filename
+    } else {
+        format!("{default_filename}.pdf")
+    };
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("保存外箱装箱作业单 PDF")
+        .set_file_name(&suggested)
+        .add_filter("PDF 文档", &["pdf"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径无效：{err}"))?;
+            let has_pdf = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            if !has_pdf {
+                path.set_extension("pdf");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+async fn export_loading_work_order_pdf(
+    output_path: String,
+    plan_meta: Value,
+    loading_result: Value,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.generate_loading_work_order_pdf(&output_path, &plan_meta, &loading_result)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_saved_loading_plan_pdf(
+    plan_id: i64,
+    output_path: String,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_loading_plan_detail(plan_id)?;
+        let loading_result: Value = serde_json::from_str(&detail.result_json)
+            .map_err(|err| format!("解析已保存装载方案 JSON 失败：{err}"))?;
+        let plan_meta = json!({
+            "plan_code": detail.plan.plan_code,
+            "plan_name": detail.plan.plan_name,
+            "shipment_no": detail.plan.shipment_no,
+            "created_by": detail.plan.created_by,
+            "notes": detail.plan.notes,
+        });
+        sidecar.generate_loading_work_order_pdf(&output_path, &plan_meta, &loading_result)
+    })
+    .await
+}
+
+#[tauri::command]
 fn get_workspace_session(
     database: tauri::State<'_, DatabaseState>,
 ) -> Result<WorkspaceSessionState, String> {
@@ -2814,6 +2972,7 @@ fn get_workspace_session(
                 "tasks"
                     | "capture"
                     | "batch_nesting"
+                    | "crate_loading"
                     | "reports"
                     | "materials"
                     | "equipment"
@@ -2848,6 +3007,7 @@ fn save_workspace_session(
         "tasks"
         | "capture"
         | "batch_nesting"
+        | "crate_loading"
         | "reports"
         | "materials"
         | "equipment"
@@ -3095,6 +3255,18 @@ pub fn run() {
             get_monthly_cost_report,
             pick_cost_report_csv_path,
             export_monthly_cost_report_csv,
+            list_outer_crates,
+            create_outer_crate,
+            update_outer_crate,
+            delete_outer_crate,
+            solve_crate_loading,
+            save_loading_plan,
+            list_loading_plans,
+            get_loading_plan_detail,
+            delete_loading_plan,
+            pick_loading_pdf_path,
+            export_loading_work_order_pdf,
+            export_saved_loading_plan_pdf,
             pick_job_sheet_pdf_path,
             pick_outsource_zip_path,
             pick_label_pdf_path,
@@ -4044,6 +4216,186 @@ os._exit(137)
         assert!(csv_text.contains("27.00"));
         assert!(csv_text.contains("18.00"));
         assert!(csv_text.contains("72.00"));
+
+        sidecar.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acceptance_outer_crate_loading_crud_3d_solve_oversize_recall_and_pdf() {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "packstudio_acceptance_pack10_{}_{}",
+            std::process::id(),
+            epoch_ms
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("packstudio.db");
+        let database = DatabaseState::open_and_migrate(db_path).expect("open db");
+        let sidecar = SidecarManager::new(resolve_sidecar_dir());
+
+        // 1. Verify migration 12 seeded default outer crates & test full CRUD
+        let initial_crates = database.list_outer_crates().expect("list seeded crates");
+        assert!(initial_crates.len() >= 3);
+
+        let created_crate = database
+            .create_outer_crate(&OuterCrateInput {
+                name: "验收定制木箱".to_string(),
+                crate_type: "wooden_crate".to_string(),
+                inner_length_mm: 900.0,
+                inner_width_mm: 680.0,
+                inner_height_mm: 660.0,
+                max_payload_kg: 200.0,
+                tare_weight_kg: 30.0,
+                status: "active".to_string(),
+                notes: "验收测试外箱".to_string(),
+            })
+            .expect("create outer crate");
+        assert_eq!(created_crate.name, "验收定制木箱");
+
+        let updated_crate = database
+            .update_outer_crate(
+                created_crate.id,
+                &OuterCrateInput {
+                    name: "验收定制木箱-改".to_string(),
+                    crate_type: "flight_case".to_string(),
+                    inner_length_mm: 920.0,
+                    inner_width_mm: 680.0,
+                    inner_height_mm: 660.0,
+                    max_payload_kg: 220.0,
+                    tare_weight_kg: 28.0,
+                    status: "active".to_string(),
+                    notes: "已更新为航空箱".to_string(),
+                },
+            )
+            .expect("update outer crate");
+        assert_eq!(updated_crate.crate_type, "flight_case");
+        assert!((updated_crate.inner_length_mm - 920.0).abs() < 1e-6);
+
+        // 2. Solve 6 different-sized items into 1 outer crate via sidecar
+        let selected_crates = json!([
+            {
+                "crate_id": updated_crate.id,
+                "name": updated_crate.name,
+                "crate_type": updated_crate.crate_type,
+                "inner_length_mm": updated_crate.inner_length_mm,
+                "inner_width_mm": updated_crate.inner_width_mm,
+                "inner_height_mm": updated_crate.inner_height_mm,
+                "max_payload_kg": updated_crate.max_payload_kg,
+                "tare_weight_kg": updated_crate.tare_weight_kg,
+                "quantity": 1
+            }
+        ]);
+
+        let six_items = json!([
+            {"item_uid": "U1", "source_type": "task", "task_id": null, "task_code": "RP-10-001", "label_name": "青花梅瓶", "length_mm": 420.0, "width_mm": 320.0, "height_mm": 280.0, "weight_kg": 28.0, "weight_source_g": 28000.0, "orientation_rule": "this_way_up", "stackable": true, "fragility_level": "normal"},
+            {"item_uid": "U2", "source_type": "task", "task_id": null, "task_code": "RP-10-002", "label_name": "青铜鼎", "length_mm": 420.0, "width_mm": 320.0, "height_mm": 280.0, "weight_kg": 32.0, "weight_source_g": 32000.0, "orientation_rule": "no_invert", "stackable": true, "fragility_level": "low"},
+            {"item_uid": "U3", "source_type": "task", "task_id": null, "task_code": "RP-10-003", "label_name": "三彩马", "length_mm": 420.0, "width_mm": 310.0, "height_mm": 280.0, "weight_kg": 24.0, "weight_source_g": 24000.0, "orientation_rule": "this_way_up", "stackable": true, "fragility_level": "normal"},
+            {"item_uid": "U4", "source_type": "task", "task_id": null, "task_code": "RP-10-004", "label_name": "白玉璧", "length_mm": 380.0, "width_mm": 300.0, "height_mm": 220.0, "weight_kg": 14.0, "weight_source_g": 14000.0, "orientation_rule": "any", "stackable": true, "fragility_level": "normal"},
+            {"item_uid": "U5", "source_type": "task", "task_id": null, "task_code": "RP-10-005", "label_name": "漆木盒", "length_mm": 360.0, "width_mm": 290.0, "height_mm": 240.0, "weight_kg": 12.0, "weight_source_g": 12000.0, "orientation_rule": "this_way_up", "stackable": false, "fragility_level": "high"},
+            {"item_uid": "U6", "source_type": "manual", "task_id": null, "task_code": "MANUAL-01", "label_name": "展具工具箱", "length_mm": 300.0, "width_mm": 260.0, "height_mm": 200.0, "weight_kg": 9.5, "weight_source_g": 9500.0, "orientation_rule": "any", "stackable": true, "fragility_level": "low"}
+        ]);
+
+        let solved = sidecar
+            .solve_crate_loading(&selected_crates, &six_items, 20.0)
+            .expect("solve 6 items");
+        assert_eq!(solved["summary"]["all_placed"].as_bool(), Some(true));
+        assert_eq!(solved["summary"]["placed_item_count"].as_i64(), Some(6));
+        assert_eq!(solved["summary"]["used_crate_count"].as_i64(), Some(1));
+        assert_eq!(solved["verification"]["passed"].as_bool(), Some(true));
+        assert_eq!(solved["verification"]["total_overlap_pairs"].as_i64(), Some(0));
+        assert_eq!(
+            solved["verification"]["total_orientation_violations"].as_i64(),
+            Some(0)
+        );
+        let cog = &solved["crates"][0]["center_of_gravity"];
+        assert!(cog["offset_x_pct"].as_f64().unwrap().abs() <= 10.0);
+        assert!(cog["offset_y_pct"].as_f64().unwrap().abs() <= 10.0);
+
+        // 3. Deliberately include 1 oversize item -> must be explicitly reported unplaced
+        let mut with_oversize = six_items.as_array().unwrap().clone();
+        with_oversize.push(json!({
+            "item_uid": "U_BIG",
+            "source_type": "manual",
+            "task_id": null,
+            "task_code": "BIG-001",
+            "label_name": "超大石刻",
+            "length_mm": 1500.0,
+            "width_mm": 900.0,
+            "height_mm": 800.0,
+            "weight_kg": 80.0,
+            "orientation_rule": "this_way_up",
+            "stackable": false,
+            "fragility_level": "high"
+        }));
+        let oversize_res = sidecar
+            .solve_crate_loading(&selected_crates, &Value::Array(with_oversize), 20.0)
+            .expect("solve with oversize item");
+        assert_eq!(oversize_res["summary"]["all_placed"].as_bool(), Some(false));
+        assert_eq!(oversize_res["summary"]["placed_item_count"].as_i64(), Some(6));
+        assert_eq!(oversize_res["summary"]["unplaced_item_count"].as_i64(), Some(1));
+        assert_eq!(
+            oversize_res["unplaced_items"][0]["task_code"].as_str(),
+            Some("BIG-001")
+        );
+        assert_eq!(
+            oversize_res["unplaced_items"][0]["reason_code"].as_str(),
+            Some("OVERSIZE_DIMENSIONS")
+        );
+
+        // 4. Save loading plan -> list -> recall -> re-export work order PDF
+        let saved = database
+            .save_loading_plan(&SaveLoadingPlanInput {
+                plan_name: "六件外展装载单".to_string(),
+                shipment_no: "TR-2026-888".to_string(),
+                gap_mm: 20.0,
+                selected_crates_json: selected_crates.to_string(),
+                items_json: six_items.to_string(),
+                result_json: solved.to_string(),
+                notes: "验收备注".to_string(),
+                created_by: "张工".to_string(),
+            })
+            .expect("save loading plan");
+        assert_eq!(saved.plan.placed_item_count, 6);
+        assert_eq!(saved.plan.shipment_no, "TR-2026-888");
+        assert_eq!(saved.items.len(), 6);
+
+        let all_plans = database.list_loading_plans().expect("list plans");
+        assert_eq!(all_plans.len(), 1);
+
+        let recalled = database
+            .get_loading_plan_detail(saved.plan.id)
+            .expect("recall loading plan");
+        let recalled_val: Value = serde_json::from_str(&recalled.result_json).unwrap();
+        let pdf_path = root.join("recalled_work_order.pdf");
+        let pdf_res = sidecar
+            .generate_loading_work_order_pdf(
+                &pdf_path.display().to_string(),
+                &json!({
+                    "plan_code": recalled.plan.plan_code,
+                    "plan_name": recalled.plan.plan_name,
+                    "shipment_no": recalled.plan.shipment_no,
+                    "created_by": recalled.plan.created_by,
+                    "notes": recalled.plan.notes,
+                }),
+                &recalled_val,
+            )
+            .expect("re-export work order pdf");
+        assert!(pdf_path.is_file());
+        assert_eq!(pdf_res["checklist_item_count"].as_i64(), Some(6));
+        assert!(pdf_res["file_size_bytes"].as_u64().unwrap() > 1000);
+
+        database
+            .delete_loading_plan(saved.plan.id)
+            .expect("delete loading plan");
+        assert!(database.list_loading_plans().unwrap().is_empty());
+
+        database
+            .delete_outer_crate(updated_crate.id)
+            .expect("delete outer crate");
 
         sidecar.shutdown();
         let _ = fs::remove_dir_all(&root);

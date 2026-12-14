@@ -785,6 +785,34 @@ impl SidecarManager {
         self.call("unpack_rppack", Some(payload))
     }
 
+    pub fn solve_crate_loading(
+        &self,
+        crates: &Value,
+        items: &Value,
+        gap_mm: f64,
+    ) -> Result<Value, String> {
+        let payload = json!({
+            "crates": crates,
+            "items": items,
+            "gap_mm": gap_mm,
+        });
+        self.call("solve_crate_loading", Some(payload))
+    }
+
+    pub fn generate_loading_work_order_pdf(
+        &self,
+        output_path: &str,
+        plan_meta: &Value,
+        loading_result: &Value,
+    ) -> Result<Value, String> {
+        let payload = json!({
+            "output_path": output_path,
+            "plan_meta": plan_meta,
+            "loading_result": loading_result,
+        });
+        self.call("generate_loading_work_order_pdf", Some(payload))
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {
