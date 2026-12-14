@@ -260,7 +260,7 @@ def verify_sheet_collisions(
     polys: list[tuple[str, np.ndarray]] = []
 
     for part in placed_parts:
-        code = str(part.get("layer_code") or f"L{part.get('layer_index', 0)}")
+        code = str(part.get("part_code") or part.get("layer_code") or f"L{part.get('layer_index', 0)}")
         poly = np.asarray(part["placed_polyline_mm"], dtype=np.float64)
         polys.append((code, poly))
 

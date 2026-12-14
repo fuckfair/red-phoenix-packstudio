@@ -62,6 +62,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "db-updated"): void;
   (e: "open-task-design", task: PackagingTask): void;
+  (e: "open-batch-nesting", taskIds: number[]): void;
+  (e: "open-batch-record", batchId: number): void;
   (e: "select-task", taskId: number | null): void;
   (e: "draft-changed", draftJson: string | null): void;
 }>();
@@ -104,6 +106,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   finalized_forced_unfinalized_material: "未定版材料强制通过定稿",
   version_created: "新建设计版本",
   box_design_saved: "保存箱体/囊匣计算",
+  batch_nesting_allocated: "拼板耗材成本分摊",
   rppack_exported: "导出 .rppack",
   rppack_imported: "导入 .rppack",
 };
@@ -398,6 +401,22 @@ const labelPrintSummary = computed(() => {
     pageDesc: `热敏单页 ${tw}×${th} mm`,
   };
 });
+
+function handleOpenMultiTaskNesting(): void {
+  const ids =
+    batchSelectedIds.value.length > 0
+      ? [...batchSelectedIds.value]
+      : selectedTask.value
+        ? [selectedTask.value.id]
+        : [];
+  emit("open-batch-nesting", ids);
+}
+
+function handleOpenBatchRecord(batchId: number | null): void {
+  if (batchId !== null) {
+    emit("open-batch-record", batchId);
+  }
+}
 
 function formatBoxOuterDims(task: PackagingTask): string {
   if (
@@ -1491,6 +1510,19 @@ onBeforeUnmount(() => {
         <div class="header-actions">
           <button
             type="button"
+            :class="batchSelectedIds.length > 0 ? 'btn-batch-nest active' : 'btn-secondary'"
+            :disabled="busyAction || tasks.length === 0"
+            title="勾选多个任务后按材料与板厚拼板排版、分摊耗材成本并导出 DXF"
+            @click="handleOpenMultiTaskNesting"
+          >
+            {{
+              batchSelectedIds.length > 0
+                ? `多任务拼板 (${batchSelectedIds.length})`
+                : "多任务拼板"
+            }}
+          </button>
+          <button
+            type="button"
             class="btn-secondary"
             :disabled="busyAction || tasks.length === 0"
             @click="openLabelPrintModal()"
@@ -1661,6 +1693,12 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <div class="sub-text">{{ task.equipment_name || "未绑定设备" }}</div>
+                <div v-if="task.material_area_mm2 !== null" class="sub-text cost-inline-tag">
+                  耗材 {{ (task.material_area_mm2 / 1_000_000).toFixed(4) }} ㎡
+                  <template v-if="task.material_cost_cny !== null">
+                    · ¥{{ task.material_cost_cny.toFixed(2) }}
+                  </template>
+                </div>
               </td>
               <td>{{ task.assignee || "—" }}</td>
               <td class="col-actions" @click.stop>
@@ -2097,6 +2135,79 @@ onBeforeUnmount(() => {
             </template>
             <div v-else class="sub-text" style="margin-top: 6px;">
               尚未保存箱体/囊匣计算结果。点击右上角「配置 / 编辑箱体」计算内外尺寸并写入任务与作业单 PDF。
+            </div>
+          </div>
+
+          <!-- Material Cost Allocation Summary (material cost only, no labor) -->
+          <div v-if="!isCreatingNew && selectedDetail" class="design-summary-card cost-summary-card">
+            <div class="box-summary-head">
+              <div class="card-section-title" style="margin: 0;">
+                耗材分摊与材料成本（仅材料费 · 不含人工）
+              </div>
+              <button
+                v-if="selectedDetail.task.cost_source_batch_id !== null"
+                type="button"
+                class="btn-link"
+                @click="handleOpenBatchRecord(selectedDetail.task.cost_source_batch_id)"
+              >
+                回看批次 {{ selectedDetail.task.cost_source_batch_code || `#${selectedDetail.task.cost_source_batch_id}` }} →
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn-link"
+                @click="emit('open-batch-nesting', [selectedDetail.task.id])"
+              >
+                去多任务拼板 →
+              </button>
+            </div>
+            <template v-if="selectedDetail.task.material_area_mm2 !== null">
+              <div class="kv-grid" style="margin-top: 8px;">
+                <div class="kv-item">
+                  <span class="kv-label">分摊耗材面积</span>
+                  <span class="kv-val mono-val">
+                    {{ (selectedDetail.task.material_area_mm2 / 1_000_000).toFixed(4) }} ㎡
+                    ({{ selectedDetail.task.material_area_mm2.toFixed(0) }} mm²)
+                  </span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">材料成本（不含人工）</span>
+                  <span class="kv-val mono-val cost-highlight">
+                    {{
+                      selectedDetail.task.material_cost_cny !== null
+                        ? `¥${selectedDetail.task.material_cost_cny.toFixed(2)}`
+                        : "未设材料单价"
+                    }}
+                  </span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">核算材料 / 单价</span>
+                  <span class="kv-val">
+                    {{ selectedDetail.task.cost_material_name || selectedDetail.task.material_name || "—" }}
+                    <template v-if="selectedDetail.task.cost_sheet_thickness_mm !== null">
+                      ({{ selectedDetail.task.cost_sheet_thickness_mm.toFixed(1) }} mm)
+                    </template>
+                    ·
+                    {{
+                      selectedDetail.task.material_unit_price_cny_m2 !== null
+                        ? `¥${selectedDetail.task.material_unit_price_cny_m2.toFixed(2)}/㎡`
+                        : "未设单价"
+                    }}
+                  </span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">来源生产批次 / 核算时间</span>
+                  <span class="kv-val">
+                    {{ selectedDetail.task.cost_source_batch_code || "—" }}
+                    <template v-if="selectedDetail.task.cost_updated_at">
+                      · {{ selectedDetail.task.cost_updated_at }}
+                    </template>
+                  </span>
+                </div>
+              </div>
+            </template>
+            <div v-else class="sub-text" style="margin-top: 6px;">
+              尚未参与多任务拼板成本分摊。勾选多个任务点击顶部「多任务拼板」并保存生产批次后，将自动写入任务与作业单 PDF。
             </div>
           </div>
 
@@ -4347,5 +4458,36 @@ button:disabled {
   color: var(--text-primary);
   font-size: 12px;
   line-height: 1.4;
+}
+
+.btn-batch-nest.active {
+  appearance: none;
+  border: 1px solid #1d4ed8;
+  background: #eff6ff;
+  color: #1d4ed8;
+  padding: 7px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-batch-nest.active:hover:not(:disabled) {
+  background: #dbeafe;
+}
+
+.cost-inline-tag {
+  color: #1d4ed8;
+  font-weight: 500;
+}
+
+.cost-summary-card {
+  border-color: #bfdbfe;
+  background: #f8fbff;
+}
+
+.cost-highlight {
+  color: #1d4ed8;
+  font-weight: 700;
 }
 </style>

@@ -35,6 +35,10 @@ from .dxf_export import (
 from .job_sheet import generate_job_sheet_pdf
 from .label_pdf import generate_labels_pdf
 from .layers import generate_layer_plan
+from .multi_nesting import (
+    export_multi_task_nested_dxf,
+    nest_multi_task_layers,
+)
 from .nesting import (
     DEFAULT_MARGIN_MM,
     DEFAULT_PART_GAP_MM,
@@ -271,6 +275,36 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
+        if method == "nest_multi_task_layers":
+            params = _require_params(request)
+            result = nest_multi_task_layers(
+                tasks=params["tasks"],
+                sheet_length_mm=float(params.get("sheet_length_mm", DEFAULT_SHEET_LENGTH_MM)),
+                sheet_width_mm=float(params.get("sheet_width_mm", DEFAULT_SHEET_WIDTH_MM)),
+                margin_mm=float(params.get("margin_mm", DEFAULT_MARGIN_MM)),
+                part_gap_mm=float(params.get("part_gap_mm", DEFAULT_PART_GAP_MM)),
+                kerf_mm=float(params.get("kerf_mm", 0.0)),
+                allow_rotation=bool(params.get("allow_rotation", True)),
+                equipment=params.get("equipment"),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "export_multi_task_nested_dxf":
+            params = _require_params(request)
+            raw_exported_at = params.get("exported_at")
+            exported_at = str(raw_exported_at) if raw_exported_at is not None else None
+            result = export_multi_task_nested_dxf(
+                output_dir=str(params["output_dir"]),
+                multi_nesting_result=params["multi_nesting_result"],
+                batch_code=str(params.get("batch_code", "")),
+                equipment_name=str(params.get("equipment_name", "")),
+                chord_tolerance_mm=float(
+                    params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
+                ),
+                exported_at=exported_at,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
         if method == "generate_job_sheet_pdf":
             params = _require_params(request)
             raw_px = params.get("px_per_mm")
@@ -289,6 +323,7 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 layer_plan=params.get("layer_plan"),
                 nesting_result=params.get("nesting_result"),
                 box_design=params.get("box_design"),
+                material_cost=params.get("material_cost"),
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
                 chord_tolerance_mm=float(
@@ -316,6 +351,7 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 layer_plan=params.get("layer_plan"),
                 nesting_result=params.get("nesting_result"),
                 box_design=params.get("box_design"),
+                material_cost=params.get("material_cost"),
                 photo_path=params.get("photo_path"),
                 photo_filename=params.get("photo_filename"),
                 offset_mm=float(params.get("offset_mm", 0.0)),

@@ -500,6 +500,7 @@ def generate_job_sheet_pdf(
     layer_plan: Mapping[str, Any] | None = None,
     nesting_result: Mapping[str, Any] | None = None,
     box_design: Mapping[str, Any] | None = None,
+    material_cost: Mapping[str, Any] | None = None,
     offset_mm: float = 0.0,
     tolerance_mm: float = 0.5,
     chord_tolerance_mm: float = 0.1,
@@ -917,27 +918,64 @@ def generate_job_sheet_pdf(
     status_rep_str = f"{mat_status_lbl}" + (f" · {rep_no}" if rep_no else "") + (f" ({rep_valid})" if rep_valid else "")
 
     row_y = tbl_y + 5.4
-    row_h_bom = 7.4
+    row_h_bom = 6.2
     canvas.set_fill_rgb(1.0, 0.99, 0.96) if has_unfinalized else canvas.set_fill_rgb(1.0, 1.0, 1.0)
     canvas.fill_stroke_rect_mm(tbl_x, row_y, tbl_w, row_h_bom)
     bom_vals = [mat_disp, mat_type, mat_supplier, mat_thick_str, dens_ph_str, sheet_usage_str, status_rep_str]
     cx_cursor = tbl_x
     canvas.set_fill_rgb(0.12, 0.16, 0.24)
     for val, cw in zip(bom_vals, bom_widths):
-        canvas.draw_text_mm(val, cx_cursor + 1.5, row_y + 4.9, 6.4, max_width_mm=cw - 2.5)
+        canvas.draw_text_mm(val, cx_cursor + 1.5, row_y + 4.3, 6.3, max_width_mm=cw - 2.5)
         cx_cursor += cw
 
-    # Summary footnote inside BOM section
+    # Summary footnotes inside BOM section (Line 1: liner height + contour area; Line 2: consumable allocation & material cost)
     total_liner_h = float((layer_plan or {}).get("total_liner_height_mm", 0.0))
     excess_h = float((layer_plan or {}).get("height_excess_mm", 0.0))
     total_contour_area = float((nesting_result or {}).get("total_contour_area_mm2", 0.0))
     bom_note = (
         f"内衬总高度：{total_liner_h:.1f} mm（高度余量 +{excess_h:.1f} mm）"
         + (f"  |  各层净切割面积合计：{total_contour_area / 100.0:.1f} cm²（{total_contour_area:.0f} mm²）" if total_contour_area > 0 else "")
-        + (f"  |  注意：材料处于「{MATERIAL_UNFINALIZED_TAG}」状态，正式投产前须确认材料牌号与检测报告。" if has_unfinalized else "")
+        + (f"  |  注意：材料处于「{MATERIAL_UNFINALIZED_TAG}」状态，投产前须核定。" if has_unfinalized else "")
     )
     canvas.set_fill_rgb(0.66, 0.32, 0.04) if has_unfinalized else canvas.set_fill_rgb(0.36, 0.42, 0.52)
-    canvas.draw_text_mm(bom_note, tbl_x, row3_y + row3_h - 2.4, 6.2, max_width_mm=tbl_w)
+    canvas.draw_text_mm(bom_note, tbl_x, row3_y + row3_h - 4.7, 6.0, max_width_mm=tbl_w)
+
+    # Consumable area & material cost line (material cost only, no labor)
+    mc = material_cost or {}
+    raw_alloc_mm2 = mc.get("material_area_mm2")
+    raw_unit_price = mc.get("unit_price_cny_m2")
+    if raw_unit_price is None:
+        raw_unit_price = mat.get("unit_price_cny_m2")
+    raw_cost_cny = mc.get("material_cost_cny")
+    batch_code_str = str(mc.get("batch_code") or "").strip()
+
+    cost_parts: list[str] = []
+    if raw_alloc_mm2 is not None and float(raw_alloc_mm2) > 0:
+        alloc_mm2 = float(raw_alloc_mm2)
+        alloc_m2 = alloc_mm2 / 1_000_000.0
+        cost_parts.append(f"分摊耗材面积：{alloc_m2:.4f} ㎡（{alloc_mm2:.0f} mm²）")
+    if raw_unit_price is not None:
+        cost_parts.append(f"材料单价：¥{float(raw_unit_price):.2f}/㎡")
+    if raw_cost_cny is not None:
+        cost_parts.append(f"材料成本：¥{float(raw_cost_cny):.2f}（仅材料费，不含人工）")
+    elif raw_alloc_mm2 is not None and float(raw_alloc_mm2) > 0:
+        cost_parts.append("材料成本：未设单价")
+    if batch_code_str:
+        cost_parts.append(f"来源拼板批次：{batch_code_str}")
+
+    if cost_parts:
+        cost_line = "  |  ".join(cost_parts)
+        canvas.set_fill_rgb(0.10, 0.24, 0.48)
+        canvas.draw_text_mm(cost_line, tbl_x, row3_y + row3_h - 1.5, 6.1, bold_ascii=True, max_width_mm=tbl_w)
+    else:
+        canvas.set_fill_rgb(0.46, 0.52, 0.60)
+        canvas.draw_text_mm(
+            "耗材分摊与材料成本：尚未参与多任务拼板分摊（可在「拼板批次」保存批次后自动写入任务与作业单，仅计材料费）",
+            tbl_x,
+            row3_y + row3_h - 1.5,
+            5.9,
+            max_width_mm=tbl_w,
+        )
 
     # -----------------------------------------------------------------------
     # ROW 4 (y = 161.5 .. 213.5 mm): Layer Schedule Table
@@ -1264,6 +1302,7 @@ def generate_job_sheet_pdf(
         "qr_module_count": qr_modules,
         "has_sample_photo": has_embedded_photo,
         "has_box_design": normalized_box is not None,
+        "has_material_cost": bool(raw_alloc_mm2 is not None or raw_cost_cny is not None),
         "equipment_name": eq_name,
         "material_name": mat_name,
         "material_unfinalized": has_unfinalized,

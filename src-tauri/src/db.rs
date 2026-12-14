@@ -61,6 +61,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0010_box_calculation",
         sql: include_str!("../migrations/0010_box_calculation.sql"),
     },
+    Migration {
+        version: 11,
+        name: "0011_nesting_batches_and_cost",
+        sql: include_str!("../migrations/0011_nesting_batches_and_cost.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -161,6 +166,8 @@ pub struct MaterialProfile {
     pub test_report_no: String,
     pub test_report_valid_until: String,
     pub status: String,
+    #[serde(default)]
+    pub unit_price_cny_m2: Option<f64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -177,6 +184,8 @@ pub struct MaterialInput {
     pub test_report_no: String,
     pub test_report_valid_until: String,
     pub status: String,
+    #[serde(default)]
+    pub unit_price_cny_m2: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,7 +228,7 @@ const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, pho
 
 const MATERIAL_COLUMNS: &str = "id, name, material_type, grade, supplier, density_kg_m3, \
     thickness_specs_mm_json, ph_value, test_report_no, test_report_valid_until, \
-    status, created_at, updated_at";
+    status, unit_price_cny_m2, created_at, updated_at";
 
 const EQUIPMENT_COLUMNS: &str = "id, name, equipment_type, model, bed_length_mm, bed_width_mm, \
     max_thickness_mm, kerf_mm, output_format, status, created_at, updated_at";
@@ -289,8 +298,9 @@ fn row_to_material(row: &Row<'_>) -> rusqlite::Result<MaterialProfile> {
         test_report_no: row.get(8)?,
         test_report_valid_until: row.get(9)?,
         status: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        unit_price_cny_m2: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 
@@ -733,6 +743,67 @@ impl DatabaseState {
             .lock()
             .map_err(|_| "database mutex poisoned".to_string())?;
         crate::tasks_db::import_task_package_conn(&mut conn, pkg)
+    }
+
+    pub fn save_nesting_batch(
+        &self,
+        input: &crate::batches_db::SaveNestingBatchInput,
+    ) -> Result<crate::batches_db::NestingBatchDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::batches_db::save_nesting_batch_conn(&mut conn, input)
+    }
+
+    pub fn list_nesting_batches(
+        &self,
+    ) -> Result<Vec<crate::batches_db::NestingBatchSummary>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::batches_db::list_nesting_batches_conn(&conn)
+    }
+
+    pub fn get_nesting_batch_detail(
+        &self,
+        batch_id: i64,
+    ) -> Result<crate::batches_db::NestingBatchDetail, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::batches_db::get_nesting_batch_detail_conn(&conn, batch_id)
+    }
+
+    pub fn delete_nesting_batch(&self, batch_id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::batches_db::delete_nesting_batch_conn(&conn, batch_id)
+    }
+
+    pub fn list_cost_report_months(
+        &self,
+    ) -> Result<Vec<crate::batches_db::CostReportMonthOption>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::batches_db::list_cost_report_months_conn(&conn)
+    }
+
+    pub fn get_monthly_cost_report(
+        &self,
+        month: &str,
+    ) -> Result<crate::batches_db::MonthlyCostReport, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::batches_db::get_monthly_cost_report_conn(&conn, month)
     }
 
     pub fn db_path(&self) -> &Path {
@@ -1360,6 +1431,7 @@ struct ValidatedMaterialInput {
     test_report_no: String,
     test_report_valid_until: String,
     status: String,
+    unit_price_cny_m2: Option<f64>,
 }
 
 fn validate_material_input(input: &MaterialInput) -> Result<ValidatedMaterialInput, String> {
@@ -1406,6 +1478,16 @@ fn validate_material_input(input: &MaterialInput) -> Result<ValidatedMaterialInp
         None => None,
     };
 
+    let unit_price_cny_m2 = match input.unit_price_cny_m2 {
+        Some(v) => {
+            if !v.is_finite() || v < 0.0 {
+                return Err("材料单价必须为大于等于 0 的数值（元/㎡）".to_string());
+            }
+            Some((v * 100.0).round() / 100.0)
+        }
+        None => None,
+    };
+
     let mut specs: Vec<f64> = Vec::new();
     for raw in &input.thickness_specs_mm {
         if !raw.is_finite() || *raw <= 0.0 {
@@ -1433,6 +1515,7 @@ fn validate_material_input(input: &MaterialInput) -> Result<ValidatedMaterialInp
         test_report_no: input.test_report_no.trim().to_string(),
         test_report_valid_until: input.test_report_valid_until.trim().to_string(),
         status,
+        unit_price_cny_m2,
     })
 }
 
@@ -1473,8 +1556,8 @@ pub(crate) fn create_material_conn(
         "INSERT INTO materials (
              name, material_type, grade, supplier, density_kg_m3,
              thickness_specs_mm_json, ph_value, test_report_no,
-             test_report_valid_until, status
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             test_report_valid_until, status, unit_price_cny_m2
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             v.name,
             v.material_type,
@@ -1486,6 +1569,7 @@ pub(crate) fn create_material_conn(
             v.test_report_no,
             v.test_report_valid_until,
             v.status,
+            v.unit_price_cny_m2,
         ],
     )
     .map_err(|err| format!("failed to create material: {err}"))?;
@@ -1512,8 +1596,9 @@ fn update_material_conn(
                  test_report_no = ?8,
                  test_report_valid_until = ?9,
                  status = ?10,
+                 unit_price_cny_m2 = ?11,
                  updated_at = datetime('now')
-             WHERE id = ?11",
+             WHERE id = ?12",
             params![
                 v.name,
                 v.material_type,
@@ -1525,6 +1610,7 @@ fn update_material_conn(
                 v.test_report_no,
                 v.test_report_valid_until,
                 v.status,
+                v.unit_price_cny_m2,
                 id,
             ],
         )
@@ -1835,14 +1921,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 10);
+        assert_eq!(v1, 11);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 10);
+        assert_eq!(v2, 11);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 10);
-        assert_eq!(status.applied_migrations, 10);
+        assert_eq!(status.schema_version, 11);
+        assert_eq!(status.applied_migrations, 11);
         assert!(!status.sqlite_version.is_empty());
 
         // Built-in placeholder EPE-DEFAULT must exist with draft status and 10/20/30/50mm specs.
@@ -2048,8 +2134,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v10 should succeed");
-        assert_eq!(ver, 10);
+        let ver = run_migrations(&mut conn).expect("upgrade to v11 should succeed");
+        assert_eq!(ver, 11);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
@@ -2084,6 +2170,7 @@ mod tests {
                 test_report_no: "ODD-2026-008".to_string(),
                 test_report_valid_until: "2028-12-31".to_string(),
                 status: "active".to_string(),
+                unit_price_cny_m2: Some(68.5),
             },
         )
         .expect("create material should succeed");
@@ -2098,6 +2185,7 @@ mod tests {
         assert_eq!(created.test_report_no, "ODD-2026-008");
         assert_eq!(created.test_report_valid_until, "2028-12-31");
         assert_eq!(created.status, "active");
+        assert_eq!(created.unit_price_cny_m2, Some(68.5));
 
         let updated = update_material_conn(
             &conn,
@@ -2113,6 +2201,7 @@ mod tests {
                 test_report_no: "PAT-2026-019".to_string(),
                 test_report_valid_until: "2029-06-30".to_string(),
                 status: "retired".to_string(),
+                unit_price_cny_m2: Some(120.0),
             },
         )
         .expect("update material should succeed");
@@ -2120,8 +2209,9 @@ mod tests {
         assert_eq!(updated.material_type, "barrier");
         assert_eq!(updated.status, "retired");
         assert_eq!(updated.thickness_specs_mm, vec![1.0, 2.0]);
+        assert_eq!(updated.unit_price_cny_m2, Some(120.0));
 
-        // Invalid pH / empty specs must be rejected.
+        // Invalid pH / empty specs / negative unit price must be rejected.
         assert!(create_material_conn(
             &conn,
             &MaterialInput {
@@ -2135,6 +2225,24 @@ mod tests {
                 test_report_no: "".to_string(),
                 test_report_valid_until: "".to_string(),
                 status: "draft".to_string(),
+                unit_price_cny_m2: None,
+            }
+        )
+        .is_err());
+        assert!(create_material_conn(
+            &conn,
+            &MaterialInput {
+                name: "负单价材料".to_string(),
+                material_type: "cushion".to_string(),
+                grade: "".to_string(),
+                supplier: "".to_string(),
+                density_kg_m3: Some(25.0),
+                thickness_specs_mm: vec![20.0],
+                ph_value: Some(7.0),
+                test_report_no: "".to_string(),
+                test_report_valid_until: "".to_string(),
+                status: "active".to_string(),
+                unit_price_cny_m2: Some(-10.0),
             }
         )
         .is_err());
@@ -2243,6 +2351,7 @@ mod tests {
                 test_report_no: "ODD-2026-01".to_string(),
                 test_report_valid_until: "2029-12-31".to_string(),
                 status: "active".to_string(),
+                unit_price_cny_m2: Some(50.0),
             },
         )
         .expect("create active material");
@@ -2456,6 +2565,7 @@ mod tests {
                 test_report_no: "RP-LAB-100".to_string(),
                 test_report_valid_until: "2028-12-31".to_string(),
                 status: "active".to_string(),
+                unit_price_cny_m2: Some(42.0),
             },
         )
         .expect("create active material");

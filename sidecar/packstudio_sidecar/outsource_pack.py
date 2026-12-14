@@ -56,6 +56,7 @@ def _build_bom_csv(
     warnings: list[dict[str, str]],
     exported_at: str,
     box_design: Mapping[str, Any] | None = None,
+    material_cost: Mapping[str, Any] | None = None,
 ) -> str:
     """Build UTF-8-with-BOM CSV string containing Material BOM, Sheet usage, and Layer schedule."""
     buf = io.StringIO()
@@ -89,8 +90,13 @@ def _build_bom_csv(
         "材料名称", "牌号", "类型", "供应商", "密度 (kg/m³)", "pH",
         "单层板厚 (mm)", "器物高度 (mm)", "内衬总高 (mm)",
         "板材长 (mm)", "板材宽 (mm)", "用板张数", "排版利用率 (%)",
+        "材料单价 (元/㎡)", "分摊耗材面积 (㎡)", "材料成本 (元·不含人工)",
         "材料状态", "检测报告编号", "报告有效期",
     ])
+    mc = material_cost or {}
+    mc_price = mc.get("unit_price_cny_m2") if mc.get("unit_price_cny_m2") is not None else mat.get("unit_price_cny_m2")
+    mc_area_mm2 = mc.get("material_area_mm2")
+    mc_cost = mc.get("material_cost_cny")
     writer.writerow([
         mat_name,
         str(mat.get("grade") or ""),
@@ -105,6 +111,9 @@ def _build_bom_csv(
         f"{sheet_wid:.1f}" if sheet_wid > 0 else "",
         str(sheet_cnt) if sheet_cnt > 0 else "",
         f"{util_pct:.2f}" if sheet_cnt > 0 else "",
+        "" if mc_price is None else f"{float(mc_price):.2f}",
+        "" if mc_area_mm2 is None else f"{float(mc_area_mm2) / 1_000_000.0:.6f}",
+        "" if mc_cost is None else f"{float(mc_cost):.2f}",
         mat_status,
         str(mat.get("test_report_no") or ""),
         str(mat.get("test_report_valid_until") or ""),
@@ -213,6 +222,7 @@ def export_outsource_package(
     layer_plan: Mapping[str, Any] | None = None,
     nesting_result: Mapping[str, Any] | None = None,
     box_design: Mapping[str, Any] | None = None,
+    material_cost: Mapping[str, Any] | None = None,
     photo_path: str | None = None,
     photo_filename: str | None = None,
     offset_mm: float = 0.0,
@@ -334,6 +344,7 @@ def export_outsource_package(
             layer_plan=layer_plan,
             nesting_result=nesting_result,
             box_design=box_design,
+            material_cost=material_cost,
             offset_mm=float(offset_mm),
             tolerance_mm=float(tolerance_mm),
             chord_tolerance_mm=float(chord_tolerance_mm),
@@ -357,6 +368,7 @@ def export_outsource_package(
             warnings=warnings,
             exported_at=safe_time,
             box_design=box_design,
+            material_cost=material_cost,
         )
         bom_csv_path.write_text(bom_csv_text, encoding="utf-8")
 
@@ -408,6 +420,7 @@ def export_outsource_package(
                 else None
             ),
             "box_design": dict(box_design) if isinstance(box_design, Mapping) else None,
+            "material_cost": dict(material_cost) if isinstance(material_cost, Mapping) else None,
             "warnings": warnings,
         }
         bom_json_path.write_text(

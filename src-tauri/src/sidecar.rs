@@ -555,6 +555,54 @@ impl SidecarManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn nest_multi_task_layers(
+        &self,
+        tasks: &Value,
+        sheet_length_mm: f64,
+        sheet_width_mm: f64,
+        margin_mm: f64,
+        part_gap_mm: f64,
+        kerf_mm: f64,
+        allow_rotation: bool,
+        equipment: Option<&Value>,
+    ) -> Result<Value, String> {
+        self.call(
+            "nest_multi_task_layers",
+            Some(json!({
+                "tasks": tasks,
+                "sheet_length_mm": sheet_length_mm,
+                "sheet_width_mm": sheet_width_mm,
+                "margin_mm": margin_mm,
+                "part_gap_mm": part_gap_mm,
+                "kerf_mm": kerf_mm,
+                "allow_rotation": allow_rotation,
+                "equipment": equipment,
+            })),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_multi_task_nested_dxf(
+        &self,
+        output_dir: &str,
+        multi_nesting_result: &Value,
+        batch_code: &str,
+        equipment_name: &str,
+        chord_tolerance_mm: Option<f64>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "output_dir": output_dir,
+            "multi_nesting_result": multi_nesting_result,
+            "batch_code": batch_code,
+            "equipment_name": equipment_name,
+        });
+        if let (Some(obj), Some(ct)) = (payload.as_object_mut(), chord_tolerance_mm) {
+            obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+        }
+        self.call("export_multi_task_nested_dxf", Some(payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_job_sheet_pdf(
         &self,
         output_path: &str,
@@ -568,6 +616,7 @@ impl SidecarManager {
         layer_plan: Option<&Value>,
         nesting_result: Option<&Value>,
         box_design: Option<&Value>,
+        material_cost: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -586,6 +635,7 @@ impl SidecarManager {
             "layer_plan": layer_plan,
             "nesting_result": nesting_result,
             "box_design": box_design,
+            "material_cost": material_cost,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -611,6 +661,7 @@ impl SidecarManager {
         layer_plan: Option<&Value>,
         nesting_result: Option<&Value>,
         box_design: Option<&Value>,
+        material_cost: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -629,6 +680,7 @@ impl SidecarManager {
             "layer_plan": layer_plan,
             "nesting_result": nesting_result,
             "box_design": box_design,
+            "material_cost": material_cost,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -1171,6 +1223,7 @@ mod tests {
                 Some(&layer_plan),
                 Some(&nested),
                 None,
+                None,
                 5.0,
                 0.5,
                 Some(0.1),
@@ -1199,6 +1252,7 @@ mod tests {
                 Some(&eq_val),
                 Some(&layer_plan),
                 Some(&nested),
+                None,
                 None,
                 5.0,
                 0.5,

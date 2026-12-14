@@ -1067,6 +1067,7 @@ mod tests {
                 test_report_no: "RPT-2026-01".to_string(),
                 test_report_valid_until: "2028-12-31".to_string(),
                 status: "active".to_string(),
+                unit_price_cny_m2: Some(48.0),
             })
             .unwrap();
         let eq = db
