@@ -50,6 +50,7 @@ from .nesting import (
     nest_layers_on_sheets,
 )
 from .outsource_pack import export_outsource_package
+from .profile import extract_height_profile
 from .project_package import export_rppack, unpack_rppack
 
 
@@ -182,11 +183,26 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 ),
                 material_name=material_name,
                 material_status=material_status,
+                support_blocks=params.get("support_blocks"),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "extract_height_profile":
+            params = _require_params(request)
+            result = extract_height_profile(
+                artifact_height_mm=float(params["artifact_height_mm"]),
+                sheet_thickness_mm=float(params["sheet_thickness_mm"]),
+                front_polyline_mm=params.get("front_polyline_mm"),
+                side_polyline_mm=params.get("side_polyline_mm"),
+                top_bbox_mm=params.get("top_bbox_mm"),
+                output_samples=int(params.get("output_samples", 40)),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
         if method == "generate_layer_plan":
             params = _require_params(request)
+            raw_prof_mode = params.get("profile_mode")
+            raw_prof_fallback = params.get("profile_fallback_reason")
             result = generate_layer_plan(
                 base_polyline_mm=params["base_polyline_mm"],
                 artifact_height_mm=float(params["artifact_height_mm"]),
@@ -194,6 +210,11 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 default_offset_mm=float(params.get("default_offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
                 layer_overrides=params.get("layer_overrides"),
+                profile_layer_scales=params.get("profile_layer_scales"),
+                profile_mode=str(raw_prof_mode) if raw_prof_mode is not None else None,
+                profile_fallback_reason=(
+                    str(raw_prof_fallback) if raw_prof_fallback is not None else None
+                ),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
@@ -326,6 +347,7 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 nesting_result=params.get("nesting_result"),
                 box_design=params.get("box_design"),
                 material_cost=params.get("material_cost"),
+                orientation_record=params.get("orientation_record"),
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
                 chord_tolerance_mm=float(
@@ -354,6 +376,7 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 nesting_result=params.get("nesting_result"),
                 box_design=params.get("box_design"),
                 material_cost=params.get("material_cost"),
+                orientation_record=params.get("orientation_record"),
                 photo_path=params.get("photo_path"),
                 photo_filename=params.get("photo_filename"),
                 offset_mm=float(params.get("offset_mm", 0.0)),

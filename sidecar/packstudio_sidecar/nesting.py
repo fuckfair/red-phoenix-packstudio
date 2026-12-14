@@ -31,6 +31,7 @@ from .contour import (
 from .dxf_export import (
     DEFAULT_DXF_CHORD_TOLERANCE_MM,
     MATERIAL_UNFINALIZED_TAG,
+    SUPPORT_DXF_LAYER,
     _add_bbox_and_dimensions,
     _init_mm_dxf_document,
     _is_material_unfinalized,
@@ -41,6 +42,7 @@ from .dxf_export import (
     _validate_polyline_mm,
     decimate_closed_polyline_mm,
 )
+from .layers import support_block_to_polyline_mm
 
 DEFAULT_SHEET_LENGTH_MM = 2000.0
 DEFAULT_SHEET_WIDTH_MM = 1200.0
@@ -437,9 +439,28 @@ def nest_layers_on_sheets(
     for idx, layer in enumerate(layers, start=1):
         layer_idx = int(layer.get("layer_index", idx))
         layer_code = str(layer.get("layer_code") or f"L{layer_idx}")
+        raw_layer_pts = _validate_polyline_mm(layer["polyline_mm"])
+        layer_img_min_x = float(np.min(raw_layer_pts[:, 0]))
+        layer_img_max_y = float(np.max(raw_layer_pts[:, 1]))
         local_poly, w_mm, h_mm, area_mm2, perimeter_mm = _normalize_part_polygon_mm(
             layer["polyline_mm"]
         )
+
+        local_supports: list[dict[str, Any]] = []
+        for s_idx, sb in enumerate(layer.get("support_blocks") or [], start=1):
+            if not isinstance(sb, Mapping):
+                continue
+            sb_img = support_block_to_polyline_mm(sb)
+            sb_cad = _to_cad_coords(sb_img, origin_min_x=layer_img_min_x, origin_max_y=layer_img_max_y)
+            local_supports.append(
+                {
+                    "id": str(sb.get("id") or f"{layer_code.lower()}-sup-{s_idx}"),
+                    "label": str(sb.get("label") or f"S{s_idx}"),
+                    "shape": str(sb.get("shape") or "rect"),
+                    "assembly_order": max(1, int(sb.get("assembly_order", s_idx) or s_idx)),
+                    "local_poly": sb_cad,
+                }
+            )
 
         fits_0 = (w_mm <= usable_len + 1e-6) and (h_mm <= usable_wid + 1e-6)
         fits_90 = bool(allow_rotation) and (h_mm <= usable_len + 1e-6) and (w_mm <= usable_wid + 1e-6)
@@ -471,6 +492,7 @@ def nest_layers_on_sheets(
                 "z_start_mm": float(layer.get("z_start_mm", 0.0)),
                 "z_end_mm": float(layer.get("z_end_mm", 0.0)),
                 "local_poly": local_poly,
+                "local_supports": local_supports,
                 "orig_w_mm": w_mm,
                 "orig_h_mm": h_mm,
                 "area_mm2": area_mm2,
@@ -605,6 +627,29 @@ def nest_layers_on_sheets(
             )
 
         placed_poly: np.ndarray = best_action["poly"]
+        placed_supports: list[dict[str, Any]] = []
+        for sb in part.get("local_supports") or []:
+            sb_local: np.ndarray = sb["local_poly"]
+            if int(best_action["rot"]) == 90:
+                sb_rot = np.empty_like(sb_local)
+                sb_rot[:, 0] = part["orig_h_mm"] - sb_local[:, 1]
+                sb_rot[:, 1] = sb_local[:, 0]
+            else:
+                sb_rot = sb_local.copy()
+            sb_rot[:, 0] = np.round(sb_rot[:, 0] + best_action["tx"], 4)
+            sb_rot[:, 1] = np.round(sb_rot[:, 1] + best_action["ty"], 4)
+            placed_supports.append(
+                {
+                    "id": sb["id"],
+                    "label": sb["label"],
+                    "shape": sb["shape"],
+                    "assembly_order": sb["assembly_order"],
+                    "placed_polyline_mm": [
+                        [round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in sb_rot
+                    ],
+                }
+            )
+
         placed_record = {
             "layer_index": part["layer_index"],
             "layer_code": part["layer_code"],
@@ -632,6 +677,7 @@ def nest_layers_on_sheets(
             "placed_polyline_mm": [
                 [round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in placed_poly
             ],
+            "placed_support_blocks": placed_supports,
         }
         sheet["parts"].append(placed_record)
         sheet["polys"].append(placed_poly)
@@ -895,6 +941,32 @@ def export_nested_sheet_dxf(
             label_str = f"{part['layer_code']} ({safe_task}){rot_tag}"
             txt = msp.add_text(label_str, height=round(part_txt_h, 3), dxfattribs={"layer": "MARK"})
             txt.set_placement((round(cx, 4), round(cy, 4)), align=TextEntityAlignment.MIDDLE_CENTER)
+
+            for sb in part.get("placed_support_blocks") or []:
+                sb_poly_raw = sb.get("placed_polyline_mm") or []
+                if len(sb_poly_raw) < 3:
+                    continue
+                if SUPPORT_DXF_LAYER not in doc.layers:
+                    doc.layers.add(SUPPORT_DXF_LAYER, color=6, linetype="Continuous", lineweight=25)
+                sb_np = np.asarray(sb_poly_raw, dtype=np.float64)
+                sb_dec, _, _, _, _ = decimate_closed_polyline_mm(
+                    sb_np, chord_tolerance_mm=chord_tolerance_mm
+                )
+                msp.add_lwpolyline(
+                    [(float(p[0]), float(p[1])) for p in sb_dec],
+                    close=True,
+                    dxfattribs={"layer": SUPPORT_DXF_LAYER},
+                )
+                scx = 0.5 * (float(np.min(sb_dec[:, 0])) + float(np.max(sb_dec[:, 0])))
+                scy = 0.5 * (float(np.min(sb_dec[:, 1])) + float(np.max(sb_dec[:, 1])))
+                sb_lbl = _sanitize_dxf_text(str(sb.get("label") or "S1"), fallback="S1")
+                sb_ord = max(1, int(sb.get("assembly_order", 1) or 1))
+                sb_txt = msp.add_text(
+                    f"{part['layer_code']}-{sb_lbl} (#{sb_ord})",
+                    height=round(max(2.0, min(6.0, part_txt_h * 0.7)), 3),
+                    dxfattribs={"layer": "MARK"},
+                )
+                sb_txt.set_placement((round(scx, 4), round(scy, 4)), align=TextEntityAlignment.MIDDLE_CENTER)
 
         # Sheet dimensions on DIM
         max_side = max(s_len, s_wid)

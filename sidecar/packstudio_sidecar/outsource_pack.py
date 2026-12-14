@@ -57,6 +57,7 @@ def _build_bom_csv(
     exported_at: str,
     box_design: Mapping[str, Any] | None = None,
     material_cost: Mapping[str, Any] | None = None,
+    orientation_record: Mapping[str, Any] | None = None,
 ) -> str:
     """Build UTF-8-with-BOM CSV string containing Material BOM, Sheet usage, and Layer schedule."""
     buf = io.StringIO()
@@ -144,8 +145,8 @@ def _build_bom_csv(
 
     writer.writerow(["【三、分层明细（mm）】"])
     writer.writerow([
-        "层号", "Z起始 (mm)", "Z结束 (mm)", "板厚 (mm)", "缩放比例 (%)",
-        "外扩间隙 (mm)", "外廓宽 (mm)", "外廓高 (mm)", "面积 (mm²)", "周长 (mm)",
+        "层号", "Z起始 (mm)", "Z结束 (mm)", "板厚 (mm)", "长向缩放 (%)", "宽向缩放 (%)", "缩放来源",
+        "外扩间隙 (mm)", "外廓宽 (mm)", "外廓高 (mm)", "面积 (mm²)", "周长 (mm)", "支撑块数",
         "排版板号", "板内X (mm)", "板内Y (mm)", "旋转角度 (°)",
     ])
 
@@ -154,25 +155,68 @@ def _build_bom_csv(
         for p in s.get("parts") or []:
             placement_by_layer[int(p["layer_index"])] = p
 
+    all_supports: list[tuple[int, str, Mapping[str, Any]]] = []
     for idx, lyr in enumerate((layer_plan or {}).get("layers") or [], start=1):
         l_idx = int(lyr.get("layer_index", idx))
+        l_code = str(lyr.get("layer_code") or f"L{l_idx}")
         bb = lyr.get("bbox_mm") or {}
         pl = placement_by_layer.get(l_idx)
+        sx = float(lyr.get("scale_x_ratio", lyr.get("scale_ratio", 1.0))) * 100.0
+        sy = float(lyr.get("scale_y_ratio", lyr.get("scale_ratio", 1.0))) * 100.0
+        src = str(lyr.get("scale_source") or "default")
+        lyr_sups = [sb for sb in (lyr.get("support_blocks") or []) if isinstance(sb, Mapping)]
+        for sb in lyr_sups:
+            all_supports.append((l_idx, l_code, sb))
         writer.writerow([
-            str(lyr.get("layer_code") or f"L{l_idx}"),
+            l_code,
             f"{float(lyr.get('z_start_mm', 0.0)):.2f}",
             f"{float(lyr.get('z_end_mm', 0.0)):.2f}",
             f"{float(lyr.get('thickness_mm', sheet_thick)):.2f}",
-            f"{float(lyr.get('scale_ratio', 1.0)) * 100.0:.1f}",
+            f"{sx:.1f}",
+            f"{sy:.1f}",
+            src,
             f"{float(lyr.get('offset_mm', offset_mm)):.2f}",
             f"{float(bb.get('width_mm', 0.0)):.2f}",
             f"{float(bb.get('height_mm', 0.0)):.2f}",
             f"{float(lyr.get('area_mm2', 0.0)):.2f}",
             f"{float(lyr.get('perimeter_mm', 0.0)):.2f}",
+            str(len(lyr_sups)),
             f"板{pl['sheet_index']}" if pl else "",
             f"{float(pl['x_mm']):.2f}" if pl else "",
             f"{float(pl['y_mm']):.2f}" if pl else "",
             str(pl.get("rotation_deg", 0)) if pl else "",
+        ])
+
+    if all_supports:
+        all_supports.sort(key=lambda item: (int(item[2].get("assembly_order", 1) or 1), item[0]))
+        writer.writerow([])
+        writer.writerow(["【三-B、支撑块清单与装配顺序（SUPPORT 图层 · mm）】"])
+        writer.writerow(["装配顺序", "所属层", "编号", "形状", "中心X (mm)", "中心Y (mm)", "宽/直径 (mm)", "高 (mm)", "备注"])
+        for _, l_code, sb in all_supports:
+            writer.writerow([
+                str(int(sb.get("assembly_order", 1) or 1)),
+                l_code,
+                str(sb.get("label") or "S1"),
+                str(sb.get("shape") or "rect"),
+                f"{float(sb.get('center_x_mm', 0.0)):.2f}",
+                f"{float(sb.get('center_y_mm', 0.0)):.2f}",
+                f"{float(sb.get('width_mm', 0.0)):.2f}",
+                f"{float(sb.get('height_mm', 0.0)):.2f}",
+                str(sb.get("notes") or ""),
+            ])
+
+    if isinstance(orientation_record, Mapping) and (
+        str(orientation_record.get("orientation_notes") or "").strip()
+        or str(orientation_record.get("orientation_decided_by") or "").strip()
+    ):
+        writer.writerow([])
+        writer.writerow(["【三-C、摆放朝向记录（仅记录不建议 · 由文物保护人员决定）】"])
+        writer.writerow(["摆放朝向说明", "决定人（文保人员）", "朝向照片文件名", "声明"])
+        writer.writerow([
+            str(orientation_record.get("orientation_notes") or ""),
+            str(orientation_record.get("orientation_decided_by") or ""),
+            str(orientation_record.get("orientation_photo_filename") or ""),
+            "由文物保护人员决定，软件仅作如实记录不建议",
         ])
 
     if isinstance(box_design, Mapping) and isinstance(box_design.get("outer_mm"), Mapping):
@@ -223,6 +267,7 @@ def export_outsource_package(
     nesting_result: Mapping[str, Any] | None = None,
     box_design: Mapping[str, Any] | None = None,
     material_cost: Mapping[str, Any] | None = None,
+    orientation_record: Mapping[str, Any] | None = None,
     photo_path: str | None = None,
     photo_filename: str | None = None,
     offset_mm: float = 0.0,
@@ -345,6 +390,7 @@ def export_outsource_package(
             nesting_result=nesting_result,
             box_design=box_design,
             material_cost=material_cost,
+            orientation_record=orientation_record,
             offset_mm=float(offset_mm),
             tolerance_mm=float(tolerance_mm),
             chord_tolerance_mm=float(chord_tolerance_mm),
@@ -369,6 +415,7 @@ def export_outsource_package(
             exported_at=safe_time,
             box_design=box_design,
             material_cost=material_cost,
+            orientation_record=orientation_record,
         )
         bom_csv_path.write_text(bom_csv_text, encoding="utf-8")
 
@@ -399,10 +446,14 @@ def export_outsource_package(
                         "z_end_mm": lyr.get("z_end_mm"),
                         "thickness_mm": lyr.get("thickness_mm"),
                         "scale_ratio": lyr.get("scale_ratio"),
+                        "scale_x_ratio": lyr.get("scale_x_ratio"),
+                        "scale_y_ratio": lyr.get("scale_y_ratio"),
+                        "scale_source": lyr.get("scale_source"),
                         "offset_mm": lyr.get("offset_mm"),
                         "bbox_mm": lyr.get("bbox_mm"),
                         "area_mm2": lyr.get("area_mm2"),
                         "perimeter_mm": lyr.get("perimeter_mm"),
+                        "support_blocks": lyr.get("support_blocks") or [],
                     }
                     for lyr in layers_list
                 ],
@@ -421,6 +472,15 @@ def export_outsource_package(
             ),
             "box_design": dict(box_design) if isinstance(box_design, Mapping) else None,
             "material_cost": dict(material_cost) if isinstance(material_cost, Mapping) else None,
+            "orientation_record": (
+                {
+                    "orientation_notes": str(orientation_record.get("orientation_notes") or ""),
+                    "orientation_decided_by": str(orientation_record.get("orientation_decided_by") or ""),
+                    "orientation_photo_filename": orientation_record.get("orientation_photo_filename"),
+                }
+                if isinstance(orientation_record, Mapping)
+                else None
+            ),
             "warnings": warnings,
         }
         bom_json_path.write_text(

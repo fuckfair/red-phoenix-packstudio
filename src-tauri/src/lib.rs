@@ -119,12 +119,9 @@ fn delete_capture_project(
     database: tauri::State<'_, DatabaseState>,
     paths: tauri::State<'_, AppPaths>,
 ) -> Result<(), String> {
-    let (old_photo, old_rectified) = database.delete_capture_project(project_id)?;
-    if let Some(photo_path) = old_photo {
+    let old_photos = database.delete_capture_project(project_id)?;
+    for photo_path in old_photos {
         cleanup_managed_photo(&paths.photos_dir, &photo_path);
-    }
-    if let Some(rect_path) = old_rectified {
-        cleanup_managed_photo(&paths.photos_dir, &rect_path);
     }
     Ok(())
 }
@@ -251,6 +248,216 @@ fn resolve_active_photo_path(
             .clone()
             .ok_or_else(|| "当前项目尚未导入照片".to_string())
     }
+}
+
+#[tauri::command]
+async fn import_capture_view_photo(
+    request: tauri::ipc::Request<'_>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<ImportPhotoResponse, String> {
+    let headers = request.headers();
+    let project_id: i64 = headers
+        .get("x-project-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "missing x-project-id header".to_string())?
+        .parse()
+        .map_err(|_| "invalid x-project-id header".to_string())?;
+
+    let view_kind = headers
+        .get("x-view-kind")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("front")
+        .trim()
+        .to_ascii_lowercase();
+    if view_kind != "front" && view_kind != "side" {
+        return Err(format!("不支持的视图类型：{view_kind}（仅支持 front/side）"));
+    }
+
+    let encoded_name = headers
+        .get("x-photo-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("view.png");
+    let filename = percent_decode_utf8(encoded_name).unwrap_or_else(|_| "view.png".to_string());
+    let ext = validate_image_extension(&filename)?;
+
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.to_vec(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("expected raw binary image payload".to_string())
+        }
+    };
+    if bytes.is_empty() {
+        return Err("导入的视图照片文件为空".to_string());
+    }
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("导入的照片超过 64MB 上限，请压缩后再试".to_string());
+    }
+
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let paths = paths.inner().clone();
+    run_blocking(move || {
+        let existing = database.get_capture_project(project_id)?;
+        fs::create_dir_all(&paths.photos_dir)
+            .map_err(|err| format!("无法创建照片缓存目录：{err}"))?;
+
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest_path = paths
+            .photos_dir
+            .join(format!("project_{project_id}_{view_kind}_{epoch_ms}.{ext}"));
+        fs::write(&dest_path, &bytes).map_err(|err| format!("保存视图照片失败：{err}"))?;
+
+        let dest_str = dest_path.display().to_string();
+        let inspect = match sidecar.inspect_image(&dest_str) {
+            Ok(val) => val,
+            Err(err) => {
+                let _ = fs::remove_file(&dest_path);
+                return Err(format!("无法解析视图照片文件：{err}"));
+            }
+        };
+
+        let width_px = inspect
+            .get("width_px")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "sidecar did not return width_px".to_string())?;
+        let height_px = inspect
+            .get("height_px")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "sidecar did not return height_px".to_string())?;
+
+        let updated = match database.update_capture_project_view_photo(
+            project_id,
+            &view_kind,
+            &dest_str,
+            &filename,
+            width_px,
+            height_px,
+        ) {
+            Ok(proj) => proj,
+            Err(err) => {
+                let _ = fs::remove_file(&dest_path);
+                return Err(err);
+            }
+        };
+
+        let old_path = if view_kind == "front" {
+            existing.front_photo_path
+        } else {
+            existing.side_photo_path
+        };
+        if let Some(old_p) = old_path {
+            if old_p != dest_str {
+                cleanup_managed_photo(&paths.photos_dir, &old_p);
+            }
+        }
+
+        Ok(ImportPhotoResponse {
+            project: updated,
+            inspect,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn read_capture_view_photo_bytes(
+    project_id: i64,
+    view_kind: String,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<tauri::ipc::Response, String> {
+    let project = database.get_capture_project(project_id)?;
+    let photo_path = match view_kind.trim() {
+        "front" => project
+            .front_photo_path
+            .ok_or_else(|| "当前项目尚未导入正面视图照片".to_string())?,
+        "side" => project
+            .side_photo_path
+            .ok_or_else(|| "当前项目尚未导入侧面视图照片".to_string())?,
+        other => return Err(format!("不支持的视图类型：{other}")),
+    };
+    let bytes = fs::read(&photo_path)
+        .map_err(|err| format!("无法读取视图照片文件 ({photo_path}): {err}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn clear_capture_view_photo(
+    project_id: i64,
+    view_kind: String,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<CaptureProject, String> {
+    let (updated, old_path) = database.clear_capture_project_view_photo(project_id, view_kind.trim())?;
+    if let Some(old_p) = old_path {
+        cleanup_managed_photo(&paths.photos_dir, &old_p);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn extract_view_contour(
+    project_id: i64,
+    view_kind: String,
+    px_per_mm: f64,
+    threshold: i64,
+    foreground_mode: String,
+    tolerance_mm: f64,
+    preview_max_dim: Option<i64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let project = database.get_capture_project(project_id)?;
+        let photo_path = match view_kind.trim() {
+            "front" => project
+                .front_photo_path
+                .ok_or_else(|| "当前项目尚未导入正面视图照片".to_string())?,
+            "side" => project
+                .side_photo_path
+                .ok_or_else(|| "当前项目尚未导入侧面视图照片".to_string())?,
+            other => return Err(format!("不支持的视图类型：{other}")),
+        };
+        sidecar.extract_contour(
+            &photo_path,
+            px_per_mm,
+            threshold,
+            &foreground_mode,
+            0.0,
+            tolerance_mm,
+            preview_max_dim,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn extract_height_profile(
+    artifact_height_mm: f64,
+    sheet_thickness_mm: f64,
+    front_polyline_mm: Option<Value>,
+    side_polyline_mm: Option<Value>,
+    top_bbox_mm: Option<Value>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.extract_height_profile(
+            artifact_height_mm,
+            sheet_thickness_mm,
+            front_polyline_mm.as_ref(),
+            side_polyline_mm.as_ref(),
+            top_bbox_mm.as_ref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -819,6 +1026,30 @@ fn resolve_optional_material_cost_for_report(
     task_material_cost_value(&task)
 }
 
+fn task_orientation_record_value(task: &PackagingTask) -> Option<Value> {
+    if task.orientation_notes.trim().is_empty()
+        && task.orientation_decided_by.trim().is_empty()
+        && task.orientation_photo_path.is_none()
+    {
+        return None;
+    }
+    Some(json!({
+        "orientation_notes": task.orientation_notes,
+        "orientation_decided_by": task.orientation_decided_by,
+        "orientation_photo_path": task.orientation_photo_path,
+        "orientation_photo_filename": task.orientation_photo_filename,
+    }))
+}
+
+fn resolve_optional_orientation_for_report(
+    project_id: Option<i64>,
+    database: &DatabaseState,
+) -> Option<Value> {
+    let pid = project_id?;
+    let task = database.get_task_by_capture_project(pid).ok()??;
+    task_orientation_record_value(&task)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn generate_job_sheet_pdf(
@@ -847,6 +1078,7 @@ async fn generate_job_sheet_pdf(
         let resolved_box =
             resolve_optional_box_design_for_report(project_id, box_design, &database);
         let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
+        let resolved_orientation = resolve_optional_orientation_for_report(project_id, &database);
         sidecar.generate_job_sheet_pdf(
             &output_path,
             &task_code,
@@ -860,6 +1092,7 @@ async fn generate_job_sheet_pdf(
             nesting_result.as_ref(),
             resolved_box.as_ref(),
             resolved_cost.as_ref(),
+            resolved_orientation.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
@@ -898,6 +1131,7 @@ async fn export_outsource_package(
         let resolved_box =
             resolve_optional_box_design_for_report(project_id, box_design, &database);
         let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
+        let resolved_orientation = resolve_optional_orientation_for_report(project_id, &database);
         sidecar.export_outsource_package(
             &output_path,
             &task_code,
@@ -911,6 +1145,7 @@ async fn export_outsource_package(
             nesting_result.as_ref(),
             resolved_box.as_ref(),
             resolved_cost.as_ref(),
+            resolved_orientation.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
@@ -1235,6 +1470,7 @@ async fn export_task_job_sheet_pdf(
             .as_ref()
             .and_then(|e| serde_json::to_value(e).ok());
         let cost_val = task_material_cost_value(&detail.task);
+        let orientation_val = task_orientation_record_value(&detail.task);
 
         sidecar.generate_job_sheet_pdf(
             &output_path,
@@ -1249,6 +1485,7 @@ async fn export_task_job_sheet_pdf(
             nesting_result.as_ref(),
             box_design.as_ref(),
             cost_val.as_ref(),
+            orientation_val.as_ref(),
             detail.project.offset_mm,
             detail.project.tolerance_mm,
             Some(0.1),
@@ -1598,6 +1835,7 @@ async fn export_monthly_cost_report_csv(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn generate_layer_plan(
     base_polyline_mm: Vec<[f64; 2]>,
     artifact_height_mm: f64,
@@ -1605,6 +1843,9 @@ async fn generate_layer_plan(
     default_offset_mm: f64,
     tolerance_mm: f64,
     layer_overrides: Option<Value>,
+    profile_layer_scales: Option<Value>,
+    profile_mode: Option<String>,
+    profile_fallback_reason: Option<String>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     let sidecar = sidecar.inner().clone();
@@ -1616,6 +1857,9 @@ async fn generate_layer_plan(
             default_offset_mm,
             tolerance_mm,
             layer_overrides.as_ref(),
+            profile_layer_scales.as_ref(),
+            profile_mode.as_deref(),
+            profile_fallback_reason.as_deref(),
         )
     })
     .await
@@ -1758,11 +2002,17 @@ fn delete_task(
     paths: tauri::State<'_, AppPaths>,
 ) -> Result<(), String> {
     let files = database.delete_task(task_id)?;
-    if let Some(photo_path) = files.photo_path {
-        cleanup_managed_photo(&paths.photos_dir, &photo_path);
-    }
-    if let Some(rect_path) = files.rectified_photo_path {
-        cleanup_managed_photo(&paths.photos_dir, &rect_path);
+    for p in [
+        files.photo_path,
+        files.rectified_photo_path,
+        files.front_photo_path,
+        files.side_photo_path,
+        files.orientation_photo_path,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        cleanup_managed_photo(&paths.photos_dir, &p);
     }
     for trial_photo in files.trial_photo_paths {
         cleanup_managed_photo(&paths.trial_photos_dir, &trial_photo);
@@ -1838,6 +2088,21 @@ async fn create_task_version(
             &paths.photos_dir,
             &format!("ver_src{source_task_id}_rectified"),
         )?;
+        let copied_front = copy_managed_photo_for_clone(
+            source.project.front_photo_path.as_deref(),
+            &paths.photos_dir,
+            &format!("ver_src{source_task_id}_front"),
+        )?;
+        let copied_side = copy_managed_photo_for_clone(
+            source.project.side_photo_path.as_deref(),
+            &paths.photos_dir,
+            &format!("ver_src{source_task_id}_side"),
+        )?;
+        let copied_orient = copy_managed_photo_for_clone(
+            source.task.orientation_photo_path.as_deref(),
+            &paths.photos_dir,
+            &format!("ver_src{source_task_id}_orient"),
+        )?;
 
         match database.create_task_version(
             source_task_id,
@@ -1845,13 +2110,16 @@ async fn create_task_version(
             &version_note,
             copied_photo.as_deref(),
             copied_rect.as_deref(),
+            copied_front.as_deref(),
+            copied_side.as_deref(),
+            copied_orient.as_deref(),
         ) {
             Ok(detail) => Ok(detail),
             Err(err) => {
-                if let Some(p) = copied_photo {
-                    cleanup_managed_photo(&paths.photos_dir, &p);
-                }
-                if let Some(p) = copied_rect {
+                for p in [copied_photo, copied_rect, copied_front, copied_side, copied_orient]
+                    .into_iter()
+                    .flatten()
+                {
                     cleanup_managed_photo(&paths.photos_dir, &p);
                 }
                 Err(err)
@@ -1859,6 +2127,107 @@ async fn create_task_version(
         }
     })
     .await
+}
+
+#[tauri::command]
+async fn upload_task_orientation_photo(
+    request: tauri::ipc::Request<'_>,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<TaskDetail, String> {
+    let headers = request.headers();
+    let task_id: i64 = headers
+        .get("x-task-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "missing x-task-id header".to_string())?
+        .parse()
+        .map_err(|_| "invalid x-task-id header".to_string())?;
+
+    let encoded_name = headers
+        .get("x-photo-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("orientation.png");
+    let filename = percent_decode_utf8(encoded_name).unwrap_or_else(|_| "orientation.png".to_string());
+    let ext = validate_image_extension(&filename)?;
+
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.to_vec(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("expected raw binary image payload".to_string())
+        }
+    };
+    if bytes.is_empty() {
+        return Err("朝向照片文件为空".to_string());
+    }
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("朝向照片超过 64MB 上限，请压缩后再试".to_string());
+    }
+
+    let database = database.inner().clone();
+    let paths = paths.inner().clone();
+    run_blocking(move || {
+        let existing = database.get_task_detail(task_id)?;
+        if existing.task.is_locked {
+            return Err("任务已定稿锁定，不能上传或修改摆放朝向照片；如需修改请先新建版本。".to_string());
+        }
+
+        fs::create_dir_all(&paths.photos_dir)
+            .map_err(|err| format!("无法创建照片目录：{err}"))?;
+
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest_path = paths
+            .photos_dir
+            .join(format!("task_{task_id}_orientation_{epoch_ms}.{ext}"));
+        fs::write(&dest_path, &bytes).map_err(|err| format!("保存朝向照片失败：{err}"))?;
+
+        let dest_str = dest_path.display().to_string();
+        match database.update_task_orientation_photo(task_id, &dest_str, &filename) {
+            Ok(updated) => {
+                if let Some(old_path) = existing.task.orientation_photo_path {
+                    if old_path != dest_str {
+                        cleanup_managed_photo(&paths.photos_dir, &old_path);
+                    }
+                }
+                Ok(updated)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&dest_path);
+                Err(err)
+            }
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+fn read_task_orientation_photo_bytes(
+    task_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<tauri::ipc::Response, String> {
+    let detail = database.get_task_detail(task_id)?;
+    let photo_path = detail
+        .task
+        .orientation_photo_path
+        .ok_or_else(|| "该任务尚未上传摆放朝向照片".to_string())?;
+    let bytes = fs::read(&photo_path)
+        .map_err(|err| format!("无法读取摆放朝向照片文件 ({photo_path}): {err}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn clear_task_orientation_photo(
+    task_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<TaskDetail, String> {
+    let (updated, old_path) = database.clear_task_orientation_photo(task_id)?;
+    if let Some(old_p) = old_path {
+        cleanup_managed_photo(&paths.photos_dir, &old_p);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -2271,6 +2640,39 @@ fn import_rppack_into_database(
             copied_files.push(PathBuf::from(p));
         }
 
+        let front_photo_dest = copy_managed_photo_for_clone(
+            unpacked
+                .get("extracted_front_photo_path")
+                .and_then(|v| v.as_str()),
+            &paths.photos_dir,
+            &format!("rppack_{epoch_ms}_front"),
+        )?;
+        if let Some(ref p) = front_photo_dest {
+            copied_files.push(PathBuf::from(p));
+        }
+
+        let side_photo_dest = copy_managed_photo_for_clone(
+            unpacked
+                .get("extracted_side_photo_path")
+                .and_then(|v| v.as_str()),
+            &paths.photos_dir,
+            &format!("rppack_{epoch_ms}_side"),
+        )?;
+        if let Some(ref p) = side_photo_dest {
+            copied_files.push(PathBuf::from(p));
+        }
+
+        let orient_photo_dest = copy_managed_photo_for_clone(
+            unpacked
+                .get("extracted_orientation_photo_path")
+                .and_then(|v| v.as_str()),
+            &paths.photos_dir,
+            &format!("rppack_{epoch_ms}_orient"),
+        )?;
+        if let Some(ref p) = orient_photo_dest {
+            copied_files.push(PathBuf::from(p));
+        }
+
         let mut imported_trials: Vec<ImportedTrialRecord> = Vec::new();
         if let Some(arr) = unpacked.get("trial_fittings").and_then(|v| v.as_array()) {
             for (idx, item) in arr.iter().enumerate() {
@@ -2511,6 +2913,21 @@ fn import_rppack_into_database(
                 .get("cost_updated_at")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            orientation_notes: task_obj
+                .get("orientation_notes")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            orientation_decided_by: task_obj
+                .get("orientation_decided_by")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            orientation_photo_path: orient_photo_dest,
+            orientation_photo_filename: task_obj
+                .get("orientation_photo_filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
             project_name,
             photo_path: orig_photo_dest,
             photo_filename: design_obj
@@ -2609,6 +3026,24 @@ fn import_rppack_into_database(
                 .map(|s| s.to_string()),
             nesting_design_json: design_obj
                 .get("nesting_design_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            front_photo_path: front_photo_dest,
+            front_photo_filename: design_obj
+                .get("front_photo_filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            front_photo_width_px: design_obj.get("front_photo_width_px").and_then(|v| v.as_i64()),
+            front_photo_height_px: design_obj.get("front_photo_height_px").and_then(|v| v.as_i64()),
+            side_photo_path: side_photo_dest,
+            side_photo_filename: design_obj
+                .get("side_photo_filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            side_photo_width_px: design_obj.get("side_photo_width_px").and_then(|v| v.as_i64()),
+            side_photo_height_px: design_obj.get("side_photo_height_px").and_then(|v| v.as_i64()),
+            three_view_json: design_obj
+                .get("three_view_json")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
             material_snapshot: unpacked
@@ -3219,7 +3654,10 @@ pub fn run() {
             save_capture_project,
             delete_capture_project,
             import_capture_photo,
+            import_capture_view_photo,
             read_capture_photo_bytes,
+            read_capture_view_photo_bytes,
+            clear_capture_view_photo,
             inspect_capture_photo,
             calibrate_capture_scale,
             get_calibration_board_presets,
@@ -3227,6 +3665,8 @@ pub fn run() {
             generate_calibration_board_pdf,
             auto_calibrate_capture_photo,
             extract_capture_contour,
+            extract_view_contour,
+            extract_height_profile,
             refit_capture_manual_contour,
             pick_dxf_save_path,
             pick_dxf_export_directory,
@@ -3285,6 +3725,9 @@ pub fn run() {
             finalize_task,
             mark_task_packed,
             create_task_version,
+            upload_task_orientation_photo,
+            read_task_orientation_photo_bytes,
+            clear_task_orientation_photo,
             create_trial_fitting,
             upload_trial_fitting_photo,
             read_trial_fitting_photo_bytes,
@@ -3454,6 +3897,8 @@ mod tests {
                 status: "draft".to_string(),
                 assignee: "王工".to_string(),
                 notes: "釉面脆弱，需加软质内衬".to_string(),
+                orientation_notes: "器口朝上竖放，龙纹主面朝正面".to_string(),
+                orientation_decided_by: "陈老师（文保修复部）".to_string(),
                 material_id: Some(custom_mat.id),
                 equipment_id: Some(custom_eq.id),
             })
@@ -3497,7 +3942,7 @@ mod tests {
             .collect();
 
         let layer_plan = sidecar
-            .generate_layer_plan(&base_poly, 90.0, 30.0, 4.0, 0.5, None)
+            .generate_layer_plan(&base_poly, 90.0, 30.0, 4.0, 0.5, None, None, None, None)
             .expect("generate layer plan");
         let nesting = sidecar
             .nest_layers(&layer_plan["layers"], 1200.0, 1000.0, 10.0, 10.0, 0.2, true)
@@ -3549,6 +3994,7 @@ mod tests {
                 calibration_params_json: None,
                 layer_design_json: Some(layer_design_json),
                 nesting_design_json: Some(nesting_design_json),
+                three_view_json: None,
             })
             .expect("save design state");
 
@@ -3715,6 +4161,9 @@ mod tests {
                 "新机器导入后新建 v2 继续微调",
                 copied_photo.as_deref(),
                 None,
+                None,
+                None,
+                None,
             )
             .expect("create v2 on imported task");
         assert_eq!(v2.task.version_no, 2);
@@ -3758,6 +4207,8 @@ mod tests {
                     status: "designing".to_string(),
                     assignee: "张工".to_string(),
                     notes: "崩溃恢复验收测试".to_string(),
+                    orientation_notes: String::new(),
+                    orientation_decided_by: String::new(),
                     material_id: None,
                     equipment_id: None,
                 })
@@ -4003,6 +4454,8 @@ os._exit(137)
                     status: "designing".to_string(),
                     assignee: "张工".to_string(),
                     notes: "".to_string(),
+                    orientation_notes: String::new(),
+                    orientation_decided_by: String::new(),
                     material_id: Some(mat_id),
                     equipment_id: Some(eq.id),
                 })
@@ -4035,6 +4488,7 @@ os._exit(137)
                     calibration_params_json: None,
                     layer_design_json: Some(ljson),
                     nesting_design_json: None,
+                    three_view_json: None,
                 })
                 .expect("save layer design");
             if finalize {
@@ -4150,6 +4604,7 @@ os._exit(137)
                 None,
                 None,
                 cost_val.as_ref(),
+                None,
                 2.0,
                 0.5,
                 Some(0.1),

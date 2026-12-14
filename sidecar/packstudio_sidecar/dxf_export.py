@@ -41,8 +41,10 @@ from .contour import (
     _point_to_closed_polygon_distances,
     _polygon_area_and_perimeter,
 )
+from .layers import support_block_to_polyline_mm
 
 DXF_LAYERS = ("CUT", "MARK", "DIM")
+SUPPORT_DXF_LAYER = "SUPPORT"
 DEFAULT_DXF_CHORD_TOLERANCE_MM = 0.1
 MATERIAL_UNFINALIZED_TAG = "材料未定版"
 _MULTI_LAYER_CUT_COLORS = (1, 2, 4, 6, 30, 140, 210)
@@ -407,6 +409,68 @@ def _add_bbox_and_dimensions(
     dim_height.render()
 
 
+def _add_support_blocks_to_dxf(
+    doc: ezdxf.document.Drawing,
+    msp: Any,
+    support_blocks: Sequence[Mapping[str, Any]] | None,
+    origin_min_x: float,
+    origin_max_y: float,
+    shift_x: float = 0.0,
+    shift_y: float = 0.0,
+    chord_tolerance_mm: float = DEFAULT_DXF_CHORD_TOLERANCE_MM,
+    support_layer: str = SUPPORT_DXF_LAYER,
+    mark_layer: str = "MARK",
+    layer_code_prefix: str = "",
+    label_height: float = 3.0,
+) -> int:
+    """Write support block closed polylines onto ``SUPPORT`` layer and order tags onto ``mark_layer``."""
+    if not support_blocks:
+        return 0
+
+    ordered = sorted(
+        (b for b in support_blocks if isinstance(b, Mapping)),
+        key=lambda b: (int(b.get("assembly_order", 1) or 1), str(b.get("label") or "")),
+    )
+    if not ordered:
+        return 0
+
+    if support_layer not in doc.layers:
+        doc.layers.add(support_layer, color=6, linetype="Continuous", lineweight=25)
+
+    exported_count = 0
+    for idx, block in enumerate(ordered, start=1):
+        img_poly = support_block_to_polyline_mm(block)
+        cad_raw = _to_cad_coords(img_poly, origin_min_x=origin_min_x, origin_max_y=origin_max_y)
+        if abs(shift_x) > 1e-9 or abs(shift_y) > 1e-9:
+            cad_raw[:, 0] = np.round(cad_raw[:, 0] - shift_x, 4)
+            cad_raw[:, 1] = np.round(cad_raw[:, 1] - shift_y, 4)
+        dec_pts, _, _, _, _ = decimate_closed_polyline_mm(
+            cad_raw, chord_tolerance_mm=chord_tolerance_mm
+        )
+        sup_poly = msp.add_lwpolyline(
+            [(float(p[0]), float(p[1])) for p in dec_pts],
+            close=True,
+            dxfattribs={"layer": support_layer},
+        )
+        if not sup_poly.closed:
+            sup_poly.close(True)
+
+        sx_c = 0.5 * (float(np.min(dec_pts[:, 0])) + float(np.max(dec_pts[:, 0])))
+        sy_c = 0.5 * (float(np.min(dec_pts[:, 1])) + float(np.max(dec_pts[:, 1])))
+        lbl = _sanitize_dxf_text(str(block.get("label") or f"S{idx}"), fallback=f"S{idx}")
+        order = max(1, int(block.get("assembly_order", idx) or idx))
+        tag = f"{layer_code_prefix}{lbl} (#{order})" if layer_code_prefix else f"{lbl} (#{order})"
+        txt = msp.add_text(
+            tag,
+            height=round(max(1.8, min(5.5, float(label_height))), 3),
+            dxfattribs={"layer": mark_layer},
+        )
+        txt.set_placement((round(sx_c, 4), round(sy_c, 4)), align=TextEntityAlignment.MIDDLE_CENTER)
+        exported_count += 1
+
+    return exported_count
+
+
 def export_contour_dxf(
     output_path: str,
     polyline_mm: Sequence[Sequence[float]],
@@ -425,6 +489,7 @@ def export_contour_dxf(
     z_end_mm: float | None = None,
     thickness_mm: float | None = None,
     scale_ratio: float | None = None,
+    support_blocks: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Export a single closed contour polyline (in mm) to an R2010 DXF file with decimation.
 
@@ -460,6 +525,14 @@ def export_contour_dxf(
         safe_exported_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     else:
         safe_exported_at = _sanitize_dxf_text(exported_at, fallback="1970-01-01 00:00:00")
+
+    pts_img = _validate_polyline_mm(polyline_mm)
+    img_min_x = float(np.min(pts_img[:, 0]))
+    img_max_y = float(np.max(pts_img[:, 1]))
+    cad_raw_pre = _to_cad_coords(pts_img, origin_min_x=img_min_x, origin_max_y=img_max_y)
+    dec_pre, _, _, _, _ = decimate_closed_polyline_mm(cad_raw_pre, chord_tolerance_mm=chord_tol_val)
+    shift_x = float(np.min(dec_pre[:, 0]))
+    shift_y = float(np.min(dec_pre[:, 1]))
 
     (
         cad_pts,
@@ -520,6 +593,25 @@ def export_contour_dxf(
     )
     if not cut_poly.closed:
         cut_poly.close(True)
+
+    # 1b. SUPPORT layer: optional per-layer support blocks (rect / circle / polygon)
+    support_count = _add_support_blocks_to_dxf(
+        doc=doc,
+        msp=msp,
+        support_blocks=support_blocks,
+        origin_min_x=img_min_x,
+        origin_max_y=img_max_y,
+        shift_x=shift_x,
+        shift_y=shift_y,
+        chord_tolerance_mm=chord_tol_val,
+        support_layer=SUPPORT_DXF_LAYER,
+        mark_layer="MARK",
+        layer_code_prefix="",
+        label_height=max(2.0, min(5.0, max(width_mm, height_mm) * 0.024)),
+    )
+    if support_count > 0:
+        doc.header.custom_vars.append("PACKSTUDIO_SUPPORT_BLOCK_COUNT", str(support_count))
+    exported_layers = list(DXF_LAYERS) + ([SUPPORT_DXF_LAYER] if support_count > 0 else [])
 
     # 2. MARK layer: center crosshair + task/layer code text + metadata header block
     min_side = min(width_mm, height_mm)
@@ -628,7 +720,8 @@ def export_contour_dxf(
         "file_path": str(out_path.resolve()),
         "unit": "mm",
         "dxf_version": doc.dxfversion,
-        "layers": list(DXF_LAYERS),
+        "layers": exported_layers,
+        "support_block_count": int(support_count),
         "project_name": safe_project,
         "task_code": safe_task,
         "exported_at": safe_exported_at,
@@ -734,6 +827,7 @@ def export_layered_dxf(
         layer_summaries: list[dict[str, Any]] = []
         total_raw = 0
         total_dec = 0
+        total_supports = 0
         worst_chord_err = 0.0
         worst_bbox_err = 0.0
 
@@ -766,11 +860,13 @@ def export_layered_dxf(
                 z_end_mm=z_end,
                 thickness_mm=t_mm,
                 scale_ratio=scale_r,
+                support_blocks=layer.get("support_blocks"),
             )
 
             output_files.append(res["file_path"])
             total_raw += res["raw_vertex_count"]
             total_dec += res["decimated_vertex_count"]
+            total_supports += int(res.get("support_block_count", 0))
             worst_chord_err = max(worst_chord_err, float(res["max_chord_error_mm"]))
             worst_bbox_err = max(worst_bbox_err, float(res["bbox_error_mm"]))
             layer_summaries.append(
@@ -780,6 +876,8 @@ def export_layered_dxf(
                     "cut_layer": "CUT",
                     "mark_layer": "MARK",
                     "dim_layer": "DIM",
+                    "support_layer": SUPPORT_DXF_LAYER if res.get("support_block_count", 0) > 0 else None,
+                    "support_block_count": int(res.get("support_block_count", 0)),
                     "file_path": res["file_path"],
                     "z_start_mm": round(z_start, 4),
                     "z_end_mm": round(z_end, 4),
@@ -815,6 +913,7 @@ def export_layered_dxf(
             "chord_tolerance_mm": round(chord_tol_val, 4),
             "total_raw_vertex_count": int(total_raw),
             "total_decimated_vertex_count": int(total_dec),
+            "total_support_block_count": int(total_supports),
             "max_chord_error_mm": round(worst_chord_err, 4),
             "max_bbox_error_mm": round(worst_bbox_err, 4),
             "layers": layer_summaries,
@@ -824,10 +923,15 @@ def export_layered_dxf(
     out_path = _normalize_output_path(output_path)
 
     validated_polys = [_validate_polyline_mm(layer["polyline_mm"]) for layer in layers]
-    union_min_x = min(float(np.min(p[:, 0])) for p in validated_polys)
-    union_max_x = max(float(np.max(p[:, 0])) for p in validated_polys)
-    union_min_y = min(float(np.min(p[:, 1])) for p in validated_polys)
-    union_max_y = max(float(np.max(p[:, 1])) for p in validated_polys)
+    all_extent_polys = list(validated_polys)
+    for layer in layers:
+        for sb in layer.get("support_blocks") or []:
+            if isinstance(sb, Mapping):
+                all_extent_polys.append(support_block_to_polyline_mm(sb))
+    union_min_x = min(float(np.min(p[:, 0])) for p in all_extent_polys)
+    union_max_x = max(float(np.max(p[:, 0])) for p in all_extent_polys)
+    union_min_y = min(float(np.min(p[:, 1])) for p in all_extent_polys)
+    union_max_y = max(float(np.max(p[:, 1])) for p in all_extent_polys)
     union_w = union_max_x - union_min_x
     union_h = union_max_y - union_min_y
     if union_w <= 1e-6 or union_h <= 1e-6:
@@ -863,6 +967,7 @@ def export_layered_dxf(
     layer_summaries = []
     total_raw = 0
     total_dec = 0
+    total_supports = 0
     worst_chord_err = 0.0
     worst_bbox_err = 0.0
 
@@ -909,6 +1014,25 @@ def export_layered_dxf(
         )
         if not cut_poly.closed:
             cut_poly.close(True)
+
+        # Support blocks for this layer -> exported onto SUPPORT CAD layer
+        layer_support_count = _add_support_blocks_to_dxf(
+            doc=doc,
+            msp=msp,
+            support_blocks=layer.get("support_blocks"),
+            origin_min_x=union_min_x,
+            origin_max_y=union_max_y,
+            shift_x=0.0,
+            shift_y=0.0,
+            chord_tolerance_mm=chord_tol_val,
+            support_layer=SUPPORT_DXF_LAYER,
+            mark_layer=mark_layer,
+            layer_code_prefix=f"{layer_code}-",
+            label_height=max(2.0, min(5.0, info_text_h)),
+        )
+        if layer_support_count > 0 and SUPPORT_DXF_LAYER not in dxf_layer_names:
+            dxf_layer_names.append(SUPPORT_DXF_LAYER)
+        total_supports += layer_support_count
 
         # Layer MARK crosshair + layer number tag (staggered vertically so all layers stay legible)
         msp.add_line(
@@ -975,6 +1099,8 @@ def export_layered_dxf(
                 "cut_layer": cut_layer,
                 "mark_layer": mark_layer,
                 "dim_layer": dim_layer,
+                "support_layer": SUPPORT_DXF_LAYER if layer_support_count > 0 else None,
+                "support_block_count": int(layer_support_count),
                 "file_path": str(out_path.resolve()),
                 "z_start_mm": round(z_start, 4),
                 "z_end_mm": round(z_end, 4),
@@ -1000,6 +1126,8 @@ def export_layered_dxf(
         )
 
     # Global MARK summary block below union contour
+    if total_supports > 0:
+        doc.header.custom_vars.append("PACKSTUDIO_SUPPORT_BLOCK_COUNT", str(total_supports))
     doc.header.custom_vars.append(
         "PACKSTUDIO_DECIMATION_TOTAL",
         f"{total_raw}->{total_dec} (chord<={chord_tol_val:.2f}mm, max_err={worst_chord_err:.4f}mm)",
@@ -1049,6 +1177,7 @@ def export_layered_dxf(
         "chord_tolerance_mm": round(chord_tol_val, 4),
         "total_raw_vertex_count": int(total_raw),
         "total_decimated_vertex_count": int(total_dec),
+        "total_support_block_count": int(total_supports),
         "max_chord_error_mm": round(worst_chord_err, 4),
         "max_bbox_error_mm": round(worst_bbox_err, 4),
         "layers": layer_summaries,

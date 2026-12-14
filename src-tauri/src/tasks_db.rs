@@ -53,6 +53,10 @@ pub struct PackagingTask {
     pub cost_source_batch_id: Option<i64>,
     pub cost_source_batch_code: String,
     pub cost_updated_at: Option<String>,
+    pub orientation_notes: String,
+    pub orientation_decided_by: String,
+    pub orientation_photo_path: Option<String>,
+    pub orientation_photo_filename: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     // Enriched summary fields joined from capture_projects / materials / equipment / trial_fitting_records
@@ -100,6 +104,10 @@ pub struct TaskInput {
     pub assignee: String,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub orientation_notes: String,
+    #[serde(default)]
+    pub orientation_decided_by: String,
     pub material_id: Option<i64>,
     pub equipment_id: Option<i64>,
 }
@@ -176,6 +184,9 @@ pub struct TaskDetail {
 pub struct DeletedTaskFiles {
     pub photo_path: Option<String>,
     pub rectified_photo_path: Option<String>,
+    pub front_photo_path: Option<String>,
+    pub side_photo_path: Option<String>,
+    pub orientation_photo_path: Option<String>,
     pub trial_photo_paths: Vec<String>,
 }
 
@@ -241,6 +252,10 @@ pub struct ImportedTaskPackage {
     pub cost_sheet_thickness_mm: Option<f64>,
     pub cost_source_batch_code: String,
     pub cost_updated_at: Option<String>,
+    pub orientation_notes: String,
+    pub orientation_decided_by: String,
+    pub orientation_photo_path: Option<String>,
+    pub orientation_photo_filename: Option<String>,
     pub project_name: String,
     pub photo_path: Option<String>,
     pub photo_filename: Option<String>,
@@ -272,6 +287,15 @@ pub struct ImportedTaskPackage {
     pub calibration_params_json: Option<String>,
     pub layer_design_json: Option<String>,
     pub nesting_design_json: Option<String>,
+    pub front_photo_path: Option<String>,
+    pub front_photo_filename: Option<String>,
+    pub front_photo_width_px: Option<i64>,
+    pub front_photo_height_px: Option<i64>,
+    pub side_photo_path: Option<String>,
+    pub side_photo_filename: Option<String>,
+    pub side_photo_width_px: Option<i64>,
+    pub side_photo_height_px: Option<i64>,
+    pub three_view_json: Option<String>,
     pub material_snapshot: Option<MaterialInput>,
     pub equipment_snapshot: Option<EquipmentInput>,
     pub trial_fittings: Vec<ImportedTrialRecord>,
@@ -333,6 +357,10 @@ const TASK_SELECT_SQL: &str = "
         t.cost_source_batch_id,
         t.cost_source_batch_code,
         t.cost_updated_at,
+        t.orientation_notes,
+        t.orientation_decided_by,
+        t.orientation_photo_path,
+        t.orientation_photo_filename,
         t.created_at,
         t.updated_at,
         CASE WHEN cp.photo_path IS NOT NULL AND cp.photo_path != '' THEN 1 ELSE 0 END AS has_photo,
@@ -396,17 +424,21 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<PackagingTask> {
         cost_source_batch_id: row.get(41)?,
         cost_source_batch_code: row.get(42)?,
         cost_updated_at: row.get(43)?,
-        created_at: row.get(44)?,
-        updated_at: row.get(45)?,
-        has_photo: row.get::<_, i64>(46)? != 0,
-        has_contour: row.get::<_, i64>(47)? != 0,
-        has_layer_plan: row.get::<_, i64>(48)? != 0,
-        has_nesting: row.get::<_, i64>(49)? != 0,
-        has_box_design: row.get::<_, i64>(50)? != 0,
-        trial_count: row.get(51)?,
-        material_name: row.get(52)?,
-        material_status: row.get(53)?,
-        equipment_name: row.get(54)?,
+        orientation_notes: row.get(44)?,
+        orientation_decided_by: row.get(45)?,
+        orientation_photo_path: row.get(46)?,
+        orientation_photo_filename: row.get(47)?,
+        created_at: row.get(48)?,
+        updated_at: row.get(49)?,
+        has_photo: row.get::<_, i64>(50)? != 0,
+        has_contour: row.get::<_, i64>(51)? != 0,
+        has_layer_plan: row.get::<_, i64>(52)? != 0,
+        has_nesting: row.get::<_, i64>(53)? != 0,
+        has_box_design: row.get::<_, i64>(54)? != 0,
+        trial_count: row.get(55)?,
+        material_name: row.get(56)?,
+        material_status: row.get(57)?,
+        equipment_name: row.get(58)?,
     })
 }
 
@@ -469,6 +501,8 @@ struct ValidatedTaskInput {
     status: String,
     assignee: String,
     notes: String,
+    orientation_notes: String,
+    orientation_decided_by: String,
     material_id: Option<i64>,
     equipment_id: Option<i64>,
 }
@@ -527,6 +561,8 @@ fn validate_task_input(input: &TaskInput) -> Result<ValidatedTaskInput, String> 
         status,
         assignee: input.assignee.trim().to_string(),
         notes: input.notes.trim().to_string(),
+        orientation_notes: input.orientation_notes.trim().to_string(),
+        orientation_decided_by: input.orientation_decided_by.trim().to_string(),
         material_id: input.material_id,
         equipment_id: input.equipment_id,
     })
@@ -982,8 +1018,9 @@ pub(crate) fn create_task_conn(
              artifact_name, task_code, artifact_type,
              length_mm, width_mm, height_mm, weight_g,
              packaging_level, status, assignee, notes,
+             orientation_notes, orientation_decided_by,
              capture_project_id, material_id, equipment_id, is_locked
-         ) VALUES (?1, ?2, 1, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0)",
+         ) VALUES (?1, ?2, 1, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)",
         params![
             task_uid,
             task_group_uid,
@@ -998,6 +1035,8 @@ pub(crate) fn create_task_conn(
             v.status,
             v.assignee,
             v.notes,
+            v.orientation_notes,
+            v.orientation_decided_by,
             capture_project_id,
             mat_id,
             eq_id,
@@ -1081,10 +1120,12 @@ pub(crate) fn update_task_conn(
              status = ?9,
              assignee = ?10,
              notes = ?11,
-             material_id = ?12,
-             equipment_id = ?13,
+             orientation_notes = ?12,
+             orientation_decided_by = ?13,
+             material_id = ?14,
+             equipment_id = ?15,
              updated_at = datetime('now')
-         WHERE id = ?14",
+         WHERE id = ?16",
         params![
             v.artifact_name,
             v.task_code,
@@ -1097,6 +1138,8 @@ pub(crate) fn update_task_conn(
             v.status,
             v.assignee,
             v.notes,
+            v.orientation_notes,
+            v.orientation_decided_by,
             mat_id,
             eq_id,
             id,
@@ -1283,6 +1326,9 @@ pub(crate) fn delete_task_conn(
     Ok(DeletedTaskFiles {
         photo_path: project.photo_path,
         rectified_photo_path: project.rectified_photo_path,
+        front_photo_path: project.front_photo_path,
+        side_photo_path: project.side_photo_path,
+        orientation_photo_path: task.orientation_photo_path,
         trial_photo_paths,
     })
 }
@@ -1442,6 +1488,7 @@ pub(crate) fn mark_task_packed_conn(
     get_task_detail_conn(conn, task_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_task_version_conn(
     conn: &mut Connection,
     source_task_id: i64,
@@ -1449,6 +1496,9 @@ pub(crate) fn create_task_version_conn(
     version_note: &str,
     copied_photo_path: Option<&str>,
     copied_rectified_path: Option<&str>,
+    copied_front_path: Option<&str>,
+    copied_side_path: Option<&str>,
+    copied_orientation_path: Option<&str>,
 ) -> Result<TaskDetail, String> {
     let source_task = get_task_conn(conn, source_task_id)?;
     let source_proj = get_capture_project_conn(conn, source_task.capture_project_id)?;
@@ -1486,7 +1536,10 @@ pub(crate) fn create_task_version_conn(
              show_base_contour, show_offset_contour, show_bbox, edit_nodes_mode,
              calibration_mode, board_preset, marker_center_dx_mm, marker_center_dy_mm,
              rectified_photo_path, rectified_width_px, rectified_height_px,
-             calibration_params_json, layer_design_json, nesting_design_json
+             calibration_params_json, layer_design_json, nesting_design_json,
+             front_photo_path, front_photo_filename, front_photo_width_px, front_photo_height_px,
+             side_photo_path, side_photo_filename, side_photo_width_px, side_photo_height_px,
+             three_view_json
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5,
              ?6, ?7, ?8, ?9,
@@ -1495,7 +1548,10 @@ pub(crate) fn create_task_version_conn(
              ?18, ?19, ?20, ?21,
              ?22, ?23, ?24, ?25,
              ?26, ?27, ?28,
-             ?29, ?30, ?31
+             ?29, ?30, ?31,
+             ?32, ?33, ?34, ?35,
+             ?36, ?37, ?38, ?39,
+             ?40
          )",
         params![
             cloned_project_name,
@@ -1529,6 +1585,15 @@ pub(crate) fn create_task_version_conn(
             source_proj.calibration_params_json,
             source_proj.layer_design_json,
             source_proj.nesting_design_json,
+            copied_front_path,
+            source_proj.front_photo_filename,
+            source_proj.front_photo_width_px,
+            source_proj.front_photo_height_px,
+            copied_side_path,
+            source_proj.side_photo_filename,
+            source_proj.side_photo_width_px,
+            source_proj.side_photo_height_px,
+            source_proj.three_view_json,
         ],
     )
     .map_err(|err| format!("failed to clone capture project for new version: {err}"))?;
@@ -1542,6 +1607,8 @@ pub(crate) fn create_task_version_conn(
              artifact_name, task_code, artifact_type,
              length_mm, width_mm, height_mm, weight_g,
              packaging_level, status, assignee, notes,
+             orientation_notes, orientation_decided_by,
+             orientation_photo_path, orientation_photo_filename,
              capture_project_id, material_id, equipment_id, is_locked,
              box_design_json, unit_outer_length_mm, unit_outer_width_mm, unit_outer_height_mm,
              unit_inner_length_mm, unit_inner_width_mm, unit_inner_height_mm,
@@ -1551,10 +1618,12 @@ pub(crate) fn create_task_version_conn(
              ?5, ?6, ?7,
              ?8, ?9, ?10, ?11,
              ?12, 'designing', ?13, ?14,
-             ?15, ?16, ?17, 0,
-             ?18, ?19, ?20, ?21,
-             ?22, ?23, ?24,
-             ?25, ?26, ?27
+             ?15, ?16,
+             ?17, ?18,
+             ?19, ?20, ?21, 0,
+             ?22, ?23, ?24, ?25,
+             ?26, ?27, ?28,
+             ?29, ?30, ?31
          )",
         params![
             new_uid,
@@ -1571,6 +1640,10 @@ pub(crate) fn create_task_version_conn(
             source_task.packaging_level,
             source_task.assignee,
             source_task.notes,
+            source_task.orientation_notes,
+            source_task.orientation_decided_by,
+            copied_orientation_path,
+            source_task.orientation_photo_filename,
             new_project_id,
             source_task.material_id,
             source_task.equipment_id,
@@ -1616,6 +1689,50 @@ pub(crate) fn create_task_version_conn(
         .map_err(|err| format!("failed to commit create task version transaction: {err}"))?;
 
     get_task_detail_conn(conn, new_task_id)
+}
+
+pub(crate) fn update_task_orientation_photo_conn(
+    conn: &Connection,
+    task_id: i64,
+    photo_path: &str,
+    photo_filename: &str,
+) -> Result<TaskDetail, String> {
+    let task = get_task_conn(conn, task_id)?;
+    if task.is_locked {
+        return Err("任务已定稿锁定，无法修改摆放朝向照片；如需修改请先新建版本。".to_string());
+    }
+    conn.execute(
+        "UPDATE packaging_tasks
+         SET orientation_photo_path = ?1,
+             orientation_photo_filename = ?2,
+             updated_at = datetime('now')
+         WHERE id = ?3",
+        params![photo_path, photo_filename, task_id],
+    )
+    .map_err(|err| format!("failed to update task orientation photo: {err}"))?;
+    get_task_detail_conn(conn, task_id)
+}
+
+pub(crate) fn clear_task_orientation_photo_conn(
+    conn: &Connection,
+    task_id: i64,
+) -> Result<(TaskDetail, Option<String>), String> {
+    let task = get_task_conn(conn, task_id)?;
+    if task.is_locked {
+        return Err("任务已定稿锁定，无法删除摆放朝向照片；如需修改请先新建版本。".to_string());
+    }
+    let old_path = task.orientation_photo_path.clone();
+    conn.execute(
+        "UPDATE packaging_tasks
+         SET orientation_photo_path = NULL,
+             orientation_photo_filename = NULL,
+             updated_at = datetime('now')
+         WHERE id = ?1",
+        params![task_id],
+    )
+    .map_err(|err| format!("failed to clear task orientation photo: {err}"))?;
+    let detail = get_task_detail_conn(conn, task_id)?;
+    Ok((detail, old_path))
 }
 
 pub(crate) fn create_trial_fitting_conn(
@@ -1912,7 +2029,10 @@ pub(crate) fn import_task_package_conn(
              show_base_contour, show_offset_contour, show_bbox, edit_nodes_mode,
              calibration_mode, board_preset, marker_center_dx_mm, marker_center_dy_mm,
              rectified_photo_path, rectified_width_px, rectified_height_px,
-             calibration_params_json, layer_design_json, nesting_design_json
+             calibration_params_json, layer_design_json, nesting_design_json,
+             front_photo_path, front_photo_filename, front_photo_width_px, front_photo_height_px,
+             side_photo_path, side_photo_filename, side_photo_width_px, side_photo_height_px,
+             three_view_json
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5,
              ?6, ?7, ?8, ?9,
@@ -1921,7 +2041,10 @@ pub(crate) fn import_task_package_conn(
              ?18, ?19, ?20, ?21,
              ?22, ?23, ?24, ?25,
              ?26, ?27, ?28,
-             ?29, ?30, ?31
+             ?29, ?30, ?31,
+             ?32, ?33, ?34, ?35,
+             ?36, ?37, ?38, ?39,
+             ?40
          )",
         params![
             pkg.project_name,
@@ -1955,6 +2078,15 @@ pub(crate) fn import_task_package_conn(
             pkg.calibration_params_json,
             rewritten_layer_json,
             rewritten_nesting_json,
+            pkg.front_photo_path,
+            pkg.front_photo_filename,
+            pkg.front_photo_width_px,
+            pkg.front_photo_height_px,
+            pkg.side_photo_path,
+            pkg.side_photo_filename,
+            pkg.side_photo_width_px,
+            pkg.side_photo_height_px,
+            pkg.three_view_json,
         ],
     )
     .map_err(|err| format!("failed to insert imported capture project: {err}"))?;
@@ -2004,6 +2136,8 @@ pub(crate) fn import_task_package_conn(
              artifact_name, task_code, artifact_type,
              length_mm, width_mm, height_mm, weight_g,
              packaging_level, status, assignee, notes,
+             orientation_notes, orientation_decided_by,
+             orientation_photo_path, orientation_photo_filename,
              capture_project_id, material_id, equipment_id,
              is_locked, finalized_at, finalized_by,
              finalized_material_name, finalized_material_status,
@@ -2018,15 +2152,17 @@ pub(crate) fn import_task_package_conn(
              ?4, ?5, ?6,
              ?7, ?8, ?9, ?10,
              ?11, ?12, ?13, ?14,
-             ?15, ?16, ?17,
-             ?18, ?19, ?20,
-             ?21, ?22,
-             ?23, ?24,
-             ?25, ?26, ?27, ?28,
-             ?29, ?30, ?31,
-             ?32, ?33, ?34,
-             ?35, ?36, ?37,
-             ?38, ?39, ?40, ?41
+             ?15, ?16,
+             ?17, ?18,
+             ?19, ?20, ?21,
+             ?22, ?23, ?24,
+             ?25, ?26,
+             ?27, ?28,
+             ?29, ?30, ?31, ?32,
+             ?33, ?34, ?35,
+             ?36, ?37, ?38,
+             ?39, ?40, ?41,
+             ?42, ?43, ?44, ?45
          )",
         params![
             final_uid,
@@ -2043,6 +2179,10 @@ pub(crate) fn import_task_package_conn(
             safe_status,
             pkg.assignee,
             pkg.notes,
+            pkg.orientation_notes,
+            pkg.orientation_decided_by,
+            pkg.orientation_photo_path,
+            pkg.orientation_photo_filename,
             new_project_id,
             resolved_material_id,
             resolved_equipment_id,

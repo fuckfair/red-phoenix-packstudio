@@ -112,6 +112,8 @@ def _strip_machine_paths_from_design(design_params: Mapping[str, Any]) -> dict[s
     cleaned = dict(design_params)
     cleaned.pop("photo_path", None)
     cleaned.pop("rectified_photo_path", None)
+    cleaned.pop("front_photo_path", None)
+    cleaned.pop("side_photo_path", None)
     return cleaned
 
 
@@ -196,6 +198,42 @@ def export_rppack(
                 )
                 rect_archive_path = f"media/rectified/{rect_name}"
                 staged_entries.append((rect_archive_path, rect_src))
+
+        front_archive_path: str | None = None
+        raw_front_path = design_params.get("front_photo_path")
+        if raw_front_path:
+            front_src = Path(str(raw_front_path))
+            if front_src.is_file():
+                front_name = _safe_filename(
+                    design_params.get("front_photo_filename") or front_src.name,
+                    f"front{front_src.suffix.lower() or '.png'}",
+                )
+                front_archive_path = f"media/front/{front_name}"
+                staged_entries.append((front_archive_path, front_src))
+
+        side_archive_path: str | None = None
+        raw_side_path = design_params.get("side_photo_path")
+        if raw_side_path:
+            side_src = Path(str(raw_side_path))
+            if side_src.is_file():
+                side_name = _safe_filename(
+                    design_params.get("side_photo_filename") or side_src.name,
+                    f"side{side_src.suffix.lower() or '.png'}",
+                )
+                side_archive_path = f"media/side/{side_name}"
+                staged_entries.append((side_archive_path, side_src))
+
+        orientation_archive_path: str | None = None
+        raw_orient_path = task.get("orientation_photo_path")
+        if raw_orient_path:
+            orient_src = Path(str(raw_orient_path))
+            if orient_src.is_file():
+                orient_name = _safe_filename(
+                    task.get("orientation_photo_filename") or orient_src.name,
+                    f"orientation{orient_src.suffix.lower() or '.png'}",
+                )
+                orientation_archive_path = f"media/orientation/{orient_name}"
+                staged_entries.append((orientation_archive_path, orient_src))
 
         # 2. Media & metadata: trial fitting records
         portable_trials: list[dict[str, Any]] = []
@@ -309,6 +347,20 @@ def export_rppack(
             if task.get("material_area_mm2") is not None or task.get("material_cost_cny") is not None
             else None
         )
+        orientation_record = (
+            {
+                "orientation_notes": str(task.get("orientation_notes") or ""),
+                "orientation_decided_by": str(task.get("orientation_decided_by") or ""),
+                "orientation_photo_path": str(raw_orient_path) if raw_orient_path else None,
+                "orientation_photo_filename": task.get("orientation_photo_filename"),
+            }
+            if (
+                str(task.get("orientation_notes") or "").strip()
+                or str(task.get("orientation_decided_by") or "").strip()
+                or raw_orient_path
+            )
+            else None
+        )
         generate_job_sheet_pdf(
             output_path=str(pdf_path),
             task_code=task_code,
@@ -322,6 +374,7 @@ def export_rppack(
             nesting_result=nesting_result if isinstance(nesting_result, dict) else None,
             box_design=box_design if isinstance(box_design, dict) else None,
             material_cost=task_material_cost,
+            orientation_record=orientation_record,
             offset_mm=offset_mm,
             tolerance_mm=tolerance_mm,
             chord_tolerance_mm=float(chord_tolerance_mm),
@@ -372,6 +425,9 @@ def export_rppack(
             "cost_sheet_thickness_mm": task.get("cost_sheet_thickness_mm"),
             "cost_source_batch_code": str(task.get("cost_source_batch_code") or ""),
             "cost_updated_at": task.get("cost_updated_at"),
+            "orientation_notes": str(task.get("orientation_notes") or ""),
+            "orientation_decided_by": str(task.get("orientation_decided_by") or ""),
+            "orientation_photo_filename": task.get("orientation_photo_filename"),
             "created_at": str(task.get("created_at") or ""),
             "updated_at": str(task.get("updated_at") or ""),
         }
@@ -497,6 +553,9 @@ def export_rppack(
                 "audit_logs_json": "task/audit_logs.json",
                 "original_photo": orig_archive_path,
                 "rectified_photo": rect_archive_path,
+                "front_photo": front_archive_path,
+                "side_photo": side_archive_path,
+                "orientation_photo": orientation_archive_path,
                 "trial_photos": trial_photo_manifest,
                 "drawings": drawing_archive_paths,
                 "job_sheet_pdf": job_sheet_archive_path,
@@ -640,6 +699,15 @@ def unpack_rppack(
         extracted_rectified = _extract_media(
             contents.get("rectified_photo"), "rectified", "rectified.png"
         )
+        extracted_front = _extract_media(
+            contents.get("front_photo"), "front", "front.png"
+        )
+        extracted_side = _extract_media(
+            contents.get("side_photo"), "side", "side.png"
+        )
+        extracted_orientation = _extract_media(
+            contents.get("orientation_photo"), "orientation", "orientation.png"
+        )
 
         extracted_trials: list[dict[str, Any]] = []
         for idx, trial in enumerate(trial_fittings, start=1):
@@ -669,6 +737,9 @@ def unpack_rppack(
         "audit_logs": audit_logs,
         "extracted_original_photo_path": extracted_original,
         "extracted_rectified_photo_path": extracted_rectified,
+        "extracted_front_photo_path": extracted_front,
+        "extracted_side_photo_path": extracted_side,
+        "extracted_orientation_photo_path": extracted_orientation,
         "drawing_count": len(drawings),
         "drawings": drawings,
         "has_job_sheet": bool(job_sheet_pdf and job_sheet_pdf in names),
