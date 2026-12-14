@@ -394,8 +394,12 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     )
 
 
-def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
+def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
     """Serve newline-delimited JSON requests until EOF or ``shutdown``."""
+    if stdin is None:
+        stdin = sys.stdin
+    if stdout is None:
+        stdout = sys.stdout
     for raw_line in stdin:
         line = raw_line.strip()
         if not line:

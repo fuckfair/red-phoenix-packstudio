@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && npm run bundle:sidecar",
     "frontendDist": "../dist"
   },
   "app": {
@@ -28,12 +28,59 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Red Phoenix",
+    "copyright": "Copyright (c) 2026 Red Phoenix",
+    "category": "Productivity",
+    "shortDescription": "Red Phoenix PackStudio Artifact Packaging Design Tool (mm)",
+    "longDescription": "PackStudio by Red Phoenix: orthophoto ArUco calibration, contour extraction, layered EPE liner design, sheet nesting, job sheet PDF, outsource ZIP, and .rppack archives (all dimensions in mm).",
+    "createUpdaterArtifacts": false,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
+      "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "resources/sidecar-runtime": "sidecar-runtime"
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 190
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 190
+        }
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": "zh-CN"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [],
+      "pubkey": ""
+    }
   }
 }

@@ -51,7 +51,21 @@ const MIGRATIONS: &[Migration] = &[
         name: "0008_tasks_and_trial_fittings",
         sql: include_str!("../migrations/0008_tasks_and_trial_fittings.sql"),
     },
+    Migration {
+        version: 9,
+        name: "0009_app_settings",
+        sql: include_str!("../migrations/0009_app_settings.sql"),
+    },
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DbEntityCounts {
+    pub tasks: i64,
+    pub projects: i64,
+    pub materials: i64,
+    pub equipment: i64,
+    pub trial_fittings: i64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DatabaseStatus {
@@ -703,6 +717,306 @@ impl DatabaseState {
             .map_err(|_| "database mutex poisoned".to_string())?;
         crate::tasks_db::import_task_package_conn(&mut conn, pkg)
     }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        get_setting_conn(&conn, key)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        set_setting_conn(&conn, key, value)
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])
+            .map_err(|err| format!("failed to delete setting {key}: {err}"))?;
+        Ok(())
+    }
+
+    pub fn entity_counts(&self) -> Result<DbEntityCounts, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        query_entity_counts_conn(&conn)
+    }
+
+    /// Returns `(tag_yyyymmdd_hhmmss, iso_local_datetime, local_date_yyyy_mm_dd)`.
+    pub fn local_timestamp_parts(&self) -> Result<(String, String, String), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        conn.query_row(
+            "SELECT strftime('%Y%m%d_%H%M%S', 'now', 'localtime'),
+                    datetime('now', 'localtime'),
+                    strftime('%Y-%m-%d', 'now', 'localtime')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|err| format!("failed to query local timestamp: {err}"))
+    }
+
+    /// Creates a transactionally consistent, self-contained SQLite snapshot via `VACUUM INTO`,
+    /// safe to run while WAL mode is active.
+    pub fn vacuum_into_snapshot(&self, dest_path: &Path) -> Result<(), String> {
+        if dest_path.exists() {
+            fs::remove_file(dest_path)
+                .map_err(|err| format!("failed to remove existing snapshot target: {err}"))?;
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        let dest_str = dest_path.to_string_lossy().to_string();
+        conn.execute("VACUUM INTO ?1", params![dest_str])
+            .map_err(|err| format!("生成 SQLite 一致性快照失败：{err}"))?;
+        Ok(())
+    }
+
+    /// Replaces the live SQLite database file with a verified backup snapshot, releasing the
+    /// active connection first (required on Windows to release file locks), running migrations,
+    /// rebasing managed photo paths to the local machine's directories, and preserving specified
+    /// machine-local settings (such as NAS backup directory config).
+    pub fn replace_database_with_restored(
+        &self,
+        restored_db_src: &Path,
+        photos_dir: &Path,
+        trial_photos_dir: &Path,
+        preserved_settings: &[(String, String)],
+    ) -> Result<(DbEntityCounts, usize), String> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+
+        // Flush WAL before swapping out the active handle
+        let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        // Swap in a temporary in-memory handle so the OS file handle on `self.db_path` is closed
+        // (essential on Windows before overwriting the .db file).
+        let mem_conn = Connection::open_in_memory()
+            .map_err(|err| format!("failed to create temporary in-memory handle: {err}"))?;
+        let old_conn = std::mem::replace(&mut *guard, mem_conn);
+        drop(old_conn);
+
+        let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", self.db_path.display()));
+
+        let replace_result: Result<(Connection, DbEntityCounts, usize), String> = (|| {
+            let _ = fs::remove_file(&wal_path);
+            let _ = fs::remove_file(&shm_path);
+
+            fs::copy(restored_db_src, &self.db_path).map_err(|err| {
+                format!(
+                    "写入恢复数据库文件失败 ({}): {err}",
+                    self.db_path.display()
+                )
+            })?;
+
+            let mut new_conn = Connection::open(&self.db_path)
+                .map_err(|err| format!("重新打开恢复后的数据库失败：{err}"))?;
+            configure_connection(&new_conn)?;
+            run_migrations(&mut new_conn)?;
+
+            let rebased = rebase_managed_photo_paths_conn(&mut new_conn, photos_dir, trial_photos_dir)?;
+
+            for (k, v) in preserved_settings {
+                set_setting_conn(&new_conn, k, v)?;
+            }
+
+            let counts = query_entity_counts_conn(&new_conn)?;
+            Ok((new_conn, counts, rebased))
+        })();
+
+        match replace_result {
+            Ok((new_conn, counts, rebased)) => {
+                *guard = new_conn;
+                Ok((counts, rebased))
+            }
+            Err(err) => {
+                // Best-effort re-open existing database so live app remains usable
+                if let Ok(mut fallback_conn) = Connection::open(&self.db_path) {
+                    let _ = configure_connection(&fallback_conn);
+                    let _ = run_migrations(&mut fallback_conn);
+                    *guard = fallback_conn;
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+pub(crate) fn get_setting_conn(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM app_settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| format!("failed to read setting {key}: {err}"))
+}
+
+pub(crate) fn set_setting_conn(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?1, ?2, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             updated_at = datetime('now')",
+        params![key, value],
+    )
+    .map_err(|err| format!("failed to save setting {key}: {err}"))?;
+    Ok(())
+}
+
+pub(crate) fn query_entity_counts_conn(conn: &Connection) -> Result<DbEntityCounts, String> {
+    let count_table = |table: &str| -> Result<i64, String> {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("failed to inspect table {table}: {err}"))?;
+        if exists == 0 {
+            return Ok(0);
+        }
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        conn.query_row(&sql, [], |row| row.get(0))
+            .map_err(|err| format!("failed to count rows in {table}: {err}"))
+    };
+
+    Ok(DbEntityCounts {
+        tasks: count_table("packaging_tasks")?,
+        projects: count_table("capture_projects")?,
+        materials: count_table("materials")?,
+        equipment: count_table("equipment_profiles")?,
+        trial_fittings: count_table("trial_fitting_records")?,
+    })
+}
+
+fn extract_cross_platform_filename(raw_path: &str) -> Option<&str> {
+    raw_path
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+}
+
+fn rebase_managed_photo_paths_conn(
+    conn: &mut Connection,
+    photos_dir: &Path,
+    trial_photos_dir: &Path,
+) -> Result<usize, String> {
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("failed to start photo path rebase transaction: {err}"))?;
+    let mut updated_count = 0usize;
+
+    // 1. Capture projects original & rectified photos
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, photo_path, rectified_photo_path FROM capture_projects")
+            .map_err(|err| format!("failed to query capture project photo paths: {err}"))?;
+        let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|err| format!("failed to iterate capture project photo paths: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("failed to read capture project photo path row: {err}"))?;
+
+        for (id, orig, rect) in rows {
+            let new_orig = orig.as_deref().and_then(|p| {
+                let fname = extract_cross_platform_filename(p)?;
+                let candidate = photos_dir.join(fname);
+                if candidate.is_file() {
+                    Some(candidate.display().to_string())
+                } else {
+                    None
+                }
+            });
+            let new_rect = rect.as_deref().and_then(|p| {
+                let fname = extract_cross_platform_filename(p)?;
+                let candidate = photos_dir.join(fname);
+                if candidate.is_file() {
+                    Some(candidate.display().to_string())
+                } else {
+                    None
+                }
+            });
+
+            if let Some(ref next_p) = new_orig {
+                if orig.as_deref() != Some(next_p.as_str()) {
+                    tx.execute(
+                        "UPDATE capture_projects SET photo_path = ?1 WHERE id = ?2",
+                        params![next_p, id],
+                    )
+                    .map_err(|err| format!("failed to rebase photo_path for project {id}: {err}"))?;
+                    updated_count += 1;
+                }
+            }
+            if let Some(ref next_r) = new_rect {
+                if rect.as_deref() != Some(next_r.as_str()) {
+                    tx.execute(
+                        "UPDATE capture_projects SET rectified_photo_path = ?1 WHERE id = ?2",
+                        params![next_r, id],
+                    )
+                    .map_err(|err| {
+                        format!("failed to rebase rectified_photo_path for project {id}: {err}")
+                    })?;
+                    updated_count += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Trial fitting photos
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, photo_path FROM trial_fitting_records WHERE photo_path IS NOT NULL")
+            .map_err(|err| format!("failed to query trial fitting photo paths: {err}"))?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| format!("failed to iterate trial fitting photo paths: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("failed to read trial fitting photo path row: {err}"))?;
+
+        for (id, orig) in rows {
+            if let Some(fname) = extract_cross_platform_filename(&orig) {
+                let candidate = trial_photos_dir.join(fname);
+                if candidate.is_file() {
+                    let next_p = candidate.display().to_string();
+                    if orig != next_p {
+                        tx.execute(
+                            "UPDATE trial_fitting_records SET photo_path = ?1 WHERE id = ?2",
+                            params![next_p, id],
+                        )
+                        .map_err(|err| {
+                            format!("failed to rebase trial photo_path for record {id}: {err}")
+                        })?;
+                        updated_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    tx.commit()
+        .map_err(|err| format!("failed to commit photo path rebase transaction: {err}"))?;
+    Ok(updated_count)
 }
 
 fn list_capture_projects_conn(conn: &Connection) -> Result<Vec<CaptureProject>, String> {
@@ -1404,6 +1718,8 @@ fn delete_equipment_conn(conn: &Connection, id: i64) -> Result<(), String> {
 fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;",
     )
     .map_err(|err| format!("failed to configure SQLite pragmas: {err}"))
@@ -1502,14 +1818,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 8);
+        assert_eq!(v1, 9);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 8);
+        assert_eq!(v2, 9);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 8);
-        assert_eq!(status.applied_migrations, 8);
+        assert_eq!(status.schema_version, 9);
+        assert_eq!(status.applied_migrations, 9);
         assert!(!status.sqlite_version.is_empty());
 
         // Built-in placeholder EPE-DEFAULT must exist with draft status and 10/20/30/50mm specs.
@@ -1715,8 +2031,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v8 should succeed");
-        assert_eq!(ver, 8);
+        let ver = run_migrations(&mut conn).expect("upgrade to v9 should succeed");
+        assert_eq!(ver, 9);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects

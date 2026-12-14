@@ -21,6 +21,7 @@ import {
   pickRppackOpenPath,
   pickRppackSavePath,
   readTrialFittingPhotoObjectUrl,
+  saveTaskDraft,
   updateTask,
   uploadTrialFittingPhoto,
   type EquipmentProfile,
@@ -37,12 +38,14 @@ import {
 
 const props = defineProps<{
   selectedTaskId?: number | null;
+  initialDraftJson?: string | null;
 }>();
 
 const emit = defineEmits<{
   (e: "db-updated"): void;
   (e: "open-task-design", task: PackagingTask): void;
   (e: "select-task", taskId: number | null): void;
+  (e: "draft-changed", draftJson: string | null): void;
 }>();
 
 const STATUS_LABELS: Record<TaskStatus, string> = {
@@ -294,7 +297,136 @@ async function loadTrialPhotoThumbnails(detail: TaskDetail): Promise<void> {
   trialPhotoUrls.value = nextMap;
 }
 
+// Task form crash-recovery draft state
+interface PersistedTaskFormDraft {
+  mode: "new" | "edit";
+  taskId: number | null;
+  artifactName: string;
+  taskCode: string;
+  artifactType: string;
+  lengthMm: string | number | null;
+  widthMm: string | number | null;
+  heightMm: string | number | null;
+  weightG: string | number | null;
+  level: PackagingLevel;
+  status: TaskStatus;
+  assignee: string;
+  notes: string;
+  materialId: number | null;
+  equipmentId: number | null;
+}
+
+const formDirtyDraft = ref<boolean>(false);
+const draftRecoveredNotice = ref<boolean>(false);
+let suppressDraftWatch = false;
+let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let initialDraftApplied = false;
+
+function serializeTaskFormDraft(): string {
+  const payload: PersistedTaskFormDraft = {
+    mode: isCreatingNew.value ? "new" : "edit",
+    taskId: isCreatingNew.value ? null : selectedDetail.value?.task.id ?? null,
+    artifactName: toTrimmedString(formArtifactName.value),
+    taskCode: toTrimmedString(formTaskCode.value),
+    artifactType: toTrimmedString(formArtifactType.value),
+    lengthMm: formLengthMm.value,
+    widthMm: formWidthMm.value,
+    heightMm: formHeightMm.value,
+    weightG: formWeightG.value,
+    level: formLevel.value,
+    status: formStatus.value,
+    assignee: toTrimmedString(formAssignee.value),
+    notes: toTrimmedString(formNotes.value),
+    materialId: formMaterialId.value,
+    equipmentId: formEquipmentId.value,
+  };
+  return JSON.stringify(payload);
+}
+
+function clearTaskFormDraft(): void {
+  if (draftSaveTimer !== null) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  formDirtyDraft.value = false;
+  draftRecoveredNotice.value = false;
+  emit("draft-changed", null);
+  void saveTaskDraft(null).catch(() => {});
+}
+
+function flushTaskFormDraftNow(): void {
+  if (draftSaveTimer !== null) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  if (!formDirtyDraft.value) return;
+  const serialized = serializeTaskFormDraft();
+  emit("draft-changed", serialized);
+  void saveTaskDraft(serialized).catch(() => {});
+}
+
+function scheduleTaskFormDraftSave(): void {
+  if (suppressDraftWatch || isSelectedLocked.value) return;
+  // Don't persist an empty brand-new form before user types meaningful content
+  if (
+    isCreatingNew.value &&
+    !toTrimmedString(formArtifactName.value) &&
+    !toTrimmedString(formArtifactType.value) &&
+    !toTrimmedString(formAssignee.value) &&
+    !toTrimmedString(formNotes.value) &&
+    !toTrimmedString(formLengthMm.value) &&
+    !toTrimmedString(formWidthMm.value) &&
+    !toTrimmedString(formHeightMm.value)
+  ) {
+    return;
+  }
+  formDirtyDraft.value = true;
+  if (draftSaveTimer !== null) {
+    clearTimeout(draftSaveTimer);
+  }
+  draftSaveTimer = setTimeout(() => {
+    draftSaveTimer = null;
+    flushTaskFormDraftNow();
+  }, 250);
+}
+
+function applyRecoveredTaskDraft(raw: string): boolean {
+  try {
+    const parsed = JSON.parse(raw) as PersistedTaskFormDraft;
+    if (!parsed || (parsed.mode !== "new" && parsed.mode !== "edit")) return false;
+    suppressDraftWatch = true;
+    if (parsed.mode === "new") {
+      isCreatingNew.value = true;
+      selectedDetail.value = null;
+    } else if (parsed.taskId !== null && selectedDetail.value?.task.id !== parsed.taskId) {
+      suppressDraftWatch = false;
+      return false;
+    }
+    formArtifactName.value = parsed.artifactName ?? "";
+    formTaskCode.value = parsed.taskCode ?? "";
+    formArtifactType.value = parsed.artifactType ?? "";
+    formLengthMm.value = parsed.lengthMm ?? "";
+    formWidthMm.value = parsed.widthMm ?? "";
+    formHeightMm.value = parsed.heightMm ?? "";
+    formWeightG.value = parsed.weightG ?? "";
+    formLevel.value = parsed.level ?? "grade_2";
+    formStatus.value = parsed.status ?? "draft";
+    formAssignee.value = parsed.assignee ?? "";
+    formNotes.value = parsed.notes ?? "";
+    formMaterialId.value = parsed.materialId ?? null;
+    formEquipmentId.value = parsed.equipmentId ?? null;
+    formDirtyDraft.value = true;
+    draftRecoveredNotice.value = true;
+    suppressDraftWatch = false;
+    return true;
+  } catch {
+    suppressDraftWatch = false;
+    return false;
+  }
+}
+
 function populateFormFromDetail(detail: TaskDetail): void {
+  suppressDraftWatch = true;
   const t = detail.task;
   isCreatingNew.value = false;
   confirmDeleteId.value = null;
@@ -312,9 +444,12 @@ function populateFormFromDetail(detail: TaskDetail): void {
   formMaterialId.value = t.material_id;
   formEquipmentId.value = t.equipment_id;
   trialOperator.value = t.assignee;
+  suppressDraftWatch = false;
 }
 
 function startCreateNew(): void {
+  clearTaskFormDraft();
+  suppressDraftWatch = true;
   isCreatingNew.value = true;
   selectedDetail.value = null;
   confirmDeleteId.value = null;
@@ -349,6 +484,7 @@ function startCreateNew(): void {
     equipmentList.value[0] ??
     null;
   formEquipmentId.value = defaultEq ? defaultEq.id : null;
+  suppressDraftWatch = false;
   emit("select-task", null);
 }
 
@@ -383,6 +519,9 @@ function buildTaskPayload(): TaskInput {
 }
 
 async function selectTaskById(taskId: number): Promise<void> {
+  if (selectedDetail.value?.task.id !== taskId) {
+    clearTaskFormDraft();
+  }
   errorMessage.value = null;
   lastRppackExport.value = null;
   try {
@@ -418,6 +557,13 @@ async function loadAll(preferredTaskId?: number | null): Promise<void> {
     } else if (taskList.length === 0) {
       startCreateNew();
     }
+
+    if (!initialDraftApplied && props.initialDraftJson) {
+      initialDraftApplied = true;
+      if (applyRecoveredTaskDraft(props.initialDraftJson)) {
+        noticeMessage.value = "已自动恢复上次未保存的任务表单草稿，可继续编辑并保存。";
+      }
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -443,6 +589,7 @@ async function handleSaveTask(openAfterCreate = false): Promise<void> {
     let savedDetail: TaskDetail;
     if (isCreatingNew.value || !selectedDetail.value) {
       savedDetail = await createTask(payload);
+      clearTaskFormDraft();
       await loadAll(savedDetail.task.id);
       noticeMessage.value = `已创建任务「${savedDetail.task.task_code} ${savedDetail.task.artifact_name}」。`;
       emit("db-updated");
@@ -451,6 +598,7 @@ async function handleSaveTask(openAfterCreate = false): Promise<void> {
       }
     } else {
       savedDetail = await updateTask(selectedDetail.value.task.id, payload);
+      clearTaskFormDraft();
       await loadAll(savedDetail.task.id);
       noticeMessage.value = `已保存任务「${savedDetail.task.task_code} ${savedDetail.task.artifact_name}」。`;
       emit("db-updated");
@@ -795,11 +943,33 @@ watch(
   }
 );
 
+watch(
+  [
+    formArtifactName,
+    formTaskCode,
+    formArtifactType,
+    formLengthMm,
+    formWidthMm,
+    formHeightMm,
+    formWeightG,
+    formLevel,
+    formStatus,
+    formAssignee,
+    formNotes,
+    formMaterialId,
+    formEquipmentId,
+  ],
+  () => {
+    scheduleTaskFormDraftSave();
+  }
+);
+
 onMounted(() => {
   void loadAll(props.selectedTaskId ?? null);
 });
 
 onBeforeUnmount(() => {
+  flushTaskFormDraftNow();
   revokeTrialPhotoUrls();
   clearPendingTrialFile();
 });

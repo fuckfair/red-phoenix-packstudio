@@ -139,6 +139,7 @@ const emit = defineEmits<{
   (e: "db-updated"): void;
   (e: "back-to-task", taskId: number): void;
   (e: "task-version-created", task: PackagingTask): void;
+  (e: "project-selected", projectId: number | null): void;
 }>();
 
 // Bound task metadata & lock state
@@ -1075,6 +1076,7 @@ function onViewportPointerUp(event: PointerEvent): void {
       p2Px.value = null;
       calibrationPixelDist.value = null;
       errorMessage.value = null;
+      scheduleAutoSave();
     } else {
       p2Px.value = imgPt;
       calibrationPixelDist.value = Math.hypot(
@@ -1204,6 +1206,8 @@ function serializeLayerDesign(): string | null {
         : 30,
     export_mode: layerExportMode.value,
     plan: layerPlan.value,
+    selected_layer_index: selectedLayerIndex.value,
+    show_layer_preview: showLayerPreview.value,
   };
   return JSON.stringify(payload);
 }
@@ -1229,6 +1233,7 @@ function serializeNestingDesign(): string | null {
         : 10,
     allow_rotation: allowNestingRotation.value,
     result: nestingResult.value,
+    active_sheet_index: activeSheetIndex.value,
   };
   return JSON.stringify(payload);
 }
@@ -1879,7 +1884,7 @@ function scheduleAutoSave(): void {
   }
   saveTimer = setTimeout(() => {
     void persistProjectNow();
-  }, 350);
+  }, 200);
 }
 
 function upsertProjectInList(project: CaptureProject): void {
@@ -2236,7 +2241,7 @@ async function runContourExtraction(options: {
 
         if (options.saveImmediately) {
           await persistProjectNow();
-        } else if (!options.preview) {
+        } else {
           scheduleAutoSave();
         }
       }
@@ -2340,10 +2345,12 @@ function cancelPendingCompute(): void {
   }
 }
 
-// While dragging slider: only update numeric value immediately; compute 1200px preview after 150ms debounce.
+// While dragging slider: update numeric value immediately, persist promptly for crash recovery,
+// and compute 1200px preview after 150ms debounce.
 function onSliderInput(kind: ParamKind): void {
   if (hydrating || !hasPhoto.value || !isCalibrated.value) return;
   cancelPendingCompute();
+  scheduleAutoSave();
 
   if (kind === "threshold" && manualControlPointsMm.value) {
     manualControlPointsMm.value = null;
@@ -2361,13 +2368,13 @@ function onSliderInput(kind: ParamKind): void {
   }, SLIDER_DEBOUNCE_MS);
 }
 
-// Number input (including rapid spinner up/down clicks): 150ms debounced preview + settle full-res recompute.
+// Number input (including rapid spinner up/down clicks): persist promptly + 150ms preview + settle full-res recompute.
 function onNumberInput(kind: ParamKind): void {
   if (hydrating) return;
   cancelPendingCompute();
+  scheduleAutoSave();
 
   if (!hasPhoto.value || !isCalibrated.value) {
-    scheduleAutoSave();
     return;
   }
 
@@ -2703,6 +2710,7 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
   activeDragNodeIndex.value = null;
 
   activeProjectId.value = project.id;
+  emit("project-selected", project.id);
   projectName.value = project.name;
   taskNotice.value = null;
   try {
@@ -2828,7 +2836,14 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
       ? buildBaseContourSignature(contourResult.value)
       : null;
     syncLayerDraftValues(layerPlan.value);
-    selectedLayerIndex.value = layerPlan.value?.layers[0]?.layer_index ?? null;
+    const savedLayerIdx = restoredLayerDesign.selected_layer_index;
+    selectedLayerIndex.value =
+      savedLayerIdx !== undefined &&
+      savedLayerIdx !== null &&
+      layerPlan.value?.layers.some((l) => l.layer_index === savedLayerIdx)
+        ? savedLayerIdx
+        : layerPlan.value?.layers[0]?.layer_index ?? null;
+    showLayerPreview.value = restoredLayerDesign.show_layer_preview ?? true;
   } else {
     artifactHeightMm.value =
       boundTask.value?.height_mm && boundTask.value.height_mm > 0
@@ -2883,7 +2898,12 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
         : 10;
     allowNestingRotation.value = restoredNestingDesign.allow_rotation ?? true;
     nestingResult.value = restoredNestingDesign.result ?? null;
-    activeSheetIndex.value = restoredNestingDesign.result?.sheets[0]?.sheet_index ?? 1;
+    const savedSheetIdx = restoredNestingDesign.active_sheet_index;
+    activeSheetIndex.value =
+      savedSheetIdx !== undefined &&
+      restoredNestingDesign.result?.sheets.some((s) => s.sheet_index === savedSheetIdx)
+        ? savedSheetIdx
+        : restoredNestingDesign.result?.sheets[0]?.sheet_index ?? 1;
   } else {
     const defEq = chooseDefaultEquipment(equipmentList.value);
     selectedEquipmentId.value = defEq ? defEq.id : null;
@@ -3025,6 +3045,10 @@ watch([showBaseContour, showOffsetContour, showBbox, editNodesMode], () => {
   void persistProjectNow();
 });
 
+watch([selectedLayerIndex, showLayerPreview, activeSheetIndex], () => {
+  scheduleAutoSave();
+});
+
 onMounted(() => {
   void initProjects();
   window.addEventListener("resize", fitToViewport);
@@ -3036,7 +3060,11 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);
   cancelPendingCompute();
   if (layerEditTimer !== null) clearTimeout(layerEditTimer);
-  if (saveTimer !== null) clearTimeout(saveTimer);
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    void persistProjectNow();
+  }
   if (copiedPathTimer !== null) clearTimeout(copiedPathTimer);
   revokeCurrentPhotoUrl();
 });
@@ -4403,6 +4431,7 @@ onBeforeUnmount(() => {
                 max="5000"
                 step="1"
                 :disabled="generatingLayers"
+                @input="scheduleAutoSave"
                 @change="scheduleAutoSave"
               />
               <span class="unit-suffix">mm</span>
@@ -4420,6 +4449,7 @@ onBeforeUnmount(() => {
                 max="500"
                 step="1"
                 :disabled="generatingLayers"
+                @input="scheduleAutoSave"
                 @change="scheduleAutoSave"
               />
               <span class="unit-suffix">mm</span>
@@ -4649,6 +4679,7 @@ onBeforeUnmount(() => {
                 max="10000"
                 step="10"
                 :disabled="nestingBusy"
+                @input="scheduleAutoSave"
                 @change="scheduleAutoSave"
               />
               <span class="unit-suffix">mm</span>
@@ -4666,6 +4697,7 @@ onBeforeUnmount(() => {
                 max="10000"
                 step="10"
                 :disabled="nestingBusy"
+                @input="scheduleAutoSave"
                 @change="scheduleAutoSave"
               />
               <span class="unit-suffix">mm</span>
@@ -4721,6 +4753,7 @@ onBeforeUnmount(() => {
                 max="200"
                 step="1"
                 :disabled="nestingBusy"
+                @input="scheduleAutoSave"
                 @change="scheduleAutoSave"
               />
               <span class="unit-suffix">mm</span>
@@ -4738,6 +4771,7 @@ onBeforeUnmount(() => {
                 max="200"
                 step="1"
                 :disabled="nestingBusy"
+                @input="scheduleAutoSave"
                 @change="scheduleAutoSave"
               />
               <span class="unit-suffix">mm</span>

@@ -57,9 +57,13 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 red-phoenix-packstudio/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                    # GitHub Actions CI：PR 自动运行前端 build、cargo test、Python unittest
+│       └── ci.yml                    # GitHub Actions CI：PR 验证前端/Rust/Python 测试及 Windows+macOS 打包构建；打 v* tag 产出安装包制品并发布 Release
 ├── AGENTS.md                         # Agent / 协作者工作约定（WIP=1、不提交、单位 mm）
-├── README.md                         # 项目说明、锁定版本、目录结构、本地启动与 CI 验证命令
+├── README.md                         # 项目说明、锁定版本、目录结构、本地启动与打包/CI 验证命令
+├── scripts/
+│   ├── check_versions.py             # 语义化版本一致性校验（同步检查 5 处清单与 tag 版本）
+│   ├── prepare_sidecar_bundle.py     # 跨平台随包独立 Python 3.13.17 侧车运行时打包与隔离冒烟测试
+│   └── run_prepare_sidecar.mjs       # npm / Tauri beforeBuildCommand 跨平台调用包装器
 ├── index.html                        # Vite 入口页面（标题 PackStudio）
 ├── package.json                      # 前端精确锁定依赖与 npm scripts
 ├── package-lock.json                 # npm 锁文件
@@ -68,17 +72,18 @@ red-phoenix-packstudio/
 ├── vite.config.ts                    # Vite 开发端口（1420）与构建配置
 ├── src/                              # Vue 3 + TypeScript 桌面界面
 │   ├── main.ts                       # 应用挂载入口
-│   ├── App.vue                       # 主界面：任务 / 取型 / 材料库 / 设备库四页签 + 侧车版本展示
+│   ├── App.vue                       # 主界面：任务 / 取型 / 材料库 / 设备库 / 设置与关于五页签、版本显示与会话崩溃恢复
 │   ├── style.css                     # 基础样式（无第三方 CSS 框架）
 │   ├── env.d.ts                      # Vite 类型声明
 │   ├── components/
 │   │   ├── ActionButton.vue          # 统一带加载动画与防重复点击按钮组件
 │   │   ├── GlobalFeedbackOverlay.vue # 全局非阻塞耗时进度提示（超过约 1s 自动浮现，支持百分比/不定进度）与中文错误/成功 Toast
 │   │   ├── ResizableRightPane.vue    # 统一右侧可调宽（320–720px）/可收起持久化侧栏容器（双击恢复默认宽度）
-│   │   ├── TasksWorkspace.vue        # 任务页签：任务增删改查、设计绑定、试装记录、未定版材料定稿校验与留痕、版本管理与 .rppack 导出导入
+│   │   ├── TasksWorkspace.vue        # 任务页签：任务增删改查、未保存草稿自动恢复、设计绑定、试装记录、未定版材料定稿校验与留痕、版本管理与 .rppack 导出导入
 │   │   ├── CaptureWorkspace.vue      # 取型工作区：绑定任务上下文与锁定只读态、ArUco 标定、轮廓提取、分层内衬、整板排版与导出
 │   │   ├── MaterialsWorkspace.vue    # 材料库页签：材料档案增删改、板厚规格（mm）、检测报告及定版状态管理
-│   │   └── EquipmentWorkspace.vue    # 设备库页签：振动刀/数控铣/激光/外协设备档案增删改（台面/切厚/刀宽 mm、输出格式与工艺约束）
+│   │   ├── EquipmentWorkspace.vue    # 设备库页签：振动刀/数控铣/激光/外协设备档案增删改（台面/切厚/刀宽 mm、输出格式与工艺约束）
+│   │   └── SettingsWorkspace.vue     # 设置与关于页签：一键备份/二次确认安全恢复（含恢复前自动留底）、每日定时自动备份（保留 7 份，支持 NAS 路径）、版本号与运行环境详情
 │   └── lib/
 │       ├── asyncTask.ts              # 统一异步加载状态管理、防连点去重、超 1s 进度反馈与中文错误格式化工具
 │       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 任务/试装/留痕/项目/材料/设备、标定、轮廓、分层、排版与 .rppack 接口）
@@ -86,10 +91,12 @@ red-phoenix-packstudio/
 │   ├── Cargo.toml                    # Rust 精确锁定依赖
 │   ├── Cargo.lock                    # Cargo 锁文件
 │   ├── build.rs                      # Tauri 构建入口
-│   ├── tauri.conf.json               # 窗口标题 PackStudio 与构建配置
+│   ├── tauri.conf.json               # 窗口、图标、macOS .dmg / Windows .msi+.exe 打包、随包 sidecar-runtime 与 updater 预留配置
 │   ├── capabilities/
 │   │   └── default.json              # Tauri 2 默认窗口权限
-│   ├── icons/                        # 应用图标（含 macOS .icns）
+│   ├── icons/                        # 应用图标（含 macOS .icns、Windows .ico 与多分辨率 PNG）
+│   ├── resources/
+│   │   └── sidecar-runtime/          # 打包阶段由 scripts/prepare_sidecar_bundle.py 组装的独立 Python 运行时（.gitignore 排除产物）
 │   ├── migrations/
 │   │   ├── 0001_init.sql             # 初始迁移
 │   │   ├── 0002_capture_projects.sql # 取型项目与标定/阈值/外扩/容差参数持久化表
@@ -98,13 +105,15 @@ red-phoenix-packstudio/
 │   │   ├── 0005_aruco_calibration.sql # ArUco 自动标定方式、标记中心距（mm）与透视校正参数持久化字段
 │   │   ├── 0006_materials_and_layers.sql # 材料库表（内置 EPE-DEFAULT 未定版占位档案）与分层方案持久化字段
 │   │   ├── 0007_equipment_and_nesting.sql # 设备档案表（内置振动刀-默认、外协-默认）与排版持久化字段
-│   │   └── 0008_tasks_and_trial_fittings.sql # 包装任务表、试装记录表、版本链与定稿审计留痕表
+│   │   ├── 0008_tasks_and_trial_fittings.sql # 包装任务表、试装记录表、版本链与定稿审计留痕表
+│   │   └── 0009_app_settings.sql     # 系统设置、备份配置与崩溃恢复工作区会话表
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
-│       ├── lib.rs                    # Tauri 初始化、任务/试装/定稿/版本/.rppack 及取型/材料/设备/DXF 命令注册与集成测试
-│       ├── db.rs                     # SQLite 建库、顺序事务迁移、取型项目/材料/设备 CRUD、锁定守卫与单元测试
+│       ├── lib.rs                    # Tauri 初始化、应用信息/会话/备份/恢复/任务/取型/材料/设备/DXF 命令注册与集成/崩溃恢复测试
+│       ├── db.rs                     # SQLite 建库（WAL + FULL 耐久）、顺序事务迁移、VACUUM INTO 快照、安全替换与照片路径重定位
 │       ├── tasks_db.rs               # 任务 CRUD、试装记录、未定版材料定稿校验与留痕、版本复制及 .rppack 数据库导入
-│       └── sidecar.rs                # Python 侧车进程生命周期管理与 stdio JSON-RPC
+│       ├── backup.rs                 # SQLite+照片一键备份、SHA-256 校验、二次确认恢复（恢复前自动留底）与每日自动备份调度（保留 7 份）
+│       └── sidecar.rs                # Python 侧车进程生命周期管理（支持随包独立运行时与开发 venv、Windows 无黑窗 UTF-8 RPC）
 └── sidecar/                          # Python 几何计算侧车进程
     ├── .python-version               # 锁定 Python 3.13.17
     ├── pyproject.toml                # Python 侧车配置与精确依赖声明
@@ -184,7 +193,25 @@ npm run tauri dev
      - 导出分层/单层 DXF（**一文件多图层** `L1_CUT/L1_MARK/L1_DIM…` 或 **一层一个文件** `*_L1.dxf…`，弦高误差 `≤ 0.1 mm`）；
      - 导出 **作业单 PDF（一页一任务 A4）**：含样品照片、矢量轮廓图与关键尺寸、材料表、分层表、间隙参数、设备档案名、试装验收勾选栏与任务二维码（内容为任务编号文本）；
      - 导出 **外协包 ZIP**：将分层/排版 DXF + 作业单 PDF + 材料表（CSV / JSON）及清单说明打包为 `.zip`。
-- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v7`），标定、轮廓、分层方案、排版与材料/设备档案均持久化至本地 SQLite，重启自动恢复。
+- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v9`，启用 `WAL` + `synchronous=FULL` 耐久模式），标定、轮廓、分层方案、排版、材料/设备档案、任务与工作区会话上下文均持久化至本地 SQLite，异常强杀重启后自动恢复。
+- 在 **设置与关于** 页签中可完成：
+  1. 配置备份目录（支持本地目录或 NAS 共享目录，如 `\\NAS\packstudio` / `/Volumes/NAS/packstudio`）及每日定时自动备份（默认保留最近 `7` 份，仅清理过期自动备份、不删手动备份）。
+  2. 一键备份 SQLite（`VACUUM INTO` 一致性快照）与所有照片目录到带时间戳的文件夹并附带 SHA-256 校验清单。
+  3. 从任意备份恢复：恢复前自动执行 SHA-256 与 SQLite 完整性校验，弹出数据对比确认框，确认后自动为当前本地数据保存一份完整安全副本到 `pre_restore_backups/`，再写入恢复数据并自动重定位跨机器照片路径。
+  4. 查看 **关于 PackStudio**：语义化版本号、平台/架构、侧车运行模式（随包内置独立运行时 / 开发 venv）、数据库与照片目录路径及预留的手动升级 / updater 配置位说明。
+
+## 本地打包安装包（macOS `.dmg` / Windows `.msi` + `.exe`）
+
+PackStudio 打包时会自动通过 `npm run bundle:sidecar` 将 `uv` 托管的可重定位 Python `3.13.17` 独立运行时、锁定依赖（OpenCV / NumPy / ezdxf / fontTools）及 `packstudio_sidecar` 打包进 Tauri 资源目录 `sidecar-runtime/`，安装后双击图标即可直接使用，**不依赖目标机器本机 Python 或 Node.js 环境**。
+
+```bash
+# macOS 产出 .dmg 与 .app（位于 src-tauri/target/release/bundle/dmg/）
+source "$HOME/.cargo/env"
+npm run tauri build -- --bundles dmg,app
+
+# Windows 产出 .msi 与 NSIS .exe（位于 src-tauri/target/release/bundle/msi/ 与 nsis/）
+npm run tauri build -- --bundles msi,nsis
+```
 
 ## ArUco 标定板规格与拍摄质量检查阈值
 
@@ -216,18 +243,26 @@ npm run tauri dev
 
 ## 验证与 CI 自检命令（本地与 GitHub Actions 一致）
 
-GitHub Actions 工作流定义在 [.github/workflows/ci.yml](.github/workflows/ci.yml)（2026-12-11 定）：所有 PR 自动运行以下三项检查，任一失败（红灯）禁止合并。建议在仓库 `Settings → Branches → Branch protection rules`（`main`）中将 `Frontend Build`、`Rust Cargo Test`、`Python Sidecar Unittest` 设为必过状态检查（Required status checks）。
+GitHub Actions 工作流定义在 [.github/workflows/ci.yml](.github/workflows/ci.yml)：
+- **所有 PR**：自动运行 `Frontend Build`（含语义化版本一致性校验）、`Python Sidecar Unittest`、`Rust Cargo Test` 及 `Package Build (macos)`、`Package Build (windows)`（分别验证 macOS `.dmg` 与 Windows `.msi`/`.exe` 可完整打包，并在 Windows 上额外运行 Python 与 Rust 全量测试）。
+- **打版本 tag（如 `v0.1.0`）**：自动校验 tag 与 5 处清单版本一致，产出 macOS `.dmg` 与 Windows `.msi`/`.exe` 安装包制品与 `SHA256SUMS` 校验文件，并上传至 Actions Artifacts 及 GitHub Release。
 
-本地自检请先安装锁定依赖（`npm ci` 与 `(cd sidecar && uv sync --frozen)`），再执行与 CI 完全一致的三条命令：
+本地自检请先安装锁定依赖（`npm ci` 与 `(cd sidecar && uv sync --frozen)`），再执行以下命令：
 
 ```bash
+# 0. 校验语义化版本一致性
+python3 scripts/check_versions.py
+
 # 1. 前端 TypeScript 检查与 Vite 构建（CI Job: Frontend Build）
 npm run build
 
-# 2. Rust SQLite 迁移、CRUD 与 Rust↔Python 侧车双进程通信测试（CI Job: Rust Cargo Test）
+# 2. 组装独立 Python 侧车运行时并执行隔离冒烟测试
+npm run bundle:sidecar
+
+# 3. Rust SQLite 迁移、备份/恢复、强杀崩溃恢复与 Rust↔Python 侧车集成测试（CI Job: Rust Cargo Test）
 source "$HOME/.cargo/env"
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# 3. Python 几何/排版/作业单/外协包侧车单元测试（CI Job: Python Sidecar Unittest）
+# 4. Python 几何/排版/作业单/外协包/.rppack 侧车单元测试（CI Job: Python Sidecar Unittest）
 (cd sidecar && .venv/bin/python -m unittest discover -s tests -v)
 ```

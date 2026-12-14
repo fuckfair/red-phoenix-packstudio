@@ -1,58 +1,65 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
 import ActionButton from "./components/ActionButton.vue";
 import CaptureWorkspace from "./components/CaptureWorkspace.vue";
 import EquipmentWorkspace from "./components/EquipmentWorkspace.vue";
 import GlobalFeedbackOverlay from "./components/GlobalFeedbackOverlay.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
+import SettingsWorkspace from "./components/SettingsWorkspace.vue";
 import TasksWorkspace from "./components/TasksWorkspace.vue";
 import {
+  fetchAppInfo,
   fetchDatabaseStatus,
   fetchSidecarVersion,
+  fetchWorkspaceSession,
+  saveWorkspaceSession,
+  type AppRuntimeInfo,
   type DatabaseStatus,
   type PackagingTask,
   type SidecarVersionInfo,
 } from "./lib/tauri";
 
-type TabKey = "tasks" | "capture" | "materials" | "equipment";
+type TabKey = "tasks" | "capture" | "materials" | "equipment" | "settings";
 
 interface TabItem {
   key: TabKey;
   label: string;
-  emptyTitle: string;
-  emptyDescription: string;
 }
 
 const tabs: TabItem[] = [
-  {
-    key: "tasks",
-    label: "任务",
-    emptyTitle: "暂无包装设计任务",
-    emptyDescription: "任务列表与流程功能将在后续切片接入。",
-  },
-  {
-    key: "capture",
-    label: "取型",
-    emptyTitle: "正射照片轮廓提取",
-    emptyDescription: "导入正射照片并完成标定尺毫米换算、OpenCV 轮廓提取、定量外扩与样条拟合。",
-  },
-  {
-    key: "materials",
-    label: "材料库",
-    emptyTitle: "材料档案库",
-    emptyDescription: "维护表面/缓冲/阻隔/箱体材料档案、板厚规格（mm）、检测报告及定版状态。",
-  },
-  {
-    key: "equipment",
-    label: "设备库",
-    emptyTitle: "设备档案库",
-    emptyDescription: "维护振动刀/数控铣/激光/外协设备档案、台面尺寸（mm）、最大切厚与刀宽补偿。",
-  },
+  { key: "tasks", label: "任务" },
+  { key: "capture", label: "取型" },
+  { key: "materials", label: "材料库" },
+  { key: "equipment", label: "设备库" },
+  { key: "settings", label: "设置与关于" },
 ];
 
 const activeTab = ref<TabKey>("tasks");
 const selectedTaskId = ref<number | null>(null);
 const activeCaptureProjectId = ref<number | null>(null);
+const recoveredTaskDraftJson = ref<string | null>(null);
+const sessionReady = ref<boolean>(false);
+const restoreEpoch = ref<number>(0);
+
+const appInfo = ref<AppRuntimeInfo | null>(null);
+const sidecarLoading = ref<boolean>(false);
+const sidecarInfo = ref<SidecarVersionInfo | null>(null);
+const sidecarError = ref<string | null>(null);
+
+const dbStatus = ref<DatabaseStatus | null>(null);
+const dbError = ref<string | null>(null);
+
+function persistSession(): void {
+  if (!sessionReady.value) return;
+  void saveWorkspaceSession({
+    active_tab: activeTab.value,
+    selected_task_id: selectedTaskId.value,
+    active_capture_project_id: activeCaptureProjectId.value,
+    task_draft_json: recoveredTaskDraftJson.value,
+  }).catch(() => {
+    // Non-fatal; next state transition will retry
+  });
+}
 
 function handleOpenTaskDesign(task: PackagingTask): void {
   selectedTaskId.value = task.id;
@@ -70,12 +77,30 @@ function handleTaskVersionCreated(newTask: PackagingTask): void {
   activeCaptureProjectId.value = newTask.capture_project_id;
 }
 
-const sidecarLoading = ref<boolean>(false);
-const sidecarInfo = ref<SidecarVersionInfo | null>(null);
-const sidecarError = ref<string | null>(null);
+function handleCaptureProjectSelected(projectId: number | null): void {
+  activeCaptureProjectId.value = projectId;
+}
 
-const dbStatus = ref<DatabaseStatus | null>(null);
-const dbError = ref<string | null>(null);
+function handleTaskDraftChanged(draftJson: string | null): void {
+  recoveredTaskDraftJson.value = draftJson;
+}
+
+function handleDataRestored(): void {
+  selectedTaskId.value = null;
+  activeCaptureProjectId.value = null;
+  recoveredTaskDraftJson.value = null;
+  restoreEpoch.value += 1;
+  void loadDatabaseStatus();
+  void loadAppInfo();
+}
+
+async function loadAppInfo(): Promise<void> {
+  try {
+    appInfo.value = await fetchAppInfo();
+  } catch {
+    // Non-fatal fallback
+  }
+}
 
 async function loadSidecarVersion(): Promise<void> {
   sidecarLoading.value = true;
@@ -100,7 +125,27 @@ async function loadDatabaseStatus(): Promise<void> {
   }
 }
 
+async function restoreWorkspaceSession(): Promise<void> {
+  try {
+    const session = await fetchWorkspaceSession();
+    activeTab.value = session.active_tab;
+    selectedTaskId.value = session.selected_task_id;
+    activeCaptureProjectId.value = session.active_capture_project_id;
+    recoveredTaskDraftJson.value = session.task_draft_json;
+  } catch {
+    // Fallback to defaults if session table unavailable
+  } finally {
+    sessionReady.value = true;
+  }
+}
+
+watch([activeTab, selectedTaskId, activeCaptureProjectId], () => {
+  persistSession();
+});
+
 onMounted(() => {
+  void restoreWorkspaceSession();
+  void loadAppInfo();
   void loadSidecarVersion();
   void loadDatabaseStatus();
 });
@@ -112,7 +157,10 @@ onMounted(() => {
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">PS</span>
         <div>
-          <h1 class="brand-title">PackStudio</h1>
+          <h1 class="brand-title">
+            PackStudio
+            <span v-if="appInfo" class="brand-version">v{{ appInfo.version }}</span>
+          </h1>
           <p class="brand-sub">文物随型包装设计工具 · 尺寸单位 mm</p>
         </div>
       </div>
@@ -168,28 +216,44 @@ onMounted(() => {
       class="workspace workspace-capture"
       role="tabpanel"
     >
-      <TasksWorkspace
-        v-if="activeTab === 'tasks'"
-        :selected-task-id="selectedTaskId"
-        @select-task="(id) => (selectedTaskId = id)"
-        @open-task-design="handleOpenTaskDesign"
-        @db-updated="loadDatabaseStatus"
-      />
-      <CaptureWorkspace
-        v-else-if="activeTab === 'capture'"
-        :initial-project-id="activeCaptureProjectId"
-        @back-to-task="handleBackToTask"
-        @task-version-created="handleTaskVersionCreated"
-        @db-updated="loadDatabaseStatus"
-      />
-      <MaterialsWorkspace
-        v-else-if="activeTab === 'materials'"
-        @db-updated="loadDatabaseStatus"
-      />
-      <EquipmentWorkspace
-        v-else-if="activeTab === 'equipment'"
-        @db-updated="loadDatabaseStatus"
-      />
+      <template v-if="sessionReady">
+        <TasksWorkspace
+          v-if="activeTab === 'tasks'"
+          :key="`tasks-${restoreEpoch}`"
+          :selected-task-id="selectedTaskId"
+          :initial-draft-json="recoveredTaskDraftJson"
+          @select-task="(id) => (selectedTaskId = id)"
+          @open-task-design="handleOpenTaskDesign"
+          @draft-changed="handleTaskDraftChanged"
+          @db-updated="loadDatabaseStatus"
+        />
+        <CaptureWorkspace
+          v-else-if="activeTab === 'capture'"
+          :key="`capture-${restoreEpoch}`"
+          :initial-project-id="activeCaptureProjectId"
+          @project-selected="handleCaptureProjectSelected"
+          @back-to-task="handleBackToTask"
+          @task-version-created="handleTaskVersionCreated"
+          @db-updated="loadDatabaseStatus"
+        />
+        <MaterialsWorkspace
+          v-else-if="activeTab === 'materials'"
+          :key="`materials-${restoreEpoch}`"
+          @db-updated="loadDatabaseStatus"
+        />
+        <EquipmentWorkspace
+          v-else-if="activeTab === 'equipment'"
+          :key="`equipment-${restoreEpoch}`"
+          @db-updated="loadDatabaseStatus"
+        />
+        <SettingsWorkspace
+          v-else-if="activeTab === 'settings'"
+          :sidecar-info="sidecarInfo"
+          :db-status="dbStatus"
+          @data-restored="handleDataRestored"
+          @db-updated="loadDatabaseStatus"
+        />
+      </template>
     </main>
 
     <footer class="statusbar">
@@ -264,6 +328,18 @@ onMounted(() => {
   font-size: 15px;
   font-weight: 600;
   line-height: 1.2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.brand-version {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
 }
 
 .brand-sub {
@@ -286,7 +362,7 @@ onMounted(() => {
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  padding: 6px 18px;
+  padding: 6px 15px;
   border-radius: 7px;
   font-size: 13px;
   font-weight: 500;
@@ -370,50 +446,6 @@ onMounted(() => {
   align-items: stretch;
   justify-content: stretch;
   overflow: hidden;
-}
-
-.empty-card {
-  width: 100%;
-  max-width: 480px;
-  padding: 36px 32px;
-  border-radius: 12px;
-  background: var(--bg-surface);
-  border: 1px dashed var(--border);
-  text-align: center;
-}
-
-.empty-tag {
-  display: inline-block;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 600;
-  margin-bottom: 12px;
-}
-
-.empty-title {
-  margin: 0 0 8px;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.empty-desc {
-  margin: 0;
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-
-.error-banner {
-  margin-top: 20px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--err-soft);
-  color: var(--err);
-  font-size: 12px;
-  text-align: left;
-  word-break: break-word;
 }
 
 .statusbar {

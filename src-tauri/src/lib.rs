@@ -1,14 +1,21 @@
+mod backup;
 mod db;
 mod sidecar;
 mod tasks_db;
 
+use backup::{
+    BackupConfig, BackupEntrySummary, BackupPaths, BackupScheduler, CreateBackupResult,
+    RestorePreview, RestoreResult, UpdateBackupConfigInput,
+};
 use db::{
     CaptureProject, DatabaseState, DatabaseStatus, EquipmentInput, EquipmentProfile,
     MaterialInput, MaterialProfile, SaveCaptureProjectInput,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sidecar::{resolve_sidecar_dir, SidecarManager, SidecarVersionInfo};
+use sidecar::{resolve_sidecar_config, SidecarManager, SidecarVersionInfo};
+#[cfg(test)]
+use sidecar::resolve_sidecar_dir;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1960,30 +1967,295 @@ fn resolve_data_subdir(db_path: &Path, subdir: &str) -> PathBuf {
         .join(subdir)
 }
 
-pub fn run() {
-    let sidecar_manager = SidecarManager::new(resolve_sidecar_dir());
+#[derive(Debug, Serialize)]
+struct AppRuntimeInfo {
+    product_name: String,
+    version: String,
+    identifier: String,
+    publisher: String,
+    target_os: String,
+    target_arch: String,
+    sidecar_mode: String,
+    sidecar_path: String,
+    db_path: String,
+    photos_dir: String,
+    trial_photos_dir: String,
+    updater_status: String,
+    unit: String,
+}
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct WorkspaceSessionState {
+    active_tab: String,
+    selected_task_id: Option<i64>,
+    active_capture_project_id: Option<i64>,
+    task_draft_json: Option<String>,
+}
+
+const SETTING_SESSION_ACTIVE_TAB: &str = "session.active_tab";
+const SETTING_SESSION_SELECTED_TASK_ID: &str = "session.selected_task_id";
+const SETTING_SESSION_ACTIVE_PROJECT_ID: &str = "session.active_capture_project_id";
+const SETTING_SESSION_TASK_DRAFT_JSON: &str = "session.task_draft_json";
+
+#[tauri::command]
+fn get_app_info(
+    app: tauri::AppHandle,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<AppRuntimeInfo, String> {
+    let pkg = app.package_info();
+    let (sidecar_mode, sidecar_path) = sidecar.runtime_mode_info();
+    Ok(AppRuntimeInfo {
+        product_name: pkg.name.clone(),
+        version: pkg.version.to_string(),
+        identifier: app.config().identifier.clone(),
+        publisher: "Red Phoenix".to_string(),
+        target_os: std::env::consts::OS.to_string(),
+        target_arch: std::env::consts::ARCH.to_string(),
+        sidecar_mode: sidecar_mode.to_string(),
+        sidecar_path,
+        db_path: database.db_path().display().to_string(),
+        photos_dir: paths.photos_dir.display().to_string(),
+        trial_photos_dir: paths.trial_photos_dir.display().to_string(),
+        updater_status: "disabled_manual_upgrade_reserved".to_string(),
+        unit: "mm".to_string(),
+    })
+}
+
+#[tauri::command]
+fn get_workspace_session(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<WorkspaceSessionState, String> {
+    let active_tab = database
+        .get_setting(SETTING_SESSION_ACTIVE_TAB)?
+        .filter(|s| matches!(s.as_str(), "tasks" | "capture" | "materials" | "equipment" | "settings"))
+        .unwrap_or_else(|| "tasks".to_string());
+    let selected_task_id = database
+        .get_setting(SETTING_SESSION_SELECTED_TASK_ID)?
+        .and_then(|s| s.parse::<i64>().ok());
+    let active_capture_project_id = database
+        .get_setting(SETTING_SESSION_ACTIVE_PROJECT_ID)?
+        .and_then(|s| s.parse::<i64>().ok());
+    let task_draft_json = database
+        .get_setting(SETTING_SESSION_TASK_DRAFT_JSON)?
+        .filter(|s| !s.trim().is_empty());
+
+    Ok(WorkspaceSessionState {
+        active_tab,
+        selected_task_id,
+        active_capture_project_id,
+        task_draft_json,
+    })
+}
+
+#[tauri::command]
+fn save_workspace_session(
+    state: WorkspaceSessionState,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    let tab = match state.active_tab.as_str() {
+        "tasks" | "capture" | "materials" | "equipment" | "settings" => state.active_tab.as_str(),
+        _ => "tasks",
+    };
+    database.set_setting(SETTING_SESSION_ACTIVE_TAB, tab)?;
+    match state.selected_task_id {
+        Some(id) => database.set_setting(SETTING_SESSION_SELECTED_TASK_ID, &id.to_string())?,
+        None => database.delete_setting(SETTING_SESSION_SELECTED_TASK_ID)?,
+    }
+    match state.active_capture_project_id {
+        Some(id) => database.set_setting(SETTING_SESSION_ACTIVE_PROJECT_ID, &id.to_string())?,
+        None => database.delete_setting(SETTING_SESSION_ACTIVE_PROJECT_ID)?,
+    }
+    match state.task_draft_json {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            database.set_setting(SETTING_SESSION_TASK_DRAFT_JSON, raw)?
+        }
+        _ => database.delete_setting(SETTING_SESSION_TASK_DRAFT_JSON)?,
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_task_draft(
+    draft_json: Option<String>,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    match draft_json {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            database.set_setting(SETTING_SESSION_TASK_DRAFT_JSON, raw)
+        }
+        _ => database.delete_setting(SETTING_SESSION_TASK_DRAFT_JSON),
+    }
+}
+
+#[tauri::command]
+fn get_backup_config(
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<BackupConfig, String> {
+    backup::get_backup_config(&database, &backup_paths)
+}
+
+#[tauri::command]
+fn save_backup_config(
+    input: UpdateBackupConfigInput,
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<BackupConfig, String> {
+    backup::save_backup_config(&database, &backup_paths, &input)
+}
+
+#[tauri::command]
+async fn pick_backup_directory(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let dialog_title = title.unwrap_or_else(|| "选择备份目录（支持本地磁盘或 NAS 共享目录）".to_string());
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(&dialog_title)
+        .set_can_create_directories(true)
+        .blocking_pick_folder();
+
+    match selected {
+        None => Ok(None),
+        Some(folder) => {
+            let path = folder
+                .into_path()
+                .map_err(|err| format!("所选目录不是有效的本地/共享路径: {err}"))?;
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+async fn create_backup_now(
+    target_dir: Option<String>,
+    kind: Option<String>,
+    app: tauri::AppHandle,
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<CreateBackupResult, String> {
+    let app_version = app.package_info().version.to_string();
+    let database = database.inner().clone();
+    let backup_paths = backup_paths.inner().clone();
+    let resolved_kind = match kind.as_deref() {
+        Some("auto") => "auto".to_string(),
+        _ => "manual".to_string(),
+    };
+    let target_override = target_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    run_blocking(move || {
+        backup::create_backup(
+            &database,
+            &backup_paths,
+            target_override.as_deref(),
+            &resolved_kind,
+            &app_version,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_backups(
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<Vec<BackupEntrySummary>, String> {
+    let database = database.inner().clone();
+    let backup_paths = backup_paths.inner().clone();
+    run_blocking(move || backup::list_backups(&database, &backup_paths)).await
+}
+
+#[tauri::command]
+async fn inspect_backup_dir(
+    backup_path: String,
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<RestorePreview, String> {
+    let database = database.inner().clone();
+    let backup_paths = backup_paths.inner().clone();
+    let dir = PathBuf::from(backup_path.trim());
+    run_blocking(move || backup::inspect_backup(&database, &backup_paths, &dir)).await
+}
+
+#[tauri::command]
+async fn restore_from_backup(
+    backup_path: String,
+    confirmed: bool,
+    app: tauri::AppHandle,
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<RestoreResult, String> {
+    let app_version = app.package_info().version.to_string();
+    let database = database.inner().clone();
+    let backup_paths = backup_paths.inner().clone();
+    let dir = PathBuf::from(backup_path.trim());
+    run_blocking(move || {
+        backup::restore_backup(&database, &backup_paths, &dir, confirmed, &app_version)
+    })
+    .await
+}
+
+pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(sidecar_manager)
         .setup(|app| {
+            let resource_dir = app.path().resource_dir().ok();
+            let sidecar_config = resolve_sidecar_config(resource_dir.as_deref());
+            let sidecar_manager = SidecarManager::from_config(sidecar_config);
+            app.manage(sidecar_manager);
+
             let db_path = resolve_db_path(app)?;
             let photos_dir = resolve_data_subdir(&db_path, "capture_photos");
             let trial_photos_dir = resolve_data_subdir(&db_path, "trial_photos");
             let rppack_staging_dir = resolve_data_subdir(&db_path, "rppack_staging");
+            let default_backup_dir = resolve_data_subdir(&db_path, "backups");
+            let pre_restore_dir = resolve_data_subdir(&db_path, "pre_restore_backups");
+
             let db_state = DatabaseState::open_and_migrate(db_path)?;
+            let backup_paths = BackupPaths {
+                photos_dir: photos_dir.clone(),
+                trial_photos_dir: trial_photos_dir.clone(),
+                default_backup_dir,
+                pre_restore_dir,
+            };
+
+            let app_version = app.package_info().version.to_string();
+            let scheduler =
+                BackupScheduler::start(db_state.clone(), backup_paths.clone(), app_version);
+
             app.manage(db_state);
             app.manage(AppPaths {
                 photos_dir,
                 trial_photos_dir,
                 rppack_staging_dir,
             });
+            app.manage(backup_paths);
+            app.manage(scheduler);
 
             // Best-effort pre-warm of the Python sidecar; UI call will retry if needed.
             let _ = app.state::<SidecarManager>().start();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            get_workspace_session,
+            save_workspace_session,
+            save_task_draft,
+            get_backup_config,
+            save_backup_config,
+            pick_backup_directory,
+            create_backup_now,
+            list_backups,
+            inspect_backup_dir,
+            restore_from_backup,
             get_sidecar_version,
             get_db_status,
             list_capture_projects,
@@ -2043,6 +2315,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            app_handle.state::<BackupScheduler>().shutdown();
             app_handle.state::<SidecarManager>().shutdown();
         }
     });
@@ -2464,6 +2737,177 @@ mod tests {
         assert!(v2.project.photo_path.is_some());
 
         sidecar.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acceptance_crash_recovery_after_hard_kill_preserves_tasks_design_and_session() {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "packstudio_crash_recovery_{}_{}",
+            std::process::id(),
+            epoch_ms
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("packstudio.db");
+        let photos_dir = root.join("capture_photos");
+        fs::create_dir_all(&photos_dir).unwrap();
+
+        // 1. Initialize database schema using PackStudio migrations
+        {
+            let db = DatabaseState::open_and_migrate(db_path.clone()).expect("init db");
+            let task = db
+                .create_task(&TaskInput {
+                    artifact_name: "汉代彩绘陶壶".to_string(),
+                    task_code: "CRASH-001".to_string(),
+                    artifact_type: "陶瓷器".to_string(),
+                    length_mm: Some(140.0),
+                    width_mm: Some(140.0),
+                    height_mm: Some(180.0),
+                    weight_g: Some(1200.0),
+                    packaging_level: "grade_1".to_string(),
+                    status: "designing".to_string(),
+                    assignee: "张工".to_string(),
+                    notes: "崩溃恢复验收测试".to_string(),
+                    material_id: None,
+                    equipment_id: None,
+                })
+                .expect("create initial task");
+
+            let photo_file = photos_dir.join("crash_photo.png");
+            write_minimal_png(&photo_file);
+            db.update_capture_project_photo(
+                task.project.id,
+                &photo_file.display().to_string(),
+                "crash_photo.png",
+                320,
+                240,
+                130,
+            )
+            .expect("attach photo");
+        }
+
+        // 2. Simulate an in-progress design process writing to SQLite WAL (with synchronous=FULL)
+        //    and then getting HARD-KILLED (`os._exit(137)`, no connection close, no WAL checkpoint).
+        let sidecar_dir = resolve_sidecar_dir();
+        let py_bin = if cfg!(target_os = "windows") {
+            let win = sidecar_dir.join(".venv").join("Scripts").join("python.exe");
+            if win.exists() { win } else { PathBuf::from("python") }
+        } else {
+            let unix = sidecar_dir.join(".venv").join("bin").join("python");
+            if unix.exists() { unix } else { PathBuf::from("python3") }
+        };
+
+        let crash_script = r#"
+import os, sqlite3, sys
+db_path = sys.argv[1]
+conn = sqlite3.connect(db_path)
+conn.execute("PRAGMA journal_mode = WAL;")
+conn.execute("PRAGMA synchronous = FULL;")
+conn.execute("PRAGMA wal_autocheckpoint = 0;")
+conn.execute(
+    """UPDATE capture_projects
+       SET offset_mm = 7.5,
+           tolerance_mm = 0.35,
+           threshold_value = 144,
+           calibration_p1_x_px = 42.5,
+           calibration_p1_y_px = 68.0,
+           px_per_mm = 2.5,
+           layer_design_json = '{"artifact_height_mm":180,"sheet_thickness_mm":30,"selected_layer_index":2}',
+           nesting_design_json = '{"sheet_length_mm":1200,"sheet_width_mm":1000,"active_sheet_index":1}'
+       WHERE id = (SELECT capture_project_id FROM packaging_tasks WHERE task_code = 'CRASH-001')"""
+)
+conn.execute(
+    "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('session.active_tab', 'capture')"
+)
+conn.execute(
+    """INSERT OR REPLACE INTO app_settings (key, value)
+       VALUES ('session.selected_task_id', (SELECT CAST(id AS TEXT) FROM packaging_tasks WHERE task_code = 'CRASH-001'))"""
+)
+conn.execute(
+    """INSERT OR REPLACE INTO app_settings (key, value)
+       VALUES ('session.active_capture_project_id', (SELECT CAST(capture_project_id AS TEXT) FROM packaging_tasks WHERE task_code = 'CRASH-001'))"""
+)
+conn.commit()
+# Hard kill immediately without closing SQLite or running WAL checkpoint!
+os._exit(137)
+"#;
+        let status = std::process::Command::new(&py_bin)
+            .arg("-c")
+            .arg(crash_script)
+            .arg(&db_path)
+            .status()
+            .expect("spawn crash simulation process");
+        assert!(!status.success(), "simulated process should exit abnormally (hard kill)");
+
+        // 3. Re-open database as PackStudio does on restart after crash
+        let recovered_db =
+            DatabaseState::open_and_migrate(db_path.clone()).expect("reopen after hard kill");
+        let tasks = recovered_db.list_tasks().expect("list tasks after recovery");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task_code, "CRASH-001");
+        assert_eq!(tasks[0].artifact_name, "汉代彩绘陶壶");
+
+        let detail = recovered_db
+            .get_task_detail(tasks[0].id)
+            .expect("get task detail after recovery");
+        assert!((detail.project.offset_mm - 7.5).abs() < 1e-6);
+        assert!((detail.project.tolerance_mm - 0.35).abs() < 1e-6);
+        assert_eq!(detail.project.threshold_value, 144);
+        assert_eq!(detail.project.calibration_p1_x_px, Some(42.5));
+        assert_eq!(detail.project.px_per_mm, Some(2.5));
+        assert!(detail
+            .project
+            .layer_design_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("\"selected_layer_index\":2"));
+        assert!(detail
+            .project
+            .nesting_design_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("\"active_sheet_index\":1"));
+
+        // Verify persisted workspace session state recovered cleanly
+        assert_eq!(
+            recovered_db.get_setting(SETTING_SESSION_ACTIVE_TAB).unwrap().as_deref(),
+            Some("capture")
+        );
+        assert_eq!(
+            recovered_db
+                .get_setting(SETTING_SESSION_SELECTED_TASK_ID)
+                .unwrap()
+                .as_deref(),
+            Some(tasks[0].id.to_string().as_str())
+        );
+        assert_eq!(
+            recovered_db
+                .get_setting(SETTING_SESSION_ACTIVE_PROJECT_ID)
+                .unwrap()
+                .as_deref(),
+            Some(detail.project.id.to_string().as_str())
+        );
+
+        // Verify bundled sidecar runtime (if prepared) works over SidecarManager too
+        let bundled_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("sidecar-runtime");
+        if bundled_candidate.join("run_sidecar.py").is_file() {
+            std::env::set_var("PACKSTUDIO_SIDECAR_BUNDLE_DIR", &bundled_candidate);
+            let cfg = resolve_sidecar_config(None);
+            std::env::remove_var("PACKSTUDIO_SIDECAR_BUNDLE_DIR");
+            assert_eq!(cfg.mode_label(), "bundled_runtime");
+            let bundled_mgr = SidecarManager::from_config(cfg);
+            let ver = bundled_mgr.get_version().expect("bundled sidecar RPC");
+            assert_eq!(ver.version, "0.1.0");
+            assert_eq!(ver.unit, "mm");
+            bundled_mgr.shutdown();
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -8,6 +8,8 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
+    "bundle:sidecar": "node scripts/run_prepare_sidecar.mjs",
+    "check:versions": "python3 scripts/check_versions.py",
     "tauri": "tauri"
   },
   "dependencies": {

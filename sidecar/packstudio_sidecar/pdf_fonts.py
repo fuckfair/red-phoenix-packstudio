@@ -76,6 +76,9 @@ _REGULAR_FONT_CANDIDATES: tuple[tuple[str, int], ...] = (
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
     ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0),
     # Windows common TrueType CJK fonts
+    (f"{os.environ.get('WINDIR', 'C:/Windows')}/Fonts/msyh.ttc", 0),
+    (f"{os.environ.get('WINDIR', 'C:/Windows')}/Fonts/simhei.ttf", 0),
+    (f"{os.environ.get('WINDIR', 'C:/Windows')}/Fonts/simsun.ttc", 0),
     ("C:/Windows/Fonts/msyh.ttc", 0),
     ("C:/Windows/Fonts/simhei.ttf", 0),
     ("C:/Windows/Fonts/simsun.ttc", 0),
@@ -91,6 +94,7 @@ _BOLD_FONT_CANDIDATES: tuple[tuple[str, int], ...] = (
     # Linux / Windows bold fallbacks
     ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 2),
     ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 0),
+    (f"{os.environ.get('WINDIR', 'C:/Windows')}/Fonts/msyhbd.ttc", 0),
     ("C:/Windows/Fonts/msyhbd.ttc", 0),
     *_REGULAR_FONT_CANDIDATES,
 )

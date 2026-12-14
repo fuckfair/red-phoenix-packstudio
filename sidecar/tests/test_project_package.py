@@ -314,6 +314,7 @@ class ProjectPackageTest(unittest.TestCase):
 
     def test_rpc_export_to_readonly_dir_returns_chinese_permission_error(self) -> None:
         import os
+        import stat
 
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             self.skipTest("Root user bypasses chmod read-only directory checks")
@@ -321,14 +322,22 @@ class ProjectPackageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="packstudio_ro_test_") as tmp_str:
             ro_dir = Path(tmp_str) / "readonly_dir"
             ro_dir.mkdir()
-            ro_dir.chmod(0o555)
+            target_file = ro_dir / "blocked.rppack"
+            if os.name == "nt":
+                # On Windows, chmod(0o555) on a directory only sets FILE_ATTRIBUTE_READONLY,
+                # which does not block creating files inside it. Marking the target file
+                # read-only triggers a real Win32 PermissionError on atomic replace.
+                target_file.write_bytes(b"locked")
+                target_file.chmod(stat.S_IREAD)
+            else:
+                ro_dir.chmod(0o555)
             try:
                 resp, _ = handle_request(
                     {
                         "id": 103,
                         "method": "export_rppack",
                         "params": {
-                            "output_path": str(ro_dir / "blocked.rppack"),
+                            "output_path": str(target_file),
                             "task": {"artifact_name": "权限测试", "task_code": "RP-PERM", "version_no": 1},
                             "design_params": {"name": "权限测试"},
                         },
@@ -338,7 +347,11 @@ class ProjectPackageTest(unittest.TestCase):
                 self.assertEqual(resp["error"]["code"], "PERMISSION_DENIED")
                 self.assertIn("无写入", resp["error"]["message"])
             finally:
-                ro_dir.chmod(0o755)
+                if os.name == "nt":
+                    if target_file.exists():
+                        target_file.chmod(stat.S_IWRITE | stat.S_IREAD)
+                else:
+                    ro_dir.chmod(0o755)
 
 
 if __name__ == "__main__":
