@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
+import SideViewEditor from "./SideViewEditor.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   autoCalibrateCapturePhoto,
@@ -15,6 +16,7 @@ import {
   exportOutsourcePackage,
   exportTaskRppack,
   extractCaptureContour,
+  extractHeightProfile,
   generateCalibrationBoardPdf,
   generateJobSheetPdf,
   generateLayerPlan,
@@ -47,10 +49,12 @@ import {
   type EquipmentType,
   type FittedContourMm,
   type ForegroundMode,
+  type HeightProfileResult,
   type JobSheetPdfResult,
   type LayerExportMode,
   type LayerOverrideInput,
   type LayerPlanResult,
+  type LayerScaleSource,
   type LayerSliceMm,
   type LayeredDxfExportResult,
   type MaterialProfile,
@@ -64,10 +68,15 @@ import {
   type PackagingTask,
   type PhotoQualityIssue,
   type PhotoQualityReport,
+  type SideViewStateStored,
   type StoredCalibrationParams,
   type StoredLayerDesign,
   type StoredNestingDesign,
+  type StoredThreeViewData,
+  type SupportBlockMm,
+  type SupportBlockShape,
   type TaskStatus,
+  type ThreeViewKind,
 } from "../lib/tauri";
 
 const PREVIEW_MAX_DIM_PX = 1200;
@@ -130,6 +139,34 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
   finalized: "已定稿",
   packed: "已装箱",
 };
+
+const SCALE_SOURCE_LABELS: Record<LayerScaleSource, string> = {
+  auto_profile: "自动剖面",
+  manual: "手动",
+  default: "默认",
+};
+
+const SUPPORT_SHAPE_LABELS: Record<SupportBlockShape, string> = {
+  rect: "矩形",
+  circle: "圆形",
+  polygon: "多边形",
+};
+
+function makeDefaultSideViewState(): SideViewStateStored {
+  return {
+    p1_px: null,
+    p2_px: null,
+    calibration_length_mm: 200,
+    px_per_mm: null,
+    calibration_reference: "vertical_board",
+    threshold_value: 128,
+    foreground_mode: "auto",
+    tolerance_mm: 0.5,
+    contour_result: null,
+    manual_control_points_mm: null,
+    edit_nodes_mode: true,
+  };
+}
 
 const props = defineProps<{
   initialProjectId?: number | null;
@@ -211,6 +248,25 @@ const lastLayeredExportResult = ref<LayeredDxfExportResult | null>(null);
 const copiedExportPath = ref<boolean>(false);
 let copiedPathTimer: ReturnType<typeof setTimeout> | null = null;
 
+// Three-view orthophoto state (top view is primary; front/side provide height-width profiles in mm)
+const activeView = ref<ThreeViewKind>("top");
+const frontPhotoFilename = ref<string | null>(null);
+const frontPhotoWidthPx = ref<number>(0);
+const frontPhotoHeightPx = ref<number>(0);
+const sidePhotoFilename = ref<string | null>(null);
+const sidePhotoWidthPx = ref<number>(0);
+const sidePhotoHeightPx = ref<number>(0);
+const frontViewState = ref<SideViewStateStored>(makeDefaultSideViewState());
+const sideViewState = ref<SideViewStateStored>(makeDefaultSideViewState());
+const profileResult = ref<HeightProfileResult | null>(null);
+const profileError = ref<string | null>(null);
+const useProfileForLayers = ref<boolean>(true);
+const extractingProfile = ref<boolean>(false);
+
+// Support blocks interactive display state
+const showSupportBlocks = ref<boolean>(true);
+const selectedSupportId = ref<string | null>(null);
+
 // Materials & layered liner design state (all dimensions in mm)
 const materials = ref<MaterialProfile[]>([]);
 const selectedMaterialId = ref<number | null>(null);
@@ -222,7 +278,9 @@ const selectedLayerIndex = ref<number | null>(null);
 const showLayerPreview = ref<boolean>(true);
 const generatingLayers = ref<boolean>(false);
 const layerError = ref<string | null>(null);
-const layerDraftValues = ref<Record<number, { scalePct: number; offsetMm: number }>>({});
+const layerDraftValues = ref<
+  Record<number, { scaleXPct: number; scaleYPct: number; offsetMm: number; scaleSource: LayerScaleSource }>
+>({});
 let layerEditTimer: ReturnType<typeof setTimeout> | null = null;
 let layerPlanBaseSignature = ref<string | null>(null);
 
@@ -296,6 +354,25 @@ type DragState =
       startClientX: number;
       startClientY: number;
       startNodes: [number, number][];
+    }
+  | {
+      kind: "support-move";
+      pointerId: number;
+      supportId: string;
+      startImgMm: [number, number];
+      origCenter: [number, number];
+      origPoints: [number, number][] | null;
+    }
+  | {
+      kind: "support-resize";
+      pointerId: number;
+      supportId: string;
+    }
+  | {
+      kind: "support-poly-vertex";
+      pointerId: number;
+      supportId: string;
+      vertexIndex: number;
     };
 
 const dragState = ref<DragState>({ kind: "none" });
@@ -575,6 +652,400 @@ const canExportLayeredDxf = computed<boolean>(() =>
       !exportingDxf.value
   )
 );
+
+const hasAnyProfileViewContour = computed<boolean>(
+  () =>
+    Boolean(frontViewState.value.contour_result?.base_contour.polyline_mm.length) ||
+    Boolean(sideViewState.value.contour_result?.base_contour.polyline_mm.length)
+);
+
+const frontViewStatusText = computed<string>(() => {
+  if (frontViewState.value.contour_result) {
+    const h = frontViewState.value.contour_result.base_contour.bbox_mm.height_mm;
+    return `已提轮廓 · 高 ${h.toFixed(1)}mm`;
+  }
+  if (frontViewState.value.px_per_mm) return "已标定";
+  if (frontPhotoFilename.value) return "待标定";
+  return "未导入";
+});
+
+const sideViewStatusText = computed<string>(() => {
+  if (sideViewState.value.contour_result) {
+    const h = sideViewState.value.contour_result.base_contour.bbox_mm.height_mm;
+    return `已提轮廓 · 高 ${h.toFixed(1)}mm`;
+  }
+  if (sideViewState.value.px_per_mm) return "已标定";
+  if (sidePhotoFilename.value) return "待标定";
+  return "未导入";
+});
+
+const activeLayerSupportBlocks = computed<SupportBlockMm[]>(() => {
+  const layer = activeLayerSlice.value;
+  if (!layer) return [];
+  return layer.support_blocks ?? [];
+});
+
+const totalSupportBlockCount = computed<number>(() => {
+  const plan = layerPlan.value;
+  if (!plan) return 0;
+  return plan.layers.reduce((sum, l) => sum + (l.support_blocks?.length ?? 0), 0);
+});
+
+function supportBlockDisplayPointsMm(sb: SupportBlockMm): [number, number][] {
+  if (sb.shape === "polygon" && sb.points_mm && sb.points_mm.length >= 3) {
+    return sb.points_mm;
+  }
+  if (sb.shape === "circle") {
+    const r = Math.max(1, sb.radius_mm ?? sb.width_mm / 2);
+    const pts: [number, number][] = [];
+    for (let i = 0; i < 32; i++) {
+      const a = (2 * Math.PI * i) / 32;
+      pts.push([sb.center_x_mm + r * Math.cos(a), sb.center_y_mm + r * Math.sin(a)]);
+    }
+    return pts;
+  }
+  const hw = Math.max(1, sb.width_mm) / 2;
+  const hh = Math.max(1, sb.height_mm) / 2;
+  return [
+    [sb.center_x_mm - hw, sb.center_y_mm - hh],
+    [sb.center_x_mm + hw, sb.center_y_mm - hh],
+    [sb.center_x_mm + hw, sb.center_y_mm + hh],
+    [sb.center_x_mm - hw, sb.center_y_mm + hh],
+  ];
+}
+
+const activeSupportBlocksSvg = computed(() => {
+  const res = contourResult.value;
+  if (!res || !showLayerPreview.value || !showSupportBlocks.value || draggingNodePointsMm.value) {
+    return [];
+  }
+  const scale = res.px_per_mm;
+  return activeLayerSupportBlocks.value.map((sb) => {
+    const pts = supportBlockDisplayPointsMm(sb);
+    const svgPoints = pts.map(([x, y]) => `${(x * scale).toFixed(2)},${(y * scale).toFixed(2)}`).join(" ");
+    const centerPos = imageToViewport(sb.center_x_mm * scale, sb.center_y_mm * scale);
+    let resizeHandle: { left: number; top: number } | null = null;
+    if (sb.shape === "rect") {
+      resizeHandle = imageToViewport(
+        (sb.center_x_mm + sb.width_mm / 2) * scale,
+        (sb.center_y_mm + sb.height_mm / 2) * scale
+      );
+    } else if (sb.shape === "circle") {
+      const r = sb.radius_mm ?? sb.width_mm / 2;
+      resizeHandle = imageToViewport((sb.center_x_mm + r) * scale, sb.center_y_mm * scale);
+    }
+    const polyHandles =
+      sb.shape === "polygon" && sb.points_mm
+        ? sb.points_mm.map(([px, py], idx) => ({
+            index: idx,
+            ...imageToViewport(px * scale, py * scale),
+          }))
+        : [];
+    return {
+      block: sb,
+      svgPoints,
+      centerPos,
+      resizeHandle,
+      polyHandles,
+      isSelected: selectedSupportId.value === sb.id,
+    };
+  });
+});
+
+function nextSupportAssemblyOrder(): number {
+  const plan = layerPlan.value;
+  if (!plan) return 1;
+  let maxOrd = 0;
+  for (const l of plan.layers) {
+    for (const sb of l.support_blocks ?? []) {
+      if (sb.assembly_order > maxOrd) maxOrd = sb.assembly_order;
+    }
+  }
+  return maxOrd + 1;
+}
+
+function addSupportBlock(shape: SupportBlockShape): void {
+  if (isTaskLocked.value) return;
+  const layer = activeLayerSlice.value;
+  if (!layer) return;
+  const bb = layer.bbox_mm;
+  const cx = Number(((bb.min_x_mm + bb.max_x_mm) / 2).toFixed(2));
+  const cy = Number(((bb.min_y_mm + bb.max_y_mm) / 2).toFixed(2));
+  const defaultW = Number(Math.max(10, Math.min(60, bb.width_mm * 0.3)).toFixed(1));
+  const defaultH = Number(Math.max(10, Math.min(40, bb.height_mm * 0.22)).toFixed(1));
+  const defaultR = Number(Math.max(6, Math.min(25, Math.min(bb.width_mm, bb.height_mm) * 0.14)).toFixed(1));
+
+  const existing = layer.support_blocks ?? [];
+  const nextIdx = existing.length + 1;
+  const order = nextSupportAssemblyOrder();
+  const id = `sup-${layer.layer_index}-${Date.now()}-${nextIdx}`;
+  const label = `S${order}`;
+
+  let newBlock: SupportBlockMm;
+  if (shape === "circle") {
+    newBlock = {
+      id,
+      label,
+      shape: "circle",
+      assembly_order: order,
+      center_x_mm: cx,
+      center_y_mm: cy,
+      width_mm: Number((defaultR * 2).toFixed(1)),
+      height_mm: Number((defaultR * 2).toFixed(1)),
+      radius_mm: defaultR,
+      points_mm: null,
+      notes: "",
+    };
+  } else if (shape === "polygon") {
+    const hw = defaultW / 2;
+    const hh = defaultH / 2;
+    const pts: [number, number][] = [
+      [Number((cx - hw).toFixed(2)), Number((cy - hh * 0.7).toFixed(2))],
+      [Number((cx + hw).toFixed(2)), Number((cy - hh).toFixed(2))],
+      [Number((cx + hw * 0.85).toFixed(2)), Number((cy + hh).toFixed(2))],
+      [Number((cx - hw * 0.85).toFixed(2)), Number((cy + hh).toFixed(2))],
+    ];
+    newBlock = {
+      id,
+      label,
+      shape: "polygon",
+      assembly_order: order,
+      center_x_mm: cx,
+      center_y_mm: cy,
+      width_mm: defaultW,
+      height_mm: defaultH,
+      radius_mm: null,
+      points_mm: pts,
+      notes: "",
+    };
+  } else {
+    newBlock = {
+      id,
+      label,
+      shape: "rect",
+      assembly_order: order,
+      center_x_mm: cx,
+      center_y_mm: cy,
+      width_mm: defaultW,
+      height_mm: defaultH,
+      radius_mm: null,
+      points_mm: null,
+      notes: "",
+    };
+  }
+
+  layer.support_blocks = [...existing, newBlock];
+  selectedSupportId.value = newBlock.id;
+  showLayerPreview.value = true;
+  showSupportBlocks.value = true;
+  scheduleAutoSave();
+}
+
+function updateSupportBlockField(
+  supportId: string,
+  updater: (sb: SupportBlockMm) => void
+): void {
+  if (isTaskLocked.value) return;
+  const layer = activeLayerSlice.value;
+  if (!layer || !layer.support_blocks) return;
+  const target = layer.support_blocks.find((s) => s.id === supportId);
+  if (!target) return;
+  updater(target);
+  if (target.shape === "circle") {
+    const r = Math.max(1, Number(target.radius_mm) || target.width_mm / 2 || 10);
+    target.radius_mm = Number(r.toFixed(2));
+    target.width_mm = Number((r * 2).toFixed(2));
+    target.height_mm = Number((r * 2).toFixed(2));
+  } else if (target.shape === "rect") {
+    target.width_mm = Number(Math.max(2, Number(target.width_mm) || 10).toFixed(2));
+    target.height_mm = Number(Math.max(2, Number(target.height_mm) || 10).toFixed(2));
+  } else if (target.shape === "polygon" && target.points_mm && target.points_mm.length >= 3) {
+    const xs = target.points_mm.map((p) => p[0]);
+    const ys = target.points_mm.map((p) => p[1]);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    target.center_x_mm = Number(((minX + maxX) / 2).toFixed(2));
+    target.center_y_mm = Number(((minY + maxY) / 2).toFixed(2));
+    target.width_mm = Number(Math.max(1, maxX - minX).toFixed(2));
+    target.height_mm = Number(Math.max(1, maxY - minY).toFixed(2));
+  }
+  scheduleAutoSave();
+}
+
+function addPolygonSupportVertex(supportId: string): void {
+  updateSupportBlockField(supportId, (sb) => {
+    if (sb.shape !== "polygon" || !sb.points_mm || sb.points_mm.length < 3) return;
+    const pts = sb.points_mm;
+    const a = pts[0];
+    const b = pts[1];
+    const mid: [number, number] = [
+      Number(((a[0] + b[0]) / 2).toFixed(2)),
+      Number(((a[1] + b[1]) / 2).toFixed(2)),
+    ];
+    sb.points_mm = [a, mid, ...pts.slice(1)];
+  });
+}
+
+function removeSupportBlock(supportId: string): void {
+  if (isTaskLocked.value) return;
+  const layer = activeLayerSlice.value;
+  if (!layer || !layer.support_blocks) return;
+  layer.support_blocks = layer.support_blocks.filter((s) => s.id !== supportId);
+  if (selectedSupportId.value === supportId) selectedSupportId.value = null;
+  scheduleAutoSave();
+}
+
+function onSupportMovePointerDown(sb: SupportBlockMm, event: PointerEvent): void {
+  if (isTaskLocked.value || event.button !== 0 || !contourResult.value) return;
+  event.stopPropagation();
+  const imgPt = clientToImagePx(event.clientX, event.clientY);
+  if (!imgPt) return;
+  const scale = contourResult.value.px_per_mm;
+  selectedSupportId.value = sb.id;
+  viewportRef.value?.setPointerCapture(event.pointerId);
+  dragState.value = {
+    kind: "support-move",
+    pointerId: event.pointerId,
+    supportId: sb.id,
+    startImgMm: [imgPt[0] / scale, imgPt[1] / scale],
+    origCenter: [sb.center_x_mm, sb.center_y_mm],
+    origPoints: sb.points_mm ? sb.points_mm.map(([x, y]): [number, number] => [x, y]) : null,
+  };
+}
+
+function onSupportResizePointerDown(sb: SupportBlockMm, event: PointerEvent): void {
+  if (isTaskLocked.value || event.button !== 0) return;
+  event.stopPropagation();
+  selectedSupportId.value = sb.id;
+  viewportRef.value?.setPointerCapture(event.pointerId);
+  dragState.value = {
+    kind: "support-resize",
+    pointerId: event.pointerId,
+    supportId: sb.id,
+  };
+}
+
+function onSupportPolyVertexPointerDown(
+  sb: SupportBlockMm,
+  vertexIndex: number,
+  event: PointerEvent
+): void {
+  if (isTaskLocked.value || event.button !== 0) return;
+  event.stopPropagation();
+  selectedSupportId.value = sb.id;
+  if (event.shiftKey && sb.points_mm && sb.points_mm.length > 3) {
+    updateSupportBlockField(sb.id, (target) => {
+      if (target.points_mm && target.points_mm.length > 3) {
+        target.points_mm = target.points_mm.filter((_, idx) => idx !== vertexIndex);
+      }
+    });
+    return;
+  }
+  viewportRef.value?.setPointerCapture(event.pointerId);
+  dragState.value = {
+    kind: "support-poly-vertex",
+    pointerId: event.pointerId,
+    supportId: sb.id,
+    vertexIndex,
+  };
+}
+
+function serializeThreeViewData(): string | null {
+  const payload: StoredThreeViewData = {
+    front: frontViewState.value,
+    side: sideViewState.value,
+    profile_result: profileResult.value,
+    profile_error: profileError.value,
+    use_profile_for_layers: useProfileForLayers.value,
+  };
+  return JSON.stringify(payload);
+}
+
+async function runExtractHeightProfile(options?: { silentIfEmpty?: boolean }): Promise<HeightProfileResult | null> {
+  const frontPoly = frontViewState.value.contour_result?.base_contour.polyline_mm ?? null;
+  const sidePoly = sideViewState.value.contour_result?.base_contour.polyline_mm ?? null;
+  if (!frontPoly && !sidePoly) {
+    profileResult.value = null;
+    if (!options?.silentIfEmpty) {
+      profileError.value = "尚未提取正面或侧面轮廓，已回退手动逐层缩放。";
+    } else {
+      profileError.value = null;
+    }
+    return null;
+  }
+  const hMm = Number(artifactHeightMm.value);
+  const tMm = Number(sheetThicknessMm.value);
+  if (!Number.isFinite(hMm) || hMm <= 0 || !Number.isFinite(tMm) || tMm <= 0) {
+    return null;
+  }
+  extractingProfile.value = true;
+  try {
+    const res = await extractHeightProfile({
+      artifactHeightMm: hMm,
+      sheetThicknessMm: tMm,
+      frontPolylineMm: frontPoly,
+      sidePolylineMm: sidePoly,
+      topBboxMm: contourResult.value?.base_contour.bbox_mm ?? null,
+    });
+    profileResult.value = res;
+    if (res.success) {
+      profileError.value = null;
+    } else {
+      profileError.value = res.failure_reason || "剖面提取失败，已回退手动缩放。";
+    }
+    scheduleAutoSave();
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    profileResult.value = null;
+    profileError.value = `剖面提取失败，已回退手动缩放：${msg}`;
+    scheduleAutoSave();
+    return null;
+  } finally {
+    extractingProfile.value = false;
+  }
+}
+
+function handleSideViewPhotoUpdated(viewKind: "front" | "side", project: CaptureProject): void {
+  upsertProjectInList(project);
+  if (viewKind === "front") {
+    frontPhotoFilename.value = project.front_photo_filename;
+    frontPhotoWidthPx.value = project.front_photo_width_px ?? 0;
+    frontPhotoHeightPx.value = project.front_photo_height_px ?? 0;
+  } else {
+    sidePhotoFilename.value = project.side_photo_filename;
+    sidePhotoWidthPx.value = project.side_photo_width_px ?? 0;
+    sidePhotoHeightPx.value = project.side_photo_height_px ?? 0;
+  }
+  emit("db-updated");
+}
+
+function handleSideViewStateUpdate(viewKind: "front" | "side", next: SideViewStateStored): void {
+  if (viewKind === "front") {
+    frontViewState.value = next;
+  } else {
+    sideViewState.value = next;
+  }
+  scheduleAutoSave();
+}
+
+function handleSideViewContourChanged(): void {
+  void runExtractHeightProfile({ silentIfEmpty: true });
+}
+
+function applyMeasuredHeightFromProfile(): void {
+  const h =
+    profileResult.value?.measured_height_mm ??
+    frontViewState.value.contour_result?.base_contour.bbox_mm.height_mm ??
+    sideViewState.value.contour_result?.base_contour.bbox_mm.height_mm;
+  if (h && Number.isFinite(h) && h > 0) {
+    artifactHeightMm.value = Number(h.toFixed(1));
+    scheduleAutoSave();
+    void runExtractHeightProfile({ silentIfEmpty: true });
+  }
+}
 
 function buildBaseContourSignature(res: ContourExtractionResult | null): string | null {
   if (!res) return null;
@@ -1025,6 +1496,46 @@ function onViewportPointerMove(event: PointerEvent): void {
       nextNodes[drag.nodeIndex] = [xMm, yMm];
       draggingNodePointsMm.value = nextNodes;
     }
+  } else if (drag.kind === "support-move" && imgPt && contourResult.value) {
+    const scale = contourResult.value.px_per_mm;
+    const curX = imgPt[0] / scale;
+    const curY = imgPt[1] / scale;
+    const dxMm = curX - drag.startImgMm[0];
+    const dyMm = curY - drag.startImgMm[1];
+    updateSupportBlockField(drag.supportId, (sb) => {
+      sb.center_x_mm = Number((drag.origCenter[0] + dxMm).toFixed(2));
+      sb.center_y_mm = Number((drag.origCenter[1] + dyMm).toFixed(2));
+      if (sb.shape === "polygon" && drag.origPoints) {
+        sb.points_mm = drag.origPoints.map(([px, py]): [number, number] => [
+          Number((px + dxMm).toFixed(2)),
+          Number((py + dyMm).toFixed(2)),
+        ]);
+      }
+    });
+  } else if (drag.kind === "support-resize" && imgPt && contourResult.value) {
+    const scale = contourResult.value.px_per_mm;
+    const curX = imgPt[0] / scale;
+    const curY = imgPt[1] / scale;
+    updateSupportBlockField(drag.supportId, (sb) => {
+      if (sb.shape === "rect") {
+        sb.width_mm = Number(Math.max(4, Math.abs(curX - sb.center_x_mm) * 2).toFixed(2));
+        sb.height_mm = Number(Math.max(4, Math.abs(curY - sb.center_y_mm) * 2).toFixed(2));
+      } else if (sb.shape === "circle") {
+        const r = Math.max(2, Math.hypot(curX - sb.center_x_mm, curY - sb.center_y_mm));
+        sb.radius_mm = Number(r.toFixed(2));
+      }
+    });
+  } else if (drag.kind === "support-poly-vertex" && imgPt && contourResult.value) {
+    const scale = contourResult.value.px_per_mm;
+    const curX = Number((imgPt[0] / scale).toFixed(2));
+    const curY = Number((imgPt[1] / scale).toFixed(2));
+    updateSupportBlockField(drag.supportId, (sb) => {
+      if (sb.shape === "polygon" && sb.points_mm && drag.vertexIndex < sb.points_mm.length) {
+        const nextPts = sb.points_mm.slice();
+        nextPts[drag.vertexIndex] = [curX, curY];
+        sb.points_mm = nextPts;
+      }
+    });
   }
 }
 
@@ -1034,6 +1545,15 @@ function onViewportPointerUp(event: PointerEvent): void {
   const el = viewportRef.value;
   if (el && el.hasPointerCapture(event.pointerId)) {
     el.releasePointerCapture(event.pointerId);
+  }
+
+  if (
+    drag.kind === "support-move" ||
+    drag.kind === "support-resize" ||
+    drag.kind === "support-poly-vertex"
+  ) {
+    void persistProjectNow();
+    return;
   }
 
   if (drag.kind === "cal-handle") {
@@ -1142,6 +1662,7 @@ async function persistProjectNow(): Promise<void> {
         : null,
       layer_design_json: serializeLayerDesign(),
       nesting_design_json: serializeNestingDesign(),
+      three_view_json: serializeThreeViewData(),
     });
     upsertProjectInList(saved);
     saveState.value = "saved";
@@ -1181,12 +1702,19 @@ function buildDefaultDxfFilename(
 }
 
 function syncLayerDraftValues(plan: LayerPlanResult | null): void {
-  const next: Record<number, { scalePct: number; offsetMm: number }> = {};
+  const next: Record<
+    number,
+    { scaleXPct: number; scaleYPct: number; offsetMm: number; scaleSource: LayerScaleSource }
+  > = {};
   if (plan) {
     for (const layer of plan.layers) {
+      const sx = layer.scale_x_ratio ?? layer.scale_ratio;
+      const sy = layer.scale_y_ratio ?? layer.scale_ratio;
       next[layer.layer_index] = {
-        scalePct: Math.round(layer.scale_ratio * 1000) / 10,
+        scaleXPct: Math.round(sx * 1000) / 10,
+        scaleYPct: Math.round(sy * 1000) / 10,
         offsetMm: Math.round(layer.offset_mm * 100) / 100,
+        scaleSource: layer.scale_source ?? "default",
       };
     }
   }
@@ -1584,6 +2112,7 @@ function selectSheetThicknessSpec(thickMm: number): void {
 async function runGenerateLayerPlan(options?: {
   preserveOverrides?: boolean;
   overrides?: LayerOverrideInput[];
+  ignoreProfile?: boolean;
 }): Promise<void> {
   if (generatingLayers.value || isTaskRunning("capture:layers")) return;
   if (isTaskLocked.value) {
@@ -1619,15 +2148,50 @@ async function runGenerateLayerPlan(options?: {
         },
       },
       async () => {
+        // Snapshot existing support blocks per layer index so regenerating keeps user's support blocks
+        const existingSupportsByLayer = new Map<number, SupportBlockMm[]>();
+        if (layerPlan.value) {
+          for (const l of layerPlan.value.layers) {
+            if (l.support_blocks && l.support_blocks.length > 0) {
+              existingSupportsByLayer.set(l.layer_index, l.support_blocks);
+            }
+          }
+        }
+
         let overrides: LayerOverrideInput[] | null = null;
+        let profileScales = null;
+        let profileMode: "dual_view" | "front_only" | "side_only" | null = null;
+        let profileFallbackReason: string | null = null;
+
         if (options?.overrides) {
-          overrides = options.overrides;
+          overrides = options.overrides.map((ov) => ({
+            ...ov,
+            support_blocks: ov.support_blocks ?? existingSupportsByLayer.get(ov.layer_index) ?? [],
+          }));
         } else if (options?.preserveOverrides && layerPlan.value) {
           overrides = layerPlan.value.layers.map((l) => ({
             layer_index: l.layer_index,
             scale_ratio: l.scale_ratio,
+            scale_x_ratio: l.scale_x_ratio ?? l.scale_ratio,
+            scale_y_ratio: l.scale_y_ratio ?? l.scale_ratio,
+            scale_source: l.scale_source ?? "default",
             offset_mm: l.offset_mm,
+            support_blocks: l.support_blocks ?? [],
           }));
+        } else if (!options?.ignoreProfile && useProfileForLayers.value && hasAnyProfileViewContour.value) {
+          // Run fresh height profile extraction before generating layers; fail explicitly to manual fallback!
+          const prof = await runExtractHeightProfile({ silentIfEmpty: false });
+          if (prof && prof.success && prof.layer_scales.length > 0) {
+            profileScales = prof.layer_scales;
+            profileMode = prof.mode;
+            profileError.value = null;
+          } else {
+            profileFallbackReason =
+              prof?.failure_reason ??
+              profileError.value ??
+              "剖面提取失败，已回退至手动缩放（100%）。";
+            profileError.value = profileFallbackReason;
+          }
         }
 
         const plan = await generateLayerPlan({
@@ -1637,7 +2201,21 @@ async function runGenerateLayerPlan(options?: {
           defaultOffsetMm: normalizedOffsetMm(),
           toleranceMm: normalizedToleranceMm(),
           layerOverrides: overrides,
+          profileLayerScales: profileScales,
+          profileMode,
+          profileFallbackReason,
         });
+
+        // Re-attach preserved support blocks when generated from profile/defaults
+        if (!overrides && existingSupportsByLayer.size > 0) {
+          for (const l of plan.layers) {
+            const kept = existingSupportsByLayer.get(l.layer_index);
+            if (kept && kept.length > 0 && (!l.support_blocks || l.support_blocks.length === 0)) {
+              l.support_blocks = kept;
+            }
+          }
+        }
+
         layerPlan.value = plan;
         layerPlanBaseSignature.value = buildBaseContourSignature(res);
         syncLayerDraftValues(plan);
@@ -1656,49 +2234,74 @@ async function runGenerateLayerPlan(options?: {
   }
 }
 
-function collectCurrentLayerOverrides(): LayerOverrideInput[] {
+function collectCurrentLayerOverrides(markedManualLayerIndex?: number): LayerOverrideInput[] {
   const plan = layerPlan.value;
   if (!plan) return [];
   return plan.layers.map((l) => {
     const draft = layerDraftValues.value[l.layer_index];
-    const scalePct = draft ? Number(draft.scalePct) : l.scale_ratio * 100;
+    const origSx = l.scale_x_ratio ?? l.scale_ratio;
+    const origSy = l.scale_y_ratio ?? l.scale_ratio;
+    const scaleXPct = draft ? Number(draft.scaleXPct) : origSx * 100;
+    const scaleYPct = draft ? Number(draft.scaleYPct) : origSy * 100;
     const offVal = draft ? Number(draft.offsetMm) : l.offset_mm;
-    const safeScale =
-      Number.isFinite(scalePct) && scalePct >= 10 && scalePct <= 500
-        ? scalePct / 100
-        : l.scale_ratio;
+    const safeScaleX =
+      Number.isFinite(scaleXPct) && scaleXPct >= 10 && scaleXPct <= 500
+        ? scaleXPct / 100
+        : origSx;
+    const safeScaleY =
+      Number.isFinite(scaleYPct) && scaleYPct >= 10 && scaleYPct <= 500
+        ? scaleYPct / 100
+        : origSy;
     const safeOffset =
       Number.isFinite(offVal) && offVal >= 0 && offVal <= 200 ? offVal : l.offset_mm;
+    const source: LayerScaleSource =
+      markedManualLayerIndex === l.layer_index
+        ? "manual"
+        : (draft?.scaleSource ?? l.scale_source ?? "default");
     return {
       layer_index: l.layer_index,
-      scale_ratio: Math.round(safeScale * 10000) / 10000,
+      scale_ratio: Math.round(((safeScaleX + safeScaleY) / 2) * 10000) / 10000,
+      scale_x_ratio: Math.round(safeScaleX * 10000) / 10000,
+      scale_y_ratio: Math.round(safeScaleY * 10000) / 10000,
+      scale_source: source,
       offset_mm: Math.round(safeOffset * 1000) / 1000,
+      support_blocks: l.support_blocks ?? [],
     };
   });
 }
 
-function onLayerParamInput(layerIndex: number): void {
+function onLayerParamInput(layerIndex: number, isScaleChange = false): void {
   selectedLayerIndex.value = layerIndex;
+  if (isScaleChange && layerDraftValues.value[layerIndex]) {
+    layerDraftValues.value[layerIndex].scaleSource = "manual";
+  }
   if (layerEditTimer !== null) {
     clearTimeout(layerEditTimer);
   }
   layerEditTimer = setTimeout(() => {
     layerEditTimer = null;
-    void runGenerateLayerPlan({ overrides: collectCurrentLayerOverrides() });
+    void runGenerateLayerPlan({
+      overrides: collectCurrentLayerOverrides(isScaleChange ? layerIndex : undefined),
+    });
   }, 350);
 }
 
-function onLayerParamCommit(layerIndex: number): void {
+function onLayerParamCommit(layerIndex: number, isScaleChange = false): void {
   selectedLayerIndex.value = layerIndex;
+  if (isScaleChange && layerDraftValues.value[layerIndex]) {
+    layerDraftValues.value[layerIndex].scaleSource = "manual";
+  }
   if (layerEditTimer !== null) {
     clearTimeout(layerEditTimer);
     layerEditTimer = null;
   }
-  void runGenerateLayerPlan({ overrides: collectCurrentLayerOverrides() });
+  void runGenerateLayerPlan({
+    overrides: collectCurrentLayerOverrides(isScaleChange ? layerIndex : undefined),
+  });
 }
 
 function resetLayersToDefaultOffset(): void {
-  void runGenerateLayerPlan({ preserveOverrides: false });
+  void runGenerateLayerPlan({ preserveOverrides: false, ignoreProfile: true });
 }
 
 async function handleExportDxf(): Promise<void> {
@@ -2741,6 +3344,36 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
   rectifiedPhotoPath.value = project.rectified_photo_path;
   rectifiedWidthPx.value = project.rectified_width_px ?? 0;
   rectifiedHeightPx.value = project.rectified_height_px ?? 0;
+  frontPhotoFilename.value = project.front_photo_filename;
+  frontPhotoWidthPx.value = project.front_photo_width_px ?? 0;
+  frontPhotoHeightPx.value = project.front_photo_height_px ?? 0;
+  sidePhotoFilename.value = project.side_photo_filename;
+  sidePhotoWidthPx.value = project.side_photo_width_px ?? 0;
+  sidePhotoHeightPx.value = project.side_photo_height_px ?? 0;
+  selectedSupportId.value = null;
+
+  if (project.three_view_json) {
+    try {
+      const parsedTv = JSON.parse(project.three_view_json) as Partial<StoredThreeViewData>;
+      frontViewState.value = { ...makeDefaultSideViewState(), ...(parsedTv.front ?? {}) };
+      sideViewState.value = { ...makeDefaultSideViewState(), ...(parsedTv.side ?? {}) };
+      profileResult.value = parsedTv.profile_result ?? null;
+      profileError.value = parsedTv.profile_error ?? null;
+      useProfileForLayers.value = parsedTv.use_profile_for_layers ?? true;
+    } catch {
+      frontViewState.value = makeDefaultSideViewState();
+      sideViewState.value = makeDefaultSideViewState();
+      profileResult.value = null;
+      profileError.value = null;
+      useProfileForLayers.value = true;
+    }
+  } else {
+    frontViewState.value = makeDefaultSideViewState();
+    sideViewState.value = makeDefaultSideViewState();
+    profileResult.value = null;
+    profileError.value = null;
+    useProfileForLayers.value = true;
+  }
   calibrationMode.value = project.calibration_mode ?? "auto";
   boardPreset.value = project.board_preset ?? "A4";
   markerCenterDxMm.value = project.marker_center_dx_mm ?? 240;
@@ -3071,7 +3704,75 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="capture-layout">
+  <div class="capture-shell">
+    <!-- Three-View Switcher Bar + Photo-Route Upper-Bound Disclaimer -->
+    <div class="three-view-bar">
+      <div class="tv-tabs" role="tablist" aria-label="三视图切换">
+        <button
+          type="button"
+          role="tab"
+          class="tv-tab"
+          :class="{ active: activeView === 'top' }"
+          :aria-selected="activeView === 'top'"
+          @click="activeView = 'top'"
+        >
+          <span>俯视图 (Top)</span>
+          <span class="tv-tab-status" :class="{ ok: Boolean(contourResult) }">
+            {{ contourResult ? "已提轮廓" : hasPhoto ? "待标定" : "主视图" }}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tv-tab"
+          :class="{ active: activeView === 'front' }"
+          :aria-selected="activeView === 'front'"
+          @click="activeView = 'front'"
+        >
+          <span>正面图 (Front)</span>
+          <span class="tv-tab-status" :class="{ ok: Boolean(frontViewState.contour_result) }">
+            {{ frontViewStatusText }}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tv-tab"
+          :class="{ active: activeView === 'side' }"
+          :aria-selected="activeView === 'side'"
+          @click="activeView = 'side'"
+        >
+          <span>侧面图 (Side)</span>
+          <span class="tv-tab-status" :class="{ ok: Boolean(sideViewState.contour_result) }">
+            {{ sideViewStatusText }}
+          </span>
+        </button>
+      </div>
+
+      <div class="tv-boundary-pill" title="三视图取型是照片取型路线的上限；复杂曲面、深空腔、镂空或一级贵重文物请走三维扫描路线。">
+        ⓘ 三视图为照片路线上限 · 复杂曲面 / 空腔 / 贵重件请走三维扫描
+      </div>
+    </div>
+
+    <!-- Front / Side View Editor -->
+    <SideViewEditor
+      v-if="activeView !== 'top'"
+      :project-id="activeProjectId"
+      :view-kind="activeView"
+      :photo-filename="activeView === 'front' ? frontPhotoFilename : sidePhotoFilename"
+      :photo-width-px="activeView === 'front' ? frontPhotoWidthPx : sidePhotoWidthPx"
+      :photo-height-px="activeView === 'front' ? frontPhotoHeightPx : sidePhotoHeightPx"
+      :state="activeView === 'front' ? frontViewState : sideViewState"
+      :profile-result="profileResult"
+      :is-task-locked="isTaskLocked"
+      @update:state="handleSideViewStateUpdate(activeView, $event)"
+      @photo-updated="handleSideViewPhotoUpdated(activeView, $event)"
+      @contour-changed="handleSideViewContourChanged"
+      @back-to-top="activeView = 'top'"
+    />
+
+    <!-- Top View (Primary Capture, Layers, Support Blocks, Nesting & Export) -->
+    <div v-show="activeView === 'top'" class="capture-layout">
     <!-- Left main canvas area -->
     <section class="canvas-column">
       <!-- Bound Task Context Bar -->
@@ -3082,6 +3783,14 @@ onBeforeUnmount(() => {
           <strong class="task-ctx-name">{{ boundTask.artifact_name }}</strong>
           <span class="task-ctx-status">{{ TASK_STATUS_LABELS[boundTask.status] }}</span>
           <span v-if="boundTask.assignee" class="task-ctx-meta">负责人：{{ boundTask.assignee }}</span>
+          <span
+            v-if="boundTask.orientation_notes || boundTask.orientation_decided_by"
+            class="task-ctx-orient"
+            :title="`摆放朝向（由文物保护人员决定）：${boundTask.orientation_notes || '已附照'}`"
+          >
+            朝向：{{ boundTask.orientation_notes || "已附朝向照" }}
+            <template v-if="boundTask.orientation_decided_by">（决定人：{{ boundTask.orientation_decided_by }}）</template>
+          </span>
           <span v-if="isTaskLocked" class="task-ctx-lock">
             🔒 已定稿锁定（只读模式，修改须新建版本）
           </span>
@@ -3423,6 +4132,20 @@ onBeforeUnmount(() => {
                 </template>
               </g>
 
+              <!-- Support blocks overlay for active layer (magenta SUPPORT layer preview) -->
+              <g v-if="activeSupportBlocksSvg.length > 0">
+                <polygon
+                  v-for="item in activeSupportBlocksSvg"
+                  :key="`support-svg-${item.block.id}`"
+                  :points="item.svgPoints"
+                  :fill="item.isSelected ? 'rgba(192, 38, 211, 0.24)' : 'rgba(192, 38, 211, 0.14)'"
+                  stroke="#c026d3"
+                  :stroke-width="item.isSelected ? '2.6' : '1.9'"
+                  stroke-dasharray="6 3"
+                  vector-effect="non-scaling-stroke"
+                />
+              </g>
+
               <!-- Calibration ruler line (manual mode only) -->
               <g v-if="calibrationMode === 'manual' && p1Px && p2Px">
                 <line
@@ -3568,6 +4291,44 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
+            <!-- Active layer support block draggable handles (move, resize, polygon vertices) -->
+            <template v-for="item in activeSupportBlocksSvg" :key="`support-handles-${item.block.id}`">
+              <button
+                type="button"
+                class="support-move-pill"
+                :class="{ 'is-selected': item.isSelected }"
+                :style="{ left: `${item.centerPos.left}px`, top: `${item.centerPos.top}px` }"
+                :title="`拖动移动支撑块 ${item.block.label}（装配顺序 #${item.block.assembly_order}，${item.block.width_mm.toFixed(1)}×${item.block.height_mm.toFixed(1)} mm）`"
+                @pointerdown="onSupportMovePointerDown(item.block, $event)"
+              >
+                {{ item.block.label }} #{{ item.block.assembly_order }}
+                <small>{{
+                  item.block.shape === "circle"
+                    ? `Ø${item.block.width_mm.toFixed(0)}`
+                    : `${item.block.width_mm.toFixed(0)}×${item.block.height_mm.toFixed(0)}`
+                }}mm</small>
+              </button>
+
+              <button
+                v-if="item.resizeHandle && !isTaskLocked"
+                type="button"
+                class="support-resize-handle"
+                :style="{ left: `${item.resizeHandle.left}px`, top: `${item.resizeHandle.top}px` }"
+                :title="item.block.shape === 'circle' ? '拖动调整圆形半径 (mm)' : '拖动调整矩形宽高 (mm)'"
+                @pointerdown="onSupportResizePointerDown(item.block, $event)"
+              ></button>
+
+              <button
+                v-for="vh in item.polyHandles"
+                :key="`sup-vh-${item.block.id}-${vh.index}`"
+                type="button"
+                class="support-vertex-handle"
+                :style="{ left: `${vh.left}px`, top: `${vh.top}px` }"
+                :title="`拖动修正多边形顶点 #${vh.index + 1}（按住 Shift 点击删除）`"
+                @pointerdown="onSupportPolyVertexPointerDown(item.block, vh.index, $event)"
+              ></button>
+            </template>
+
             <!-- Active layer contour callout pill -->
             <div
               v-if="activeLayerCalloutScreen && !draggingNodePointsMm"
@@ -3666,6 +4427,11 @@ onBeforeUnmount(() => {
               <input v-model="showLayerPreview" type="checkbox" />
               <span class="swatch swatch-layer"></span>
               <span>分层轮廓 ({{ activeLayerSlice?.layer_code ?? "L1" }})</span>
+            </label>
+            <label v-if="layerPlan && totalSupportBlockCount > 0" class="legend-item">
+              <input v-model="showSupportBlocks" type="checkbox" />
+              <span class="swatch swatch-support"></span>
+              <span>支撑块 SUPPORT ({{ activeLayerSupportBlocks.length }})</span>
             </label>
           </div>
 
@@ -4477,6 +5243,61 @@ onBeforeUnmount(() => {
           +{{ predictedLayerSummary.excessMm.toFixed(1) }} mm）
         </p>
 
+        <!-- Three-View Height Profile Auto-Scaling Card -->
+        <div class="profile-auto-card">
+          <div class="profile-auto-head">
+            <label class="profile-toggle-label">
+              <input
+                v-model="useProfileForLayers"
+                type="checkbox"
+                :disabled="!hasAnyProfileViewContour || generatingLayers || isTaskLocked"
+                @change="scheduleAutoSave"
+              />
+              <span>按三视图剖面自动分配每层长/宽缩放</span>
+            </label>
+            <span v-if="extractingProfile" class="pill-neutral">提剖面…</span>
+            <span v-else-if="profileResult?.success" class="pill-ok">
+              {{
+                profileResult.mode === "dual_view"
+                  ? "正+侧双剖面"
+                  : profileResult.mode === "front_only"
+                    ? "仅正面剖面"
+                    : "仅侧面剖面"
+              }}
+            </span>
+            <span v-else class="pill-neutral">未提取</span>
+          </div>
+
+          <div class="profile-view-links">
+            <button type="button" class="btn btn-xs btn-subtle" @click="activeView = 'front'">
+              正面图：{{ frontViewStatusText }}
+            </button>
+            <button type="button" class="btn btn-xs btn-subtle" @click="activeView = 'side'">
+              侧面图：{{ sideViewStatusText }}
+            </button>
+            <button
+              v-if="hasAnyProfileViewContour"
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="isTaskLocked"
+              title="将正面/侧面测得的器物高度同步到器物高度输入框"
+              @click="applyMeasuredHeightFromProfile"
+            >
+              同步测得高度
+            </button>
+          </div>
+
+          <div v-if="profileError" class="profile-fallback-alert">
+            <strong>剖面提取失败（已回退手动缩放）：</strong>{{ profileError }}
+          </div>
+          <div
+            v-else-if="profileResult?.success && profileResult.warnings.length > 0"
+            class="profile-warn-list"
+          >
+            <div v-for="(w, wi) in profileResult.warnings" :key="`pw-${wi}`">⚠ {{ w }}</div>
+          </div>
+        </div>
+
         <div class="btn-row">
           <ActionButton
             type="button"
@@ -4486,7 +5307,15 @@ onBeforeUnmount(() => {
             loading-text="正在生成分层…"
             @click="runGenerateLayerPlan({ preserveOverrides: false })"
           >
-            {{ layerPlan ? "重新生成分层方案" : "生成分层方案" }}
+            {{
+              useProfileForLayers && hasAnyProfileViewContour
+                ? layerPlan
+                  ? "按三视图剖面重算分层"
+                  : "按三视图剖面生成分层"
+                : layerPlan
+                  ? "重新生成分层方案"
+                  : "生成分层方案"
+            }}
           </ActionButton>
           <button
             v-if="layerPlan"
@@ -4496,7 +5325,7 @@ onBeforeUnmount(() => {
             title="将所有层恢复为 100% 缩放与当前全局外扩间隙"
             @click="resetLayersToDefaultOffset"
           >
-            重置各层
+            重置为100%
           </button>
         </div>
 
@@ -4519,8 +5348,8 @@ onBeforeUnmount(() => {
         <!-- Per-layer editable table -->
         <div v-if="layerPlan && layerPlan.layers.length > 0" class="layer-table-box">
           <div class="layer-table-header">
-            <span>分层表（点击某层可在画布高亮预览）</span>
-            <span class="layer-table-sub">默认同外扩轮廓，可逐层改缩放与间隙</span>
+            <span>分层表（L1为底→Ln为顶，点击高亮预览）</span>
+            <span class="layer-table-sub">手动改缩放自动标记「手动」</span>
           </div>
 
           <div class="layer-rows">
@@ -4534,31 +5363,61 @@ onBeforeUnmount(() => {
               <div class="layer-row-top">
                 <div class="layer-row-id">
                   <span class="layer-code-badge">{{ layer.layer_code }}</span>
+                  <span
+                    class="scale-source-badge"
+                    :class="`src-${layer.scale_source ?? 'default'}`"
+                  >
+                    {{ SCALE_SOURCE_LABELS[layer.scale_source ?? "default"] }}
+                  </span>
+                  <span
+                    v-if="layer.support_blocks && layer.support_blocks.length > 0"
+                    class="support-count-badge"
+                  >
+                    支撑 {{ layer.support_blocks.length }}
+                  </span>
                   <span class="layer-z-range">
-                    Z {{ layer.z_start_mm.toFixed(0) }}–{{ layer.z_end_mm.toFixed(0) }} mm（厚
-                    {{ layer.thickness_mm.toFixed(0) }} mm）
+                    Z {{ layer.z_start_mm.toFixed(0) }}–{{ layer.z_end_mm.toFixed(0) }}mm
                   </span>
                 </div>
                 <span class="layer-dims-pill">
-                  {{ layer.bbox_mm.width_mm.toFixed(2) }} × {{ layer.bbox_mm.height_mm.toFixed(2) }} mm
+                  {{ layer.bbox_mm.width_mm.toFixed(1) }} × {{ layer.bbox_mm.height_mm.toFixed(1) }} mm
                 </span>
               </div>
 
-              <div class="layer-row-controls" @click.stop>
+              <div class="layer-row-controls layer-row-controls-3" @click.stop>
                 <label class="layer-mini-field">
-                  <span>缩放</span>
+                  <span>长X</span>
                   <div class="mini-unit-box">
                     <input
                       v-if="layerDraftValues[layer.layer_index]"
-                      v-model.number="layerDraftValues[layer.layer_index].scalePct"
+                      v-model.number="layerDraftValues[layer.layer_index].scaleXPct"
                       type="number"
                       min="10"
                       max="300"
                       step="1"
-                      :disabled="generatingLayers"
-                      @input="onLayerParamInput(layer.layer_index)"
-                      @blur="onLayerParamCommit(layer.layer_index)"
-                      @keydown.enter="onLayerParamCommit(layer.layer_index)"
+                      :disabled="generatingLayers || isTaskLocked"
+                      @input="onLayerParamInput(layer.layer_index, true)"
+                      @blur="onLayerParamCommit(layer.layer_index, true)"
+                      @keydown.enter="onLayerParamCommit(layer.layer_index, true)"
+                    />
+                    <span>%</span>
+                  </div>
+                </label>
+
+                <label class="layer-mini-field">
+                  <span>宽Y</span>
+                  <div class="mini-unit-box">
+                    <input
+                      v-if="layerDraftValues[layer.layer_index]"
+                      v-model.number="layerDraftValues[layer.layer_index].scaleYPct"
+                      type="number"
+                      min="10"
+                      max="300"
+                      step="1"
+                      :disabled="generatingLayers || isTaskLocked"
+                      @input="onLayerParamInput(layer.layer_index, true)"
+                      @blur="onLayerParamCommit(layer.layer_index, true)"
+                      @keydown.enter="onLayerParamCommit(layer.layer_index, true)"
                     />
                     <span>%</span>
                   </div>
@@ -4574,14 +5433,211 @@ onBeforeUnmount(() => {
                       min="0"
                       max="200"
                       step="0.5"
-                      :disabled="generatingLayers"
-                      @input="onLayerParamInput(layer.layer_index)"
-                      @blur="onLayerParamCommit(layer.layer_index)"
-                      @keydown.enter="onLayerParamCommit(layer.layer_index)"
+                      :disabled="generatingLayers || isTaskLocked"
+                      @input="onLayerParamInput(layer.layer_index, false)"
+                      @blur="onLayerParamCommit(layer.layer_index, false)"
+                      @keydown.enter="onLayerParamCommit(layer.layer_index, false)"
                     />
                     <span>mm</span>
                   </div>
                 </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Support Blocks Designer for Active Layer (DXF SUPPORT layer) -->
+          <div v-if="activeLayerSlice" class="support-designer-box">
+            <div class="support-designer-head">
+              <strong>{{ activeLayerSlice.layer_code }} 支撑块（SUPPORT 图层 · mm）</strong>
+              <span class="layer-table-sub">画布可拖动位置与尺寸</span>
+            </div>
+
+            <div class="support-add-row">
+              <button
+                type="button"
+                class="btn btn-xs btn-subtle"
+                :disabled="isTaskLocked"
+                @click="addSupportBlock('rect')"
+              >
+                + 矩形支撑块
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs btn-subtle"
+                :disabled="isTaskLocked"
+                @click="addSupportBlock('circle')"
+              >
+                + 圆形支撑块
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs btn-subtle"
+                :disabled="isTaskLocked"
+                @click="addSupportBlock('polygon')"
+              >
+                + 自由多边形
+              </button>
+            </div>
+
+            <div v-if="activeLayerSupportBlocks.length === 0" class="support-empty-hint">
+              当前层暂无支撑块。添加后将在画布以品红色轮廓显示，随该层 DXF 导出至 <code>SUPPORT</code> 图层，并在作业单标注位置与装配顺序。
+            </div>
+
+            <div v-else class="support-list">
+              <div
+                v-for="sb in activeLayerSupportBlocks"
+                :key="sb.id"
+                class="support-item-card"
+                :class="{ active: selectedSupportId === sb.id }"
+                @click="selectedSupportId = sb.id"
+              >
+                <div class="support-item-top">
+                  <div class="support-item-id">
+                    <span class="support-shape-pill">{{ SUPPORT_SHAPE_LABELS[sb.shape] }}</span>
+                    <input
+                      type="text"
+                      class="support-label-input"
+                      :value="sb.label"
+                      :disabled="isTaskLocked"
+                      @input="
+                        updateSupportBlockField(sb.id, (t) => {
+                          t.label = ($event.target as HTMLInputElement).value;
+                        })
+                      "
+                    />
+                    <label class="support-order-wrap" title="作业单装配顺序编号">
+                      <span>装配 #</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="99"
+                        step="1"
+                        class="support-order-input"
+                        :value="sb.assembly_order"
+                        :disabled="isTaskLocked"
+                        @input="
+                          updateSupportBlockField(sb.id, (t) => {
+                            t.assembly_order = Math.max(
+                              1,
+                              Math.round(Number(($event.target as HTMLInputElement).value) || 1)
+                            );
+                          })
+                        "
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-subtle btn-danger-text"
+                    :disabled="isTaskLocked"
+                    @click.stop="removeSupportBlock(sb.id)"
+                  >
+                    删除
+                  </button>
+                </div>
+
+                <div class="support-dims-grid" @click.stop>
+                  <label class="support-dim-cell">
+                    <span>中心X</span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      :value="sb.center_x_mm"
+                      :disabled="isTaskLocked || sb.shape === 'polygon'"
+                      @input="
+                        updateSupportBlockField(sb.id, (t) => {
+                          t.center_x_mm = Number(($event.target as HTMLInputElement).value) || 0;
+                        })
+                      "
+                    />
+                  </label>
+                  <label class="support-dim-cell">
+                    <span>中心Y</span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      :value="sb.center_y_mm"
+                      :disabled="isTaskLocked || sb.shape === 'polygon'"
+                      @input="
+                        updateSupportBlockField(sb.id, (t) => {
+                          t.center_y_mm = Number(($event.target as HTMLInputElement).value) || 0;
+                        })
+                      "
+                    />
+                  </label>
+                  <label v-if="sb.shape === 'circle'" class="support-dim-cell">
+                    <span>半径mm</span>
+                    <input
+                      type="number"
+                      min="2"
+                      step="0.5"
+                      :value="sb.radius_mm ?? sb.width_mm / 2"
+                      :disabled="isTaskLocked"
+                      @input="
+                        updateSupportBlockField(sb.id, (t) => {
+                          t.radius_mm = Number(($event.target as HTMLInputElement).value) || 5;
+                        })
+                      "
+                    />
+                  </label>
+                  <template v-else-if="sb.shape === 'rect'">
+                    <label class="support-dim-cell">
+                      <span>宽mm</span>
+                      <input
+                        type="number"
+                        min="2"
+                        step="0.5"
+                        :value="sb.width_mm"
+                        :disabled="isTaskLocked"
+                        @input="
+                          updateSupportBlockField(sb.id, (t) => {
+                            t.width_mm = Number(($event.target as HTMLInputElement).value) || 10;
+                          })
+                        "
+                      />
+                    </label>
+                    <label class="support-dim-cell">
+                      <span>高mm</span>
+                      <input
+                        type="number"
+                        min="2"
+                        step="0.5"
+                        :value="sb.height_mm"
+                        :disabled="isTaskLocked"
+                        @input="
+                          updateSupportBlockField(sb.id, (t) => {
+                            t.height_mm = Number(($event.target as HTMLInputElement).value) || 10;
+                          })
+                        "
+                      />
+                    </label>
+                  </template>
+                  <div v-else class="support-poly-actions">
+                    <span>{{ sb.points_mm?.length ?? 0 }} 顶点</span>
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-subtle"
+                      :disabled="isTaskLocked"
+                      @click="addPolygonSupportVertex(sb.id)"
+                    >
+                      + 顶点
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  class="support-note-input"
+                  placeholder="支撑部位备注（如：垫于瓶腹下方）"
+                  :value="sb.notes ?? ''"
+                  :disabled="isTaskLocked"
+                  @click.stop
+                  @input="
+                    updateSupportBlockField(sb.id, (t) => {
+                      t.notes = ($event.target as HTMLInputElement).value;
+                    })
+                  "
+                />
               </div>
             </div>
           </div>
@@ -5371,10 +6427,349 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </ResizableRightPane>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.capture-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.three-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+.tv-tabs {
+  display: inline-flex;
+  gap: 6px;
+}
+.tv-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tv-tab.active {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #fff;
+}
+.tv-tab-status {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+}
+.tv-tab.active .tv-tab-status {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+.tv-tab-status.ok {
+  background: #dcfce7;
+  color: #166534;
+}
+.tv-tab.active .tv-tab-status.ok {
+  background: rgba(134, 239, 172, 0.28);
+  color: #ecfdf5;
+}
+.tv-boundary-pill {
+  font-size: 11px;
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+.task-ctx-orient {
+  font-size: 11.5px;
+  color: #0f766e;
+  background: #f0fdfa;
+  border: 1px solid #99f6e4;
+  padding: 1px 7px;
+  border-radius: 4px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swatch-support {
+  background: #c026d3;
+}
+.support-move-pill {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(250, 232, 255, 0.94);
+  color: #86198f;
+  border: 1.5px solid #c026d3;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: move;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
+}
+.support-move-pill.is-selected {
+  background: #c026d3;
+  color: #fff;
+}
+.support-move-pill small {
+  font-weight: 500;
+  opacity: 0.9;
+}
+.support-resize-handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: #fff;
+  border: 2px solid #c026d3;
+  cursor: nwse-resize;
+  pointer-events: auto;
+  padding: 0;
+}
+.support-vertex-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: #fdf4ff;
+  border: 2px solid #a21caf;
+  cursor: grab;
+  pointer-events: auto;
+  padding: 0;
+}
+.profile-auto-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+.profile-auto-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.profile-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  cursor: pointer;
+}
+.profile-view-links {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.profile-fallback-alert {
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 5px;
+  color: #b91c1c;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.profile-warn-list {
+  margin-top: 6px;
+  padding: 5px 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 5px;
+  color: #92400e;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.scale-source-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.scale-source-badge.src-auto_profile {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+.scale-source-badge.src-manual {
+  background: #fef3c7;
+  color: #92400e;
+}
+.scale-source-badge.src-default {
+  background: #f1f5f9;
+  color: #64748b;
+}
+.support-count-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #fae8ff;
+  color: #86198f;
+  font-weight: 600;
+}
+.layer-row-controls-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 5px;
+}
+.support-designer-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #cbd5e1;
+}
+.support-designer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #86198f;
+  margin-bottom: 6px;
+}
+.support-add-row {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.support-empty-hint {
+  font-size: 11px;
+  color: #64748b;
+  background: #fdf4ff;
+  border: 1px dashed #e879f9;
+  border-radius: 5px;
+  padding: 6px 8px;
+  line-height: 1.45;
+}
+.support-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.support-item-card {
+  background: #fdf4ff;
+  border: 1px solid #f0abfc;
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.support-item-card.active {
+  border-color: #a21caf;
+  box-shadow: 0 0 0 1px rgba(162, 28, 175, 0.25);
+}
+.support-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.support-item-id {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.support-shape-pill {
+  font-size: 10px;
+  font-weight: 700;
+  color: #86198f;
+  background: #fae8ff;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.support-label-input {
+  width: 54px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 5px;
+  border: 1px solid #d8b4fe;
+  border-radius: 4px;
+  background: #fff;
+}
+.support-order-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: #6b21a8;
+}
+.support-order-input {
+  width: 38px;
+  font-size: 11px;
+  padding: 2px 4px;
+  border: 1px solid #d8b4fe;
+  border-radius: 4px;
+  background: #fff;
+  text-align: center;
+}
+.support-dims-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  align-items: center;
+}
+.support-dim-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 10px;
+  color: #6b21a8;
+}
+.support-dim-cell input {
+  width: 100%;
+  font-size: 11px;
+  padding: 2px 4px;
+  border: 1px solid #e9d5ff;
+  border-radius: 4px;
+  background: #fff;
+}
+.support-poly-actions {
+  grid-column: span 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #6b21a8;
+}
+.support-note-input {
+  width: 100%;
+  font-size: 11px;
+  padding: 3px 6px;
+  border: 1px solid #e9d5ff;
+  border-radius: 4px;
+  background: #fff;
+}
 .capture-layout {
   display: flex;
   flex: 1;

@@ -1096,6 +1096,8 @@ mod tests {
                 status: "designing".to_string(),
                 assignee: "李工".to_string(),
                 notes: "器耳突出需重点防撞".to_string(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
                 material_id: Some(mat.id),
                 equipment_id: Some(eq.id),
             })
@@ -1140,6 +1142,7 @@ mod tests {
             calibration_params_json: None,
             layer_design_json: Some("{\"artifact_height_mm\":210}".to_string()),
             nesting_design_json: Some("{\"sheet_length_mm\":1200}".to_string()),
+            three_view_json: None,
         })
         .unwrap();
 
@@ -1183,6 +1186,8 @@ mod tests {
                 status: "draft".to_string(),
                 assignee: "".to_string(),
                 notes: "".to_string(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
                 material_id: None,
                 equipment_id: None,
             })
@@ -1266,6 +1271,8 @@ mod tests {
                 status: "draft".to_string(),
                 assignee: "".to_string(),
                 notes: "".to_string(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
                 material_id: None,
                 equipment_id: None,
             })

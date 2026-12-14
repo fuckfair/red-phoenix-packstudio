@@ -71,6 +71,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0012_outer_crates_and_loading",
         sql: include_str!("../migrations/0012_outer_crates_and_loading.sql"),
     },
+    Migration {
+        version: 13,
+        name: "0013_three_view_and_orientation",
+        sql: include_str!("../migrations/0013_three_view_and_orientation.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -124,6 +129,15 @@ pub struct CaptureProject {
     pub calibration_params_json: Option<String>,
     pub layer_design_json: Option<String>,
     pub nesting_design_json: Option<String>,
+    pub front_photo_path: Option<String>,
+    pub front_photo_filename: Option<String>,
+    pub front_photo_width_px: Option<i64>,
+    pub front_photo_height_px: Option<i64>,
+    pub side_photo_path: Option<String>,
+    pub side_photo_filename: Option<String>,
+    pub side_photo_width_px: Option<i64>,
+    pub side_photo_height_px: Option<i64>,
+    pub three_view_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -156,6 +170,8 @@ pub struct SaveCaptureProjectInput {
     pub layer_design_json: Option<String>,
     #[serde(default)]
     pub nesting_design_json: Option<String>,
+    #[serde(default)]
+    pub three_view_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,7 +245,10 @@ const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, pho
     show_base_contour, show_offset_contour, show_bbox, edit_nodes_mode, \
     calibration_mode, board_preset, marker_center_dx_mm, marker_center_dy_mm, \
     rectified_photo_path, rectified_width_px, rectified_height_px, calibration_params_json, \
-    layer_design_json, nesting_design_json, created_at, updated_at";
+    layer_design_json, nesting_design_json, \
+    front_photo_path, front_photo_filename, front_photo_width_px, front_photo_height_px, \
+    side_photo_path, side_photo_filename, side_photo_width_px, side_photo_height_px, \
+    three_view_json, created_at, updated_at";
 
 const MATERIAL_COLUMNS: &str = "id, name, material_type, grade, supplier, density_kg_m3, \
     thickness_specs_mm_json, ph_value, test_report_no, test_report_valid_until, \
@@ -272,8 +291,17 @@ fn row_to_capture_project(row: &Row<'_>) -> rusqlite::Result<CaptureProject> {
         calibration_params_json: row.get(29)?,
         layer_design_json: row.get(30)?,
         nesting_design_json: row.get(31)?,
-        created_at: row.get(32)?,
-        updated_at: row.get(33)?,
+        front_photo_path: row.get(32)?,
+        front_photo_filename: row.get(33)?,
+        front_photo_width_px: row.get(34)?,
+        front_photo_height_px: row.get(35)?,
+        side_photo_path: row.get(36)?,
+        side_photo_filename: row.get(37)?,
+        side_photo_width_px: row.get(38)?,
+        side_photo_height_px: row.get(39)?,
+        three_view_json: row.get(40)?,
+        created_at: row.get(41)?,
+        updated_at: row.get(42)?,
     })
 }
 
@@ -459,10 +487,43 @@ impl DatabaseState {
         )
     }
 
-    pub fn delete_capture_project(
+    pub fn update_capture_project_view_photo(
         &self,
         id: i64,
-    ) -> Result<(Option<String>, Option<String>), String> {
+        view_kind: &str,
+        photo_path: &str,
+        photo_filename: &str,
+        photo_width_px: i64,
+        photo_height_px: i64,
+    ) -> Result<CaptureProject, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        update_capture_project_view_photo_conn(
+            &conn,
+            id,
+            view_kind,
+            photo_path,
+            photo_filename,
+            photo_width_px,
+            photo_height_px,
+        )
+    }
+
+    pub fn clear_capture_project_view_photo(
+        &self,
+        id: i64,
+        view_kind: &str,
+    ) -> Result<(CaptureProject, Option<String>), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        clear_capture_project_view_photo_conn(&conn, id, view_kind)
+    }
+
+    pub fn delete_capture_project(&self, id: i64) -> Result<Vec<String>, String> {
         let conn = self
             .conn
             .lock()
@@ -635,6 +696,7 @@ impl DatabaseState {
         crate::tasks_db::mark_task_packed_conn(&mut conn, task_id, actor)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_task_version(
         &self,
         source_task_id: i64,
@@ -642,6 +704,9 @@ impl DatabaseState {
         version_note: &str,
         copied_photo_path: Option<&str>,
         copied_rectified_path: Option<&str>,
+        copied_front_path: Option<&str>,
+        copied_side_path: Option<&str>,
+        copied_orientation_path: Option<&str>,
     ) -> Result<crate::tasks_db::TaskDetail, String> {
         let mut conn = self
             .conn
@@ -654,7 +719,39 @@ impl DatabaseState {
             version_note,
             copied_photo_path,
             copied_rectified_path,
+            copied_front_path,
+            copied_side_path,
+            copied_orientation_path,
         )
+    }
+
+    pub fn update_task_orientation_photo(
+        &self,
+        task_id: i64,
+        photo_path: &str,
+        photo_filename: &str,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::update_task_orientation_photo_conn(
+            &conn,
+            task_id,
+            photo_path,
+            photo_filename,
+        )
+    }
+
+    pub fn clear_task_orientation_photo(
+        &self,
+        task_id: i64,
+    ) -> Result<(crate::tasks_db::TaskDetail, Option<String>), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::clear_task_orientation_photo_conn(&conn, task_id)
     }
 
     pub fn create_trial_fitting(
@@ -1099,19 +1196,19 @@ fn rebase_managed_photo_paths_conn(
         .map_err(|err| format!("failed to start photo path rebase transaction: {err}"))?;
     let mut updated_count = 0usize;
 
-    // 1. Capture projects original & rectified photos
+    // 1. Capture projects original, rectified, front & side photos
     {
         let mut stmt = tx
-            .prepare("SELECT id, photo_path, rectified_photo_path FROM capture_projects")
+            .prepare("SELECT id, photo_path, rectified_photo_path, front_photo_path, side_photo_path FROM capture_projects")
             .map_err(|err| format!("failed to query capture project photo paths: {err}"))?;
-        let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
             .map_err(|err| format!("failed to iterate capture project photo paths: {err}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("failed to read capture project photo path row: {err}"))?;
 
-        for (id, orig, rect) in rows {
-            let new_orig = orig.as_deref().and_then(|p| {
+        let rebase_one = |opt: &Option<String>| -> Option<String> {
+            opt.as_deref().and_then(|p| {
                 let fname = extract_cross_platform_filename(p)?;
                 let candidate = photos_dir.join(fname);
                 if candidate.is_file() {
@@ -1119,37 +1216,52 @@ fn rebase_managed_photo_paths_conn(
                 } else {
                     None
                 }
-            });
-            let new_rect = rect.as_deref().and_then(|p| {
-                let fname = extract_cross_platform_filename(p)?;
-                let candidate = photos_dir.join(fname);
-                if candidate.is_file() {
-                    Some(candidate.display().to_string())
-                } else {
-                    None
-                }
-            });
+            })
+        };
 
-            if let Some(ref next_p) = new_orig {
-                if orig.as_deref() != Some(next_p.as_str()) {
-                    tx.execute(
-                        "UPDATE capture_projects SET photo_path = ?1 WHERE id = ?2",
-                        params![next_p, id],
-                    )
-                    .map_err(|err| format!("failed to rebase photo_path for project {id}: {err}"))?;
-                    updated_count += 1;
+        for (id, orig, rect, front, side) in rows {
+            for (col, old_val) in [
+                ("photo_path", &orig),
+                ("rectified_photo_path", &rect),
+                ("front_photo_path", &front),
+                ("side_photo_path", &side),
+            ] {
+                if let Some(next_p) = rebase_one(old_val) {
+                    if old_val.as_deref() != Some(next_p.as_str()) {
+                        let sql = format!("UPDATE capture_projects SET {col} = ?1 WHERE id = ?2");
+                        tx.execute(&sql, params![next_p, id])
+                            .map_err(|err| format!("failed to rebase {col} for project {id}: {err}"))?;
+                        updated_count += 1;
+                    }
                 }
             }
-            if let Some(ref next_r) = new_rect {
-                if rect.as_deref() != Some(next_r.as_str()) {
-                    tx.execute(
-                        "UPDATE capture_projects SET rectified_photo_path = ?1 WHERE id = ?2",
-                        params![next_r, id],
-                    )
-                    .map_err(|err| {
-                        format!("failed to rebase rectified_photo_path for project {id}: {err}")
-                    })?;
-                    updated_count += 1;
+        }
+    }
+
+    // 1b. Task orientation photos (stored in photos_dir)
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, orientation_photo_path FROM packaging_tasks WHERE orientation_photo_path IS NOT NULL")
+            .map_err(|err| format!("failed to query task orientation photo paths: {err}"))?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| format!("failed to iterate task orientation photo paths: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("failed to read task orientation photo path row: {err}"))?;
+
+        for (id, orig) in rows {
+            if let Some(fname) = extract_cross_platform_filename(&orig) {
+                let candidate = photos_dir.join(fname);
+                if candidate.is_file() {
+                    let next_p = candidate.display().to_string();
+                    if orig != next_p {
+                        tx.execute(
+                            "UPDATE packaging_tasks SET orientation_photo_path = ?1 WHERE id = ?2",
+                            params![next_p, id],
+                        )
+                        .map_err(|err| format!("failed to rebase orientation_photo_path for task {id}: {err}"))?;
+                        updated_count += 1;
+                    }
                 }
             }
         }
@@ -1285,6 +1397,86 @@ fn update_capture_project_photo_conn(
     get_capture_project_conn(conn, id)
 }
 
+fn update_capture_project_view_photo_conn(
+    conn: &Connection,
+    id: i64,
+    view_kind: &str,
+    photo_path: &str,
+    photo_filename: &str,
+    photo_width_px: i64,
+    photo_height_px: i64,
+) -> Result<CaptureProject, String> {
+    crate::tasks_db::ensure_capture_project_unlocked(conn, id)?;
+    let sql = match view_kind {
+        "front" => {
+            "UPDATE capture_projects
+             SET front_photo_path = ?1,
+                 front_photo_filename = ?2,
+                 front_photo_width_px = ?3,
+                 front_photo_height_px = ?4,
+                 updated_at = datetime('now')
+             WHERE id = ?5"
+        }
+        "side" => {
+            "UPDATE capture_projects
+             SET side_photo_path = ?1,
+                 side_photo_filename = ?2,
+                 side_photo_width_px = ?3,
+                 side_photo_height_px = ?4,
+                 updated_at = datetime('now')
+             WHERE id = ?5"
+        }
+        other => return Err(format!("不支持的视图类型：{other}（仅支持 front/side）")),
+    };
+    let updated = conn
+        .execute(
+            sql,
+            params![photo_path, photo_filename, photo_width_px, photo_height_px, id],
+        )
+        .map_err(|err| format!("failed to update capture project {view_kind} photo: {err}"))?;
+    if updated == 0 {
+        return Err(format!("capture project {id} not found"));
+    }
+    let _ = crate::tasks_db::sync_task_from_capture_project_conn(conn, id, None, None, true);
+    get_capture_project_conn(conn, id)
+}
+
+fn clear_capture_project_view_photo_conn(
+    conn: &Connection,
+    id: i64,
+    view_kind: &str,
+) -> Result<(CaptureProject, Option<String>), String> {
+    crate::tasks_db::ensure_capture_project_unlocked(conn, id)?;
+    let existing = get_capture_project_conn(conn, id)?;
+    let (sql, old_path) = match view_kind {
+        "front" => (
+            "UPDATE capture_projects
+             SET front_photo_path = NULL,
+                 front_photo_filename = NULL,
+                 front_photo_width_px = NULL,
+                 front_photo_height_px = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?1",
+            existing.front_photo_path,
+        ),
+        "side" => (
+            "UPDATE capture_projects
+             SET side_photo_path = NULL,
+                 side_photo_filename = NULL,
+                 side_photo_width_px = NULL,
+                 side_photo_height_px = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?1",
+            existing.side_photo_path,
+        ),
+        other => return Err(format!("不支持的视图类型：{other}（仅支持 front/side）")),
+    };
+    conn.execute(sql, params![id])
+        .map_err(|err| format!("failed to clear capture project {view_kind} photo: {err}"))?;
+    let updated = get_capture_project_conn(conn, id)?;
+    Ok((updated, old_path))
+}
+
 fn save_capture_project_conn(
     conn: &Connection,
     input: &SaveCaptureProjectInput,
@@ -1359,8 +1551,9 @@ fn save_capture_project_conn(
                  calibration_params_json = ?22,
                  layer_design_json = ?23,
                  nesting_design_json = ?24,
+                 three_view_json = ?25,
                  updated_at = datetime('now')
-             WHERE id = ?25",
+             WHERE id = ?26",
             params![
                 final_name,
                 input.calibration_p1_x_px,
@@ -1386,6 +1579,7 @@ fn save_capture_project_conn(
                 input.calibration_params_json,
                 input.layer_design_json,
                 input.nesting_design_json,
+                input.three_view_json,
                 input.id
             ],
         )
@@ -1494,14 +1688,23 @@ fn update_capture_project_auto_calibration_conn(
     get_capture_project_conn(conn, id)
 }
 
-fn delete_capture_project_conn(
-    conn: &Connection,
-    id: i64,
-) -> Result<(Option<String>, Option<String>), String> {
+fn delete_capture_project_conn(conn: &Connection, id: i64) -> Result<Vec<String>, String> {
     let existing = get_capture_project_conn(conn, id)?;
     conn.execute("DELETE FROM capture_projects WHERE id = ?1", params![id])
         .map_err(|err| format!("failed to delete capture project {id}: {err}"))?;
-    Ok((existing.photo_path, existing.rectified_photo_path))
+    let mut paths = Vec::new();
+    for p in [
+        existing.photo_path,
+        existing.rectified_photo_path,
+        existing.front_photo_path,
+        existing.side_photo_path,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        paths.push(p);
+    }
+    Ok(paths)
 }
 
 struct ValidatedMaterialInput {
@@ -2005,14 +2208,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 12);
+        assert_eq!(v1, 13);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 12);
+        assert_eq!(v2, 13);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 12);
-        assert_eq!(status.applied_migrations, 12);
+        assert_eq!(status.schema_version, 13);
+        assert_eq!(status.applied_migrations, 13);
         assert!(!status.sqlite_version.is_empty());
 
         let crates = crate::loading_db::list_outer_crates_conn(&conn)
@@ -2142,6 +2345,7 @@ mod tests {
                 nesting_design_json: Some(
                     "{\"sheet_length_mm\":1200,\"sheet_width_mm\":1000}".to_string(),
                 ),
+                three_view_json: None,
             },
         )
         .expect("save project should succeed");
@@ -2183,10 +2387,10 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, created.id);
 
-        let (removed_path, removed_rectified) = delete_capture_project_conn(&conn, created.id)
+        let removed_paths = delete_capture_project_conn(&conn, created.id)
             .expect("delete project should succeed");
-        assert_eq!(removed_path.as_deref(), Some("/tmp/sample.png"));
-        assert_eq!(removed_rectified.as_deref(), Some("/tmp/sample_rectified.png"));
+        assert!(removed_paths.contains(&"/tmp/sample.png".to_string()));
+        assert!(removed_paths.contains(&"/tmp/sample_rectified.png".to_string()));
         assert!(list_capture_projects_conn(&conn).unwrap().is_empty());
     }
 
@@ -2223,8 +2427,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v12 should succeed");
-        assert_eq!(ver, 12);
+        let ver = run_migrations(&mut conn).expect("upgrade to v13 should succeed");
+        assert_eq!(ver, 13);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
@@ -2463,6 +2667,8 @@ mod tests {
                 status: "draft".to_string(),
                 assignee: "张工".to_string(),
                 notes: "双耳脆弱".to_string(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
                 material_id: Some(draft_mat.id),
                 equipment_id: Some(eq_id),
             },
@@ -2573,6 +2779,7 @@ mod tests {
                 calibration_params_json: None,
                 layer_design_json: None,
                 nesting_design_json: None,
+                three_view_json: None,
             },
         )
         .is_err());
@@ -2589,6 +2796,9 @@ mod tests {
             packed_v1.task.id,
             "张工",
             "更换已定版材料并重新定稿",
+            None,
+            None,
+            None,
             None,
             None,
         )
@@ -2614,6 +2824,8 @@ mod tests {
                 status: "trial_pending".to_string(),
                 assignee: "张工".to_string(),
                 notes: "更换定版材料".to_string(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
                 material_id: Some(active_mat.id),
                 equipment_id: Some(eq_id),
             },
@@ -2673,6 +2885,8 @@ mod tests {
                 status: "designing".to_string(),
                 assignee: "李工".to_string(),
                 notes: "".to_string(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
                 material_id: Some(active_mat.id),
                 equipment_id: None,
             },
@@ -2756,6 +2970,9 @@ mod tests {
             "调整缓冲余量",
             None,
             None,
+            None,
+            None,
+            None,
         )
         .expect("create v2");
         assert!(!v2.task.is_locked);
@@ -2786,5 +3003,149 @@ mod tests {
         assert_eq!(v2_saved.task.unit_outer_length_mm, Some(390.0));
         assert_eq!(v2_saved.task.box_type, "wooden_crate");
         assert!(!v2_saved.task.label_fragile);
+    }
+
+    #[test]
+    fn three_view_photos_and_orientation_record_persist_and_clone() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        run_migrations(&mut conn).expect("migrations");
+
+        let mats = list_materials_conn(&conn).expect("list mats");
+        let mat_id = mats[0].id;
+        // Mark material active so finalization succeeds cleanly
+        conn.execute(
+            "UPDATE materials SET status = 'active' WHERE id = ?1",
+            params![mat_id],
+        )
+        .expect("activate mat");
+
+        let created = crate::tasks_db::create_task_conn(
+            &mut conn,
+            &crate::tasks_db::TaskInput {
+                artifact_name: "青花梅瓶".to_string(),
+                task_code: "PS-3V-01".to_string(),
+                artifact_type: "陶瓷器".to_string(),
+                length_mm: Some(100.0),
+                width_mm: Some(80.0),
+                height_mm: Some(120.0),
+                weight_g: Some(850.0),
+                packaging_level: "grade_1".to_string(),
+                status: "designing".to_string(),
+                assignee: "王修复师".to_string(),
+                notes: "器颈较细，需分层随型与支撑块".to_string(),
+                orientation_notes: "正立摆放，器口朝上，彩绘面朝前".to_string(),
+                orientation_decided_by: "王修复师（文保科技部）".to_string(),
+                material_id: Some(mat_id),
+                equipment_id: None,
+            },
+        )
+        .expect("create task with orientation");
+
+        assert_eq!(
+            created.task.orientation_notes,
+            "正立摆放，器口朝上，彩绘面朝前"
+        );
+        assert_eq!(
+            created.task.orientation_decided_by,
+            "王修复师（文保科技部）"
+        );
+
+        let with_orient_photo = crate::tasks_db::update_task_orientation_photo_conn(
+            &conn,
+            created.task.id,
+            "/tmp/orientation_v1.png",
+            "orientation_v1.png",
+        )
+        .expect("upload orientation photo");
+        assert_eq!(
+            with_orient_photo.task.orientation_photo_filename.as_deref(),
+            Some("orientation_v1.png")
+        );
+
+        // Attach front & side view photos + three_view_json to bound capture_project
+        let pid = created.project.id;
+        update_capture_project_view_photo_conn(
+            &conn,
+            pid,
+            "front",
+            "/tmp/front_v1.png",
+            "front_v1.png",
+            800,
+            600,
+        )
+        .expect("front view photo");
+        let after_side = update_capture_project_view_photo_conn(
+            &conn,
+            pid,
+            "side",
+            "/tmp/side_v1.png",
+            "side_v1.png",
+            800,
+            600,
+        )
+        .expect("side view photo");
+        assert_eq!(
+            after_side.front_photo_filename.as_deref(),
+            Some("front_v1.png")
+        );
+        assert_eq!(
+            after_side.side_photo_filename.as_deref(),
+            Some("side_v1.png")
+        );
+
+        conn.execute(
+            "UPDATE capture_projects SET three_view_json = ?1 WHERE id = ?2",
+            params![r#"{"front":{"pxPerMm":4.0},"side":{"pxPerMm":4.0}}"#, pid],
+        )
+        .expect("set three_view_json");
+
+        // Finalize v1 -> orientation photo edits must be blocked while locked
+        let locked = crate::tasks_db::finalize_task_conn(
+            &mut conn,
+            &crate::tasks_db::FinalizeTaskInput {
+                task_id: created.task.id,
+                actor: "王修复师".to_string(),
+                force_unfinalized: false,
+                override_reason: "".to_string(),
+            },
+        )
+        .expect("finalize v1");
+        assert!(locked.task.is_locked);
+        assert!(crate::tasks_db::clear_task_orientation_photo_conn(&conn, locked.task.id).is_err());
+
+        // Clone v2 -> inherits three-view photos, three_view_json, and orientation record
+        let v2 = crate::tasks_db::create_task_version_conn(
+            &mut conn,
+            locked.task.id,
+            "王修复师",
+            "微调支撑块位置",
+            None,
+            None,
+            Some("/tmp/front_v2.png"),
+            Some("/tmp/side_v2.png"),
+            Some("/tmp/orientation_v2.png"),
+        )
+        .expect("create v2");
+        assert_eq!(v2.task.version_no, 2);
+        assert_eq!(v2.task.orientation_notes, "正立摆放，器口朝上，彩绘面朝前");
+        assert_eq!(v2.task.orientation_decided_by, "王修复师（文保科技部）");
+        assert_eq!(
+            v2.task.orientation_photo_path.as_deref(),
+            Some("/tmp/orientation_v2.png")
+        );
+        assert_eq!(
+            v2.project.front_photo_path.as_deref(),
+            Some("/tmp/front_v2.png")
+        );
+        assert_eq!(
+            v2.project.side_photo_path.as_deref(),
+            Some("/tmp/side_v2.png")
+        );
+        assert!(v2
+            .project
+            .three_view_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("pxPerMm"));
     }
 }

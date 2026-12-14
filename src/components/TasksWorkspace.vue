@@ -11,6 +11,7 @@ import {
 } from "../lib/boxCalc";
 import {
   applyTrialGapAdjustment,
+  clearTaskOrientationPhoto,
   createTask,
   createTaskVersion,
   createTrialFitting,
@@ -30,10 +31,12 @@ import {
   pickLabelPdfPath,
   pickRppackOpenPath,
   pickRppackSavePath,
+  readTaskOrientationPhotoObjectUrl,
   readTrialFittingPhotoObjectUrl,
   saveTaskBoxDesign,
   saveTaskDraft,
   updateTask,
+  uploadTaskOrientationPhoto,
   uploadTrialFittingPhoto,
   type BoxCalculationResult,
   type BoxTypeCode,
@@ -219,8 +222,17 @@ const formLevel = ref<PackagingLevel>("grade_2");
 const formStatus = ref<TaskStatus>("draft");
 const formAssignee = ref<string>("");
 const formNotes = ref<string>("");
+const formOrientationNotes = ref<string>("");
+const formOrientationDecidedBy = ref<string>("");
 const formMaterialId = ref<number | null>(null);
 const formEquipmentId = ref<number | null>(null);
+
+// Placement orientation photo state (record only; decided by conservators)
+const orientationPhotoUrl = ref<string | null>(null);
+const orientationPendingFile = ref<File | null>(null);
+const orientationPendingPreviewUrl = ref<string | null>(null);
+const orientationFileInputRef = ref<HTMLInputElement | null>(null);
+const orientationPhotoBusy = ref<boolean>(false);
 
 // Trial fitting form state
 const trialFitRating = ref<TrialFitRating>("good");
@@ -596,9 +608,16 @@ async function handleExportTaskJobSheet(): Promise<void> {
       async () => {
         const res = await exportTaskJobSheetPdf(t.id, savePath);
         lastJobSheetExport.value = res;
-        noticeMessage.value = `已导出作业单 PDF：${res.file_path}（${
-          res.has_box_design ? "已含箱体/囊匣尺寸计算" : "未保存箱体计算"
-        }）。`;
+        const extras: string[] = [
+          res.has_box_design ? "已含箱体/囊匣尺寸计算" : "未保存箱体计算",
+        ];
+        if (res.has_orientation_record) {
+          extras.push(res.has_orientation_photo ? "含摆放朝向记录及照片" : "含摆放朝向记录");
+        }
+        if ((res.support_block_count ?? 0) > 0) {
+          extras.push(`含 ${res.support_block_count} 处支撑块装配标注`);
+        }
+        noticeMessage.value = `已导出作业单 PDF：${res.file_path}（${extras.join("；")}）。`;
         return res;
       }
     );
@@ -760,6 +779,34 @@ function revokeTrialPhotoUrls(): void {
   trialPhotoUrls.value = {};
 }
 
+function revokeOrientationPhotoUrl(): void {
+  if (orientationPhotoUrl.value) {
+    URL.revokeObjectURL(orientationPhotoUrl.value);
+    orientationPhotoUrl.value = null;
+  }
+}
+
+function clearPendingOrientationFile(): void {
+  if (orientationPendingPreviewUrl.value) {
+    URL.revokeObjectURL(orientationPendingPreviewUrl.value);
+    orientationPendingPreviewUrl.value = null;
+  }
+  orientationPendingFile.value = null;
+}
+
+async function loadOrientationPhotoThumbnail(detail: TaskDetail): Promise<void> {
+  revokeOrientationPhotoUrl();
+  if (!detail.task.orientation_photo_path) return;
+  try {
+    orientationPhotoUrl.value = await readTaskOrientationPhotoObjectUrl(
+      detail.task.id,
+      detail.task.orientation_photo_filename
+    );
+  } catch {
+    // Missing file on disk shouldn't break task view
+  }
+}
+
 function clearPendingTrialFile(): void {
   if (trialPendingPreviewUrl.value) {
     URL.revokeObjectURL(trialPendingPreviewUrl.value);
@@ -797,6 +844,8 @@ interface PersistedTaskFormDraft {
   status: TaskStatus;
   assignee: string;
   notes: string;
+  orientationNotes?: string;
+  orientationDecidedBy?: string;
   materialId: number | null;
   equipmentId: number | null;
 }
@@ -822,6 +871,8 @@ function serializeTaskFormDraft(): string {
     status: formStatus.value,
     assignee: toTrimmedString(formAssignee.value),
     notes: toTrimmedString(formNotes.value),
+    orientationNotes: toTrimmedString(formOrientationNotes.value),
+    orientationDecidedBy: toTrimmedString(formOrientationDecidedBy.value),
     materialId: formMaterialId.value,
     equipmentId: formEquipmentId.value,
   };
@@ -859,6 +910,8 @@ function scheduleTaskFormDraftSave(): void {
     !toTrimmedString(formArtifactType.value) &&
     !toTrimmedString(formAssignee.value) &&
     !toTrimmedString(formNotes.value) &&
+    !toTrimmedString(formOrientationNotes.value) &&
+    !toTrimmedString(formOrientationDecidedBy.value) &&
     !toTrimmedString(formLengthMm.value) &&
     !toTrimmedString(formWidthMm.value) &&
     !toTrimmedString(formHeightMm.value)
@@ -898,6 +951,8 @@ function applyRecoveredTaskDraft(raw: string): boolean {
     formStatus.value = parsed.status ?? "draft";
     formAssignee.value = parsed.assignee ?? "";
     formNotes.value = parsed.notes ?? "";
+    formOrientationNotes.value = parsed.orientationNotes ?? "";
+    formOrientationDecidedBy.value = parsed.orientationDecidedBy ?? "";
     formMaterialId.value = parsed.materialId ?? null;
     formEquipmentId.value = parsed.equipmentId ?? null;
     formDirtyDraft.value = true;
@@ -926,6 +981,8 @@ function populateFormFromDetail(detail: TaskDetail): void {
   formStatus.value = t.status;
   formAssignee.value = t.assignee;
   formNotes.value = t.notes;
+  formOrientationNotes.value = t.orientation_notes ?? "";
+  formOrientationDecidedBy.value = t.orientation_decided_by ?? "";
   formMaterialId.value = t.material_id;
   formEquipmentId.value = t.equipment_id;
   trialOperator.value = t.assignee;
@@ -944,6 +1001,8 @@ function startCreateNew(): void {
   errorMessage.value = null;
   noticeMessage.value = null;
   revokeTrialPhotoUrls();
+  revokeOrientationPhotoUrl();
+  clearPendingOrientationFile();
 
   formArtifactName.value = "";
   formTaskCode.value = nextSuggestedTaskCode();
@@ -956,6 +1015,8 @@ function startCreateNew(): void {
   formStatus.value = "draft";
   formAssignee.value = "";
   formNotes.value = "";
+  formOrientationNotes.value = "";
+  formOrientationDecidedBy.value = "";
 
   const defaultMat =
     materials.value.find((m) => m.status === "active") ??
@@ -999,6 +1060,8 @@ function buildTaskPayload(): TaskInput {
       : formStatus.value,
     assignee: toTrimmedString(formAssignee.value),
     notes: toTrimmedString(formNotes.value),
+    orientation_notes: toTrimmedString(formOrientationNotes.value),
+    orientation_decided_by: toTrimmedString(formOrientationDecidedBy.value),
     material_id: formMaterialId.value,
     equipment_id: formEquipmentId.value,
   };
@@ -1015,8 +1078,12 @@ async function selectTaskById(taskId: number): Promise<void> {
     const detail = await getTaskDetail(taskId);
     selectedDetail.value = detail;
     populateFormFromDetail(detail);
+    clearPendingOrientationFile();
     emit("select-task", detail.task.id);
-    await loadTrialPhotoThumbnails(detail);
+    await Promise.all([
+      loadTrialPhotoThumbnails(detail),
+      loadOrientationPhotoThumbnail(detail),
+    ]);
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
   }
@@ -1078,6 +1145,13 @@ async function handleSaveTask(openAfterCreate = false): Promise<void> {
     let savedDetail: TaskDetail;
     if (isCreatingNew.value || !selectedDetail.value) {
       savedDetail = await createTask(payload);
+      if (orientationPendingFile.value) {
+        savedDetail = await uploadTaskOrientationPhoto(
+          savedDetail.task.id,
+          orientationPendingFile.value
+        );
+        clearPendingOrientationFile();
+      }
       clearTaskFormDraft();
       await loadAll(savedDetail.task.id);
       noticeMessage.value = `已创建任务「${savedDetail.task.task_code} ${savedDetail.task.artifact_name}」。`;
@@ -1087,6 +1161,13 @@ async function handleSaveTask(openAfterCreate = false): Promise<void> {
       }
     } else {
       savedDetail = await updateTask(selectedDetail.value.task.id, payload);
+      if (orientationPendingFile.value) {
+        savedDetail = await uploadTaskOrientationPhoto(
+          savedDetail.task.id,
+          orientationPendingFile.value
+        );
+        clearPendingOrientationFile();
+      }
       clearTaskFormDraft();
       await loadAll(savedDetail.task.id);
       noticeMessage.value = `已保存任务「${savedDetail.task.task_code} ${savedDetail.task.artifact_name}」。`;
@@ -1111,6 +1192,8 @@ async function handleDeleteConfirmed(taskId: number): Promise<void> {
     selectedDetail.value = null;
     isCreatingNew.value = false;
     revokeTrialPhotoUrls();
+    revokeOrientationPhotoUrl();
+    clearPendingOrientationFile();
     await loadAll(null);
     noticeMessage.value = target
       ? `已删除任务「${target.task_code} ${target.artifact_name} (v${target.version_no})」及其本地照片。`
@@ -1238,6 +1321,74 @@ function openTrialPhotoLightbox(trialId: number, caption: string): void {
   if (!url) return;
   lightboxPhotoUrl.value = url;
   lightboxCaption.value = caption;
+}
+
+// Placement orientation photo handlers (record only; decided by conservators)
+async function onOrientationPhotoSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith(".jpg") && !lower.endsWith(".jpeg") && !lower.endsWith(".png")) {
+    errorMessage.value = "摆放朝向照片仅支持 JPG / PNG 格式。";
+    return;
+  }
+  errorMessage.value = null;
+  if (isCreatingNew.value || !selectedDetail.value) {
+    clearPendingOrientationFile();
+    orientationPendingFile.value = file;
+    orientationPendingPreviewUrl.value = URL.createObjectURL(file);
+    return;
+  }
+  if (isSelectedLocked.value || orientationPhotoBusy.value) return;
+  orientationPhotoBusy.value = true;
+  try {
+    const updated = await uploadTaskOrientationPhoto(selectedDetail.value.task.id, file);
+    selectedDetail.value = updated;
+    await loadOrientationPhotoThumbnail(updated);
+    const idx = tasks.value.findIndex((t) => t.id === updated.task.id);
+    if (idx >= 0) tasks.value[idx] = updated.task;
+    noticeMessage.value = `已上传摆放朝向照片「${updated.task.orientation_photo_filename || file.name}」（将随作业单 PDF 一并带出）。`;
+    emit("db-updated");
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    orientationPhotoBusy.value = false;
+  }
+}
+
+async function handleClearOrientationPhoto(): Promise<void> {
+  if (orientationPendingFile.value) {
+    clearPendingOrientationFile();
+    return;
+  }
+  if (!selectedDetail.value || isSelectedLocked.value || orientationPhotoBusy.value) return;
+  orientationPhotoBusy.value = true;
+  errorMessage.value = null;
+  try {
+    const updated = await clearTaskOrientationPhoto(selectedDetail.value.task.id);
+    selectedDetail.value = updated;
+    revokeOrientationPhotoUrl();
+    const idx = tasks.value.findIndex((t) => t.id === updated.task.id);
+    if (idx >= 0) tasks.value[idx] = updated.task;
+    noticeMessage.value = "已清除摆放朝向照片。";
+    emit("db-updated");
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    orientationPhotoBusy.value = false;
+  }
+}
+
+function openOrientationPhotoLightbox(): void {
+  const url = orientationPendingPreviewUrl.value ?? orientationPhotoUrl.value;
+  if (!url) return;
+  lightboxPhotoUrl.value = url;
+  const decidedBy = toTrimmedString(formOrientationDecidedBy.value);
+  lightboxCaption.value = decidedBy
+    ? `摆放朝向参考照片 · 决定人：${decidedBy}（由文物保护人员决定）`
+    : "摆放朝向参考照片（由文物保护人员决定）";
 }
 
 // Finalization workflow (with strict material status validation & audit trail)
@@ -1445,6 +1596,8 @@ watch(
     formStatus,
     formAssignee,
     formNotes,
+    formOrientationNotes,
+    formOrientationDecidedBy,
     formMaterialId,
     formEquipmentId,
   ],
@@ -1493,6 +1646,8 @@ onBeforeUnmount(() => {
   flushTaskFormDraftNow();
   revokeTrialPhotoUrls();
   clearPendingTrialFile();
+  revokeOrientationPhotoUrl();
+  clearPendingOrientationFile();
 });
 </script>
 
@@ -2046,6 +2201,94 @@ onBeforeUnmount(() => {
                 placeholder="记录文物脆弱部位、温湿度/防震特殊要求等…"
               />
             </label>
+
+            <!-- Placement Orientation Record (Record only, never recommend; decided by conservators) -->
+            <div class="orientation-record-card">
+              <div class="orientation-card-head">
+                <span class="orientation-card-title">摆放朝向记录（随作业单带出）</span>
+                <span class="orientation-policy-badge">仅记录不建议 · 由文物保护人员决定</span>
+              </div>
+              <p class="orientation-disclaimer">
+                本软件仅如实记录文物装箱摆放朝向，<strong>不提供任何朝向建议</strong>；摆放朝向须由文物保护人员根据文物保存状况、病害分布与受力特征评估决定。
+              </p>
+
+              <label class="field">
+                <span class="field-label">摆放朝向说明</span>
+                <textarea
+                  v-model="formOrientationNotes"
+                  rows="2"
+                  class="input textarea"
+                  placeholder="例如：正立摆放、器口朝上，彩绘剥落面朝向箱体正面（+Y 方向），避免受压…"
+                />
+              </label>
+
+              <label class="field">
+                <span class="field-label">朝向决定人（文物保护人员）</span>
+                <input
+                  v-model="formOrientationDecidedBy"
+                  type="text"
+                  class="input"
+                  placeholder="填写决定摆放朝向的文物保护人员姓名/部门"
+                />
+              </label>
+
+              <div class="field">
+                <span class="field-label">摆放朝向参考照片（JPG / PNG）</span>
+                <input
+                  ref="orientationFileInputRef"
+                  type="file"
+                  accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+                  class="hidden-file-input"
+                  @change="onOrientationPhotoSelected"
+                />
+                <div class="orientation-photo-row">
+                  <button
+                    type="button"
+                    class="btn-secondary btn-sm"
+                    :disabled="isSelectedLocked || saving || orientationPhotoBusy"
+                    @click="orientationFileInputRef?.click()"
+                  >
+                    {{
+                      orientationPhotoBusy
+                        ? "上传中…"
+                        : orientationPendingPreviewUrl || orientationPhotoUrl
+                          ? "更换朝向照片"
+                          : "上传朝向照片"
+                    }}
+                  </button>
+                  <button
+                    v-if="orientationPendingPreviewUrl || orientationPhotoUrl"
+                    type="button"
+                    class="btn-link btn-danger-link"
+                    :disabled="isSelectedLocked || saving || orientationPhotoBusy"
+                    @click="handleClearOrientationPhoto"
+                  >
+                    移除照片
+                  </button>
+                  <span class="orientation-photo-name">
+                    {{
+                      orientationPendingFile
+                        ? `${orientationPendingFile.name}（保存任务后写入）`
+                        : selectedDetail?.task.orientation_photo_filename || "未上传照片"
+                    }}
+                  </span>
+                </div>
+
+                <div
+                  v-if="orientationPendingPreviewUrl || orientationPhotoUrl"
+                  class="orientation-thumb-wrap"
+                >
+                  <img
+                    :src="orientationPendingPreviewUrl || orientationPhotoUrl || ''"
+                    alt="摆放朝向参考照片"
+                    class="orientation-thumb"
+                    title="点击放大查看朝向照片"
+                    @click="openOrientationPhotoLightbox"
+                  />
+                  <span class="orientation-thumb-hint">点击照片可放大预览 · 导出作业单 PDF 时自动附带</span>
+                </div>
+              </div>
+            </div>
           </fieldset>
 
           <!-- Bound Design State Summary -->
@@ -4489,5 +4732,90 @@ button:disabled {
 .cost-highlight {
   color: #1d4ed8;
   font-weight: 700;
+}
+
+.orientation-record-card {
+  margin-top: 6px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.orientation-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.orientation-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.orientation-policy-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: #92400e;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.orientation-disclaimer {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #78350f;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  padding: 7px 9px;
+}
+
+.orientation-photo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.orientation-photo-name {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.orientation-thumb-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.orientation-thumb {
+  width: 96px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  cursor: zoom-in;
+  background: #fff;
+}
+
+.orientation-thumb-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.btn-danger-link {
+  color: #b91c1c;
 }
 </style>

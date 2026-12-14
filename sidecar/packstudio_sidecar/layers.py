@@ -3,8 +3,11 @@
 Given a base closed contour (mm), artifact height (mm), and sheet thickness (mm):
 - Automatically computes layer count ``ceil(artifact_height_mm / sheet_thickness_mm)``.
 - Defaults every layer to the outward-offset contour (scale 1.0, project offset_mm).
-- Supports per-layer independent scaling around the base contour center and per-layer
-  independent outward clearance offset (mm).
+- Supports automatic per-layer X/Y scaling from three-view height profiles
+  (``scale_source = "auto_profile"``) as well as manual per-layer X/Y scaling
+  (``scale_source = "manual"``) and independent outward clearance offset (mm).
+- Normalizes and preserves per-layer support block contours (rect / circle / polygon)
+  with mm coordinates and assembly order for DXF ``SUPPORT`` layer & Job Sheet output.
 """
 
 from __future__ import annotations
@@ -24,6 +27,8 @@ from .contour import (
 )
 
 MAX_LAYER_COUNT = 200
+VALID_SCALE_SOURCES = ("auto_profile", "manual", "default")
+VALID_SUPPORT_SHAPES = ("rect", "circle", "polygon")
 
 
 def compute_layer_count(artifact_height_mm: float, sheet_thickness_mm: float) -> int:
@@ -44,19 +49,137 @@ def compute_layer_count(artifact_height_mm: float, sheet_thickness_mm: float) ->
     return count
 
 
-def scale_polygon_around_center(pts_mm: np.ndarray, scale_ratio: float) -> np.ndarray:
-    """Uniformly scale a closed contour around its bounding-box center (in mm)."""
-    scale = float(scale_ratio)
-    if not math.isfinite(scale) or scale <= 0.0:
+def scale_polygon_around_center(
+    pts_mm: np.ndarray,
+    scale_ratio: float,
+    scale_y_ratio: float | None = None,
+) -> np.ndarray:
+    """Scale a closed contour around its bounding-box center (in mm), supporting independent X/Y."""
+    sx = float(scale_ratio)
+    sy = float(scale_y_ratio) if scale_y_ratio is not None else sx
+    if not math.isfinite(sx) or sx <= 0.0 or not math.isfinite(sy) or sy <= 0.0:
         raise ValueError("层缩放比例必须大于 0。")
-    if abs(scale - 1.0) <= 1e-9:
+    if abs(sx - 1.0) <= 1e-9 and abs(sy - 1.0) <= 1e-9:
         return pts_mm.copy()
 
     bbox = compute_bounding_box_mm(pts_mm)
     cx = 0.5 * (bbox.min_x_mm + bbox.max_x_mm)
     cy = 0.5 * (bbox.min_y_mm + bbox.max_y_mm)
-    center = np.array([cx, cy], dtype=np.float64)
-    return center + (pts_mm - center) * scale
+    out = np.empty_like(pts_mm, dtype=np.float64)
+    out[:, 0] = cx + (pts_mm[:, 0] - cx) * sx
+    out[:, 1] = cy + (pts_mm[:, 1] - cy) * sy
+    return out
+
+
+def support_block_to_polyline_mm(
+    block: Mapping[str, Any],
+    circle_segments: int = 48,
+) -> np.ndarray:
+    """Convert a support block dict (rect / circle / polygon) into a closed mm polygon (image coords)."""
+    shape = str(block.get("shape") or "rect").strip().lower()
+    if shape == "polygon":
+        raw_pts = block.get("points_mm") or []
+        if len(raw_pts) < 3:
+            raise ValueError("自由多边形支撑块至少需要 3 个顶点。")
+        pts = np.asarray(raw_pts, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != 2 or not np.all(np.isfinite(pts)):
+            raise ValueError("支撑块多边形顶点坐标无效。")
+        pts = _dedupe_closed_points(pts, eps=1e-6)
+        if len(pts) < 3:
+            raise ValueError("自由多边形支撑块至少需要 3 个不重合顶点。")
+        return pts
+
+    cx = float(block.get("center_x_mm", 0.0))
+    cy = float(block.get("center_y_mm", 0.0))
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError("支撑块中心坐标必须为有限毫米数值。")
+
+    if shape == "circle":
+        raw_r = block.get("radius_mm")
+        if raw_r is not None:
+            r = float(raw_r)
+        else:
+            r = 0.5 * float(block.get("width_mm", 20.0))
+        if not math.isfinite(r) or r <= 0.5:
+            raise ValueError("圆形支撑块半径必须大于 0.5 mm。")
+        n_seg = max(16, int(circle_segments))
+        angles = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False)
+        pts = np.column_stack([cx + r * np.cos(angles), cy + r * np.sin(angles)])
+        return pts
+
+    # Default: rect
+    w = float(block.get("width_mm", 30.0))
+    h = float(block.get("height_mm", 20.0))
+    if not (math.isfinite(w) and math.isfinite(h) and w > 0.5 and h > 0.5):
+        raise ValueError("矩形支撑块宽和高必须大于 0.5 mm。")
+    hw = 0.5 * w
+    hh = 0.5 * h
+    return np.array(
+        [
+            [cx - hw, cy - hh],
+            [cx + hw, cy - hh],
+            [cx + hw, cy + hh],
+            [cx - hw, cy + hh],
+        ],
+        dtype=np.float64,
+    )
+
+
+def normalize_support_blocks(
+    raw_blocks: Sequence[Mapping[str, Any]] | None,
+    layer_code: str,
+) -> list[dict[str, Any]]:
+    """Validate and normalize per-layer support blocks (all coordinates in mm)."""
+    if not raw_blocks:
+        return []
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw_blocks, start=1):
+        if not isinstance(item, Mapping):
+            continue
+        shape = str(item.get("shape") or "rect").strip().lower()
+        if shape not in VALID_SUPPORT_SHAPES:
+            raise ValueError(f"{layer_code} 支撑块类型无效：{shape!r}（仅支持 rect/circle/polygon）。")
+
+        poly = support_block_to_polyline_mm(item)
+        bb = compute_bounding_box_mm(poly)
+        cx = 0.5 * (bb.min_x_mm + bb.max_x_mm)
+        cy = 0.5 * (bb.min_y_mm + bb.max_y_mm)
+
+        raw_order = item.get("assembly_order")
+        try:
+            order = max(1, int(raw_order)) if raw_order is not None else i
+        except (TypeError, ValueError):
+            order = i
+
+        block_id = str(item.get("id") or f"{layer_code.lower()}-sup-{i}").strip() or f"{layer_code.lower()}-sup-{i}"
+        label = str(item.get("label") or f"S{i}").strip() or f"S{i}"
+        notes = str(item.get("notes") or "").strip()
+
+        normalized: dict[str, Any] = {
+            "id": block_id,
+            "label": label,
+            "shape": shape,
+            "assembly_order": order,
+            "center_x_mm": round(cx, 3),
+            "center_y_mm": round(cy, 3),
+            "width_mm": round(bb.width_mm, 3),
+            "height_mm": round(bb.height_mm, 3),
+            "notes": notes,
+        }
+        if shape == "circle":
+            r = float(item.get("radius_mm") or (0.5 * bb.width_mm))
+            normalized["radius_mm"] = round(r, 3)
+            normalized["width_mm"] = round(2.0 * r, 3)
+            normalized["height_mm"] = round(2.0 * r, 3)
+            normalized["points_mm"] = None
+        elif shape == "polygon":
+            normalized["radius_mm"] = None
+            normalized["points_mm"] = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in poly]
+        else:
+            normalized["radius_mm"] = None
+            normalized["points_mm"] = None
+        out.append(normalized)
+    return out
 
 
 def _validate_base_polyline_mm(base_polyline_mm: Sequence[Sequence[float]]) -> np.ndarray:
@@ -75,11 +198,12 @@ def _validate_base_polyline_mm(base_polyline_mm: Sequence[Sequence[float]]) -> n
 
 def _compute_layer_contour(
     base_pts_mm: np.ndarray,
-    scale_ratio: float,
+    scale_x_ratio: float,
+    scale_y_ratio: float,
     offset_mm: float,
     tolerance_mm: float,
 ) -> dict[str, Any]:
-    scaled = scale_polygon_around_center(base_pts_mm, scale_ratio)
+    scaled = scale_polygon_around_center(base_pts_mm, scale_x_ratio, scale_y_ratio)
     if offset_mm > 1e-6:
         offset_raw = offset_polygon_outward_mm(scaled, offset_mm=offset_mm, fast_preview=False)
         fitted = simplify_and_fit_spline(offset_raw, tolerance_mm=tolerance_mm)
@@ -95,13 +219,18 @@ def generate_layer_plan(
     default_offset_mm: float = 0.0,
     tolerance_mm: float = 0.5,
     layer_overrides: Sequence[Mapping[str, Any]] | None = None,
+    profile_layer_scales: Sequence[Mapping[str, Any]] | None = None,
+    profile_mode: str | None = None,
+    profile_fallback_reason: str | None = None,
 ) -> dict[str, Any]:
     """Generate a layered liner plan with per-layer geometry in millimetres.
 
     - ``layer_count = ceil(artifact_height_mm / sheet_thickness_mm)``
-    - Every layer starts with ``scale_ratio = 1.0`` and ``offset_mm = default_offset_mm``.
-    - Optional ``layer_overrides`` can specify independent ``scale_ratio`` and ``offset_mm``
-      per 1-based ``layer_index``.
+    - When ``profile_layer_scales`` is provided, layers automatically inherit
+      ``scale_x_ratio`` and ``scale_y_ratio`` with ``scale_source = "auto_profile"``.
+    - Optional ``layer_overrides`` can specify independent ``scale_x_ratio``,
+      ``scale_y_ratio`` (or uniform ``scale_ratio``), ``offset_mm``, ``scale_source``,
+      and ``support_blocks`` per 1-based ``layer_index``.
     """
     base_pts = _validate_base_polyline_mm(base_polyline_mm)
     height_mm = float(artifact_height_mm)
@@ -123,26 +252,68 @@ def generate_layer_plan(
             if 1 <= idx <= layer_count:
                 overrides_by_idx[idx] = item
 
-    # Memoize geometry computation when multiple layers share identical (scale_ratio, offset_mm).
-    contour_cache: dict[tuple[float, float], dict[str, Any]] = {}
+    profile_by_idx: dict[int, Mapping[str, Any]] = {}
+    if profile_layer_scales:
+        for item in profile_layer_scales:
+            idx = int(item.get("layer_index", 0))
+            if 1 <= idx <= layer_count:
+                profile_by_idx[idx] = item
+
+    # Memoize geometry computation when multiple layers share identical (sx, sy, offset_mm).
+    contour_cache: dict[tuple[float, float, float], dict[str, Any]] = {}
     layers_out: list[dict[str, Any]] = []
+    any_auto_profile = False
 
     for idx in range(1, layer_count + 1):
         ov = overrides_by_idx.get(idx)
-        scale_ratio = float(ov.get("scale_ratio", 1.0)) if ov is not None else 1.0
-        layer_offset = float(ov.get("offset_mm", default_offset)) if ov is not None else default_offset
+        prof = profile_by_idx.get(idx)
+        layer_code = f"L{idx}"
 
-        if not math.isfinite(scale_ratio) or scale_ratio < 0.1 or scale_ratio > 5.0:
-            raise ValueError(f"L{idx} 缩放比例必须在 10% 到 500% 之间（0.1–5.0）。")
+        if ov is not None:
+            base_scale = float(ov.get("scale_ratio", 1.0))
+            scale_x = float(ov.get("scale_x_ratio", base_scale))
+            scale_y = float(ov.get("scale_y_ratio", base_scale))
+            layer_offset = float(ov.get("offset_mm", default_offset))
+            raw_source = str(ov.get("scale_source") or "").strip().lower()
+            if raw_source in VALID_SCALE_SOURCES:
+                scale_source = raw_source
+            elif abs(scale_x - 1.0) > 1e-6 or abs(scale_y - 1.0) > 1e-6:
+                scale_source = "manual"
+            else:
+                scale_source = "default"
+            support_blocks = normalize_support_blocks(ov.get("support_blocks"), layer_code)
+        elif prof is not None:
+            base_scale = float(prof.get("scale_ratio", 1.0))
+            scale_x = float(prof.get("scale_x_ratio", base_scale))
+            scale_y = float(prof.get("scale_y_ratio", base_scale))
+            layer_offset = default_offset
+            scale_source = "auto_profile"
+            support_blocks = []
+        else:
+            scale_x = 1.0
+            scale_y = 1.0
+            layer_offset = default_offset
+            scale_source = "default"
+            support_blocks = []
+
+        if scale_source == "auto_profile":
+            any_auto_profile = True
+
+        if not math.isfinite(scale_x) or scale_x < 0.1 or scale_x > 5.0:
+            raise ValueError(f"L{idx} 长向缩放比例必须在 10% 到 500% 之间（0.1–5.0）。")
+        if not math.isfinite(scale_y) or scale_y < 0.1 or scale_y > 5.0:
+            raise ValueError(f"L{idx} 宽向缩放比例必须在 10% 到 500% 之间（0.1–5.0）。")
         if not math.isfinite(layer_offset) or layer_offset < 0.0 or layer_offset > 200.0:
             raise ValueError(f"L{idx} 外扩间隙必须在 0 到 200 mm 之间。")
 
-        cache_key = (round(scale_ratio, 6), round(layer_offset, 4))
+        scale_avg = 0.5 * (scale_x + scale_y)
+        cache_key = (round(scale_x, 6), round(scale_y, 6), round(layer_offset, 4))
         fitted = contour_cache.get(cache_key)
         if fitted is None:
             fitted = _compute_layer_contour(
                 base_pts_mm=base_pts,
-                scale_ratio=scale_ratio,
+                scale_x_ratio=scale_x,
+                scale_y_ratio=scale_y,
                 offset_mm=layer_offset,
                 tolerance_mm=tol,
             )
@@ -156,11 +327,14 @@ def generate_layer_plan(
         layers_out.append(
             {
                 "layer_index": idx,
-                "layer_code": f"L{idx}",
+                "layer_code": layer_code,
                 "z_start_mm": z_start_mm,
                 "z_end_mm": z_end_mm,
                 "thickness_mm": round(thickness_mm, 4),
-                "scale_ratio": round(scale_ratio, 4),
+                "scale_ratio": round(scale_avg, 4),
+                "scale_x_ratio": round(scale_x, 4),
+                "scale_y_ratio": round(scale_y, 4),
+                "scale_source": scale_source,
                 "offset_mm": round(layer_offset, 4),
                 "bbox_mm": dict(fitted["bbox_mm"]),
                 "area_mm2": round(area_mm2, 3),
@@ -168,6 +342,7 @@ def generate_layer_plan(
                 "raw_vertex_count": int(len(fitted["polyline_mm"])),
                 "polyline_mm": fitted["polyline_mm"],
                 "bezier_segments_mm": fitted["bezier_segments_mm"],
+                "support_blocks": support_blocks,
             }
         )
 
@@ -183,5 +358,8 @@ def generate_layer_plan(
         "height_excess_mm": height_excess_mm,
         "default_offset_mm": round(default_offset, 4),
         "tolerance_mm": round(tol, 4),
+        "profile_applied": bool(any_auto_profile),
+        "profile_mode": profile_mode,
+        "profile_fallback_reason": profile_fallback_reason,
         "layers": layers_out,
     }

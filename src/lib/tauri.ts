@@ -157,6 +157,7 @@ export interface NestedDxfExportResult {
   output_files: string[];
   total_raw_vertex_count: number;
   total_decimated_vertex_count: number;
+  total_support_block_count?: number;
   max_chord_error_mm: number;
   material_unfinalized: boolean;
 }
@@ -173,6 +174,9 @@ export interface JobSheetPdfResult {
   qr_content: string;
   qr_module_count: number;
   has_sample_photo: boolean;
+  has_orientation_record?: boolean;
+  has_orientation_photo?: boolean;
+  support_block_count?: number;
   equipment_name: string;
   material_name: string;
   material_unfinalized: boolean;
@@ -327,10 +331,101 @@ export interface MaterialInput {
   unit_price_cny_m2: number | null;
 }
 
+export type LayerScaleSource = "auto_profile" | "manual" | "default";
+export type SupportBlockShape = "rect" | "circle" | "polygon";
+export type ThreeViewKind = "top" | "front" | "side";
+export type SideViewKind = "front" | "side";
+export type SideCalibrationReference = "vertical_board" | "steel_ruler";
+
+export interface SupportBlockMm {
+  id: string;
+  label: string;
+  shape: SupportBlockShape;
+  assembly_order: number;
+  center_x_mm: number;
+  center_y_mm: number;
+  width_mm: number;
+  height_mm: number;
+  radius_mm?: number | null;
+  points_mm?: [number, number][] | null;
+  notes?: string;
+}
+
+export interface ProfileWidthSample {
+  height_ratio: number;
+  z_mm: number;
+  width_mm: number;
+  scale_ratio: number;
+  x_left_mm: number;
+  x_right_mm: number;
+  y_img_mm: number;
+}
+
+export interface ProfileLayerScale {
+  layer_index: number;
+  layer_code: string;
+  z_start_mm: number;
+  z_end_mm: number;
+  height_ratio_start: number;
+  height_ratio_end: number;
+  front_width_mm: number | null;
+  side_width_mm: number | null;
+  scale_x_ratio: number;
+  scale_y_ratio: number;
+  scale_ratio: number;
+  scale_source: LayerScaleSource;
+}
+
+export interface HeightProfileResult {
+  success: boolean;
+  fallback_to_manual: boolean;
+  failure_reason: string | null;
+  unit: "mm";
+  mode: "dual_view" | "front_only" | "side_only" | null;
+  artifact_height_mm: number;
+  sheet_thickness_mm: number;
+  layer_count: number;
+  front_height_mm: number | null;
+  front_max_width_mm: number | null;
+  side_height_mm: number | null;
+  side_max_width_mm: number | null;
+  measured_height_mm: number | null;
+  warnings: string[];
+  front_profile_samples: ProfileWidthSample[];
+  side_profile_samples: ProfileWidthSample[];
+  layer_scales: ProfileLayerScale[];
+}
+
+export interface SideViewStateStored {
+  p1_px: [number, number] | null;
+  p2_px: [number, number] | null;
+  calibration_length_mm: number;
+  px_per_mm: number | null;
+  calibration_reference: SideCalibrationReference;
+  threshold_value: number;
+  foreground_mode: ForegroundMode;
+  tolerance_mm: number;
+  contour_result: ContourExtractionResult | null;
+  manual_control_points_mm: [number, number][] | null;
+  edit_nodes_mode: boolean;
+}
+
+export interface StoredThreeViewData {
+  front: SideViewStateStored;
+  side: SideViewStateStored;
+  profile_result: HeightProfileResult | null;
+  profile_error: string | null;
+  use_profile_for_layers: boolean;
+}
+
 export interface LayerOverrideInput {
   layer_index: number;
   scale_ratio: number;
+  scale_x_ratio?: number;
+  scale_y_ratio?: number;
+  scale_source?: LayerScaleSource;
   offset_mm: number;
+  support_blocks?: SupportBlockMm[];
 }
 
 export interface LayerSliceMm {
@@ -340,6 +435,9 @@ export interface LayerSliceMm {
   z_end_mm: number;
   thickness_mm: number;
   scale_ratio: number;
+  scale_x_ratio?: number;
+  scale_y_ratio?: number;
+  scale_source?: LayerScaleSource;
   offset_mm: number;
   bbox_mm: BoundingBoxMm;
   area_mm2: number;
@@ -347,6 +445,7 @@ export interface LayerSliceMm {
   raw_vertex_count: number;
   polyline_mm: [number, number][];
   bezier_segments_mm: BezierSegmentMm[];
+  support_blocks?: SupportBlockMm[];
 }
 
 export interface LayerPlanResult {
@@ -358,6 +457,9 @@ export interface LayerPlanResult {
   height_excess_mm: number;
   default_offset_mm: number;
   tolerance_mm: number;
+  profile_applied?: boolean;
+  profile_mode?: "dual_view" | "front_only" | "side_only" | null;
+  profile_fallback_reason?: string | null;
   layers: LayerSliceMm[];
 }
 
@@ -377,6 +479,8 @@ export interface LayeredDxfLayerSummary {
   cut_layer: string;
   mark_layer: string;
   dim_layer: string;
+  support_layer?: string | null;
+  support_block_count?: number;
   file_path: string;
   z_start_mm: number;
   z_end_mm: number;
@@ -412,6 +516,7 @@ export interface LayeredDxfExportResult {
   chord_tolerance_mm: number;
   total_raw_vertex_count: number;
   total_decimated_vertex_count: number;
+  total_support_block_count?: number;
   max_chord_error_mm: number;
   max_bbox_error_mm: number;
   layers: LayeredDxfLayerSummary[];
@@ -546,6 +651,15 @@ export interface CaptureProject {
   calibration_params_json: string | null;
   layer_design_json: string | null;
   nesting_design_json: string | null;
+  front_photo_path: string | null;
+  front_photo_filename: string | null;
+  front_photo_width_px: number | null;
+  front_photo_height_px: number | null;
+  side_photo_path: string | null;
+  side_photo_filename: string | null;
+  side_photo_width_px: number | null;
+  side_photo_height_px: number | null;
+  three_view_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -576,6 +690,7 @@ export interface SaveCaptureProjectInput {
   calibration_params_json: string | null;
   layer_design_json: string | null;
   nesting_design_json: string | null;
+  three_view_json?: string | null;
 }
 
 export interface ImageInspectResult {
@@ -717,6 +832,83 @@ export async function importCapturePhoto(
       "x-project-id": String(projectId),
       "x-photo-filename": encodeURIComponent(file.name),
     },
+  });
+}
+
+export async function importCaptureViewPhoto(
+  projectId: number,
+  viewKind: SideViewKind,
+  file: File
+): Promise<ImportPhotoResponse> {
+  const bytes = await file.arrayBuffer();
+  return invoke<ImportPhotoResponse>("import_capture_view_photo", bytes, {
+    headers: {
+      "x-project-id": String(projectId),
+      "x-view-kind": viewKind,
+      "x-photo-filename": encodeURIComponent(file.name),
+    },
+  });
+}
+
+export async function readCaptureViewPhotoObjectUrl(
+  projectId: number,
+  viewKind: SideViewKind,
+  filename?: string | null
+): Promise<string> {
+  const buffer = await invoke<ArrayBuffer>("read_capture_view_photo_bytes", {
+    projectId,
+    viewKind,
+  });
+  const lower = (filename ?? "").toLowerCase();
+  const mime =
+    lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "image/jpeg" : "image/png";
+  const blob = new Blob([buffer], { type: mime });
+  return URL.createObjectURL(blob);
+}
+
+export async function clearCaptureViewPhoto(
+  projectId: number,
+  viewKind: SideViewKind
+): Promise<CaptureProject> {
+  return invoke<CaptureProject>("clear_capture_view_photo", {
+    projectId,
+    viewKind,
+  });
+}
+
+export async function extractViewContour(params: {
+  projectId: number;
+  viewKind: SideViewKind;
+  pxPerMm: number;
+  threshold: number;
+  foregroundMode: ForegroundMode;
+  toleranceMm: number;
+  previewMaxDim?: number | null;
+}): Promise<ContourExtractionResult> {
+  return invoke<ContourExtractionResult>("extract_view_contour", {
+    projectId: params.projectId,
+    viewKind: params.viewKind,
+    pxPerMm: params.pxPerMm,
+    threshold: params.threshold,
+    foregroundMode: params.foregroundMode,
+    toleranceMm: params.toleranceMm,
+    previewMaxDim: params.previewMaxDim ?? null,
+  });
+}
+
+export async function extractHeightProfile(params: {
+  artifactHeightMm: number;
+  sheetThicknessMm: number;
+  frontPolylineMm?: [number, number][] | null;
+  sidePolylineMm?: [number, number][] | null;
+  topBboxMm?: BoundingBoxMm | null;
+}): Promise<HeightProfileResult> {
+  return invoke<HeightProfileResult>("extract_height_profile", {
+    artifactHeightMm: params.artifactHeightMm,
+    sheetThicknessMm: params.sheetThicknessMm,
+    frontPolylineMm: params.frontPolylineMm ?? null,
+    sidePolylineMm: params.sidePolylineMm ?? null,
+    topBboxMm: params.topBboxMm ?? null,
   });
 }
 
@@ -1020,6 +1212,9 @@ export async function generateLayerPlan(params: {
   defaultOffsetMm: number;
   toleranceMm: number;
   layerOverrides?: LayerOverrideInput[] | null;
+  profileLayerScales?: ProfileLayerScale[] | null;
+  profileMode?: "dual_view" | "front_only" | "side_only" | null;
+  profileFallbackReason?: string | null;
 }): Promise<LayerPlanResult> {
   return invoke<LayerPlanResult>("generate_layer_plan", {
     basePolylineMm: params.basePolylineMm,
@@ -1028,6 +1223,9 @@ export async function generateLayerPlan(params: {
     defaultOffsetMm: params.defaultOffsetMm,
     toleranceMm: params.toleranceMm,
     layerOverrides: params.layerOverrides ?? null,
+    profileLayerScales: params.profileLayerScales ?? null,
+    profileMode: params.profileMode ?? null,
+    profileFallbackReason: params.profileFallbackReason ?? null,
   });
 }
 
@@ -1119,6 +1317,10 @@ export interface PackagingTask {
   cost_source_batch_id: number | null;
   cost_source_batch_code: string;
   cost_updated_at: string | null;
+  orientation_notes: string;
+  orientation_decided_by: string;
+  orientation_photo_path: string | null;
+  orientation_photo_filename: string | null;
   created_at: string;
   updated_at: string;
   has_photo: boolean;
@@ -1144,6 +1346,8 @@ export interface TaskInput {
   status: TaskStatus;
   assignee: string;
   notes: string;
+  orientation_notes?: string;
+  orientation_decided_by?: string;
   material_id: number | null;
   equipment_id: number | null;
 }
@@ -1271,6 +1475,37 @@ export async function createTaskVersion(
     actor,
     versionNote,
   });
+}
+
+export async function uploadTaskOrientationPhoto(
+  taskId: number,
+  file: File
+): Promise<TaskDetail> {
+  const bytes = await file.arrayBuffer();
+  return invoke<TaskDetail>("upload_task_orientation_photo", bytes, {
+    headers: {
+      "x-task-id": String(taskId),
+      "x-photo-filename": encodeURIComponent(file.name),
+    },
+  });
+}
+
+export async function readTaskOrientationPhotoObjectUrl(
+  taskId: number,
+  filename?: string | null
+): Promise<string> {
+  const buffer = await invoke<ArrayBuffer>("read_task_orientation_photo_bytes", {
+    taskId,
+  });
+  const lower = (filename ?? "").toLowerCase();
+  const mime =
+    lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "image/jpeg" : "image/png";
+  const blob = new Blob([buffer], { type: mime });
+  return URL.createObjectURL(blob);
+}
+
+export async function clearTaskOrientationPhoto(taskId: number): Promise<TaskDetail> {
+  return invoke<TaskDetail>("clear_task_orientation_photo", { taskId });
 }
 
 export async function createTrialFitting(
@@ -1780,6 +2015,7 @@ export interface MultiNestedDxfExportResult {
   sheet_files: MultiNestedDxfSheetFile[];
   total_raw_vertex_count: number;
   total_decimated_vertex_count: number;
+  total_support_block_count?: number;
   max_chord_error_mm: number;
   has_unfinalized_tasks: boolean;
 }

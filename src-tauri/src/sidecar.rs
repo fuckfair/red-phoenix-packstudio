@@ -403,6 +403,27 @@ impl SidecarManager {
         self.call("export_dxf", Some(payload))
     }
 
+    pub fn extract_height_profile(
+        &self,
+        artifact_height_mm: f64,
+        sheet_thickness_mm: f64,
+        front_polyline_mm: Option<&Value>,
+        side_polyline_mm: Option<&Value>,
+        top_bbox_mm: Option<&Value>,
+    ) -> Result<Value, String> {
+        self.call(
+            "extract_height_profile",
+            Some(json!({
+                "artifact_height_mm": artifact_height_mm,
+                "sheet_thickness_mm": sheet_thickness_mm,
+                "front_polyline_mm": front_polyline_mm,
+                "side_polyline_mm": side_polyline_mm,
+                "top_bbox_mm": top_bbox_mm,
+            })),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_layer_plan(
         &self,
         base_polyline_mm: &[[f64; 2]],
@@ -411,6 +432,9 @@ impl SidecarManager {
         default_offset_mm: f64,
         tolerance_mm: f64,
         layer_overrides: Option<&Value>,
+        profile_layer_scales: Option<&Value>,
+        profile_mode: Option<&str>,
+        profile_fallback_reason: Option<&str>,
     ) -> Result<Value, String> {
         self.call(
             "generate_layer_plan",
@@ -421,6 +445,9 @@ impl SidecarManager {
                 "default_offset_mm": default_offset_mm,
                 "tolerance_mm": tolerance_mm,
                 "layer_overrides": layer_overrides,
+                "profile_layer_scales": profile_layer_scales,
+                "profile_mode": profile_mode,
+                "profile_fallback_reason": profile_fallback_reason,
             })),
         )
     }
@@ -617,6 +644,7 @@ impl SidecarManager {
         nesting_result: Option<&Value>,
         box_design: Option<&Value>,
         material_cost: Option<&Value>,
+        orientation_record: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -636,6 +664,7 @@ impl SidecarManager {
             "nesting_result": nesting_result,
             "box_design": box_design,
             "material_cost": material_cost,
+            "orientation_record": orientation_record,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -662,6 +691,7 @@ impl SidecarManager {
         nesting_result: Option<&Value>,
         box_design: Option<&Value>,
         material_cost: Option<&Value>,
+        orientation_record: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -681,6 +711,7 @@ impl SidecarManager {
             "nesting_result": nesting_result,
             "box_design": box_design,
             "material_cost": material_cost,
+            "orientation_record": orientation_record,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -1140,7 +1171,7 @@ mod tests {
             { "layer_index": 3, "scale_ratio": 0.9, "offset_mm": 3.0 },
         ]);
         let layer_plan = manager
-            .generate_layer_plan(&base_pts, 90.0, 30.0, 5.0, 0.5, Some(&layer_overrides))
+            .generate_layer_plan(&base_pts, 90.0, 30.0, 5.0, 0.5, Some(&layer_overrides), None, None, None)
             .expect("generate_layer_plan should succeed");
         assert_eq!(layer_plan["layer_count"].as_u64(), Some(3));
         let layers_arr = layer_plan["layers"].as_array().expect("layers array");
@@ -1252,6 +1283,7 @@ mod tests {
                 Some(&nested),
                 None,
                 None,
+                None,
                 5.0,
                 0.5,
                 Some(0.1),
@@ -1280,6 +1312,7 @@ mod tests {
                 Some(&eq_val),
                 Some(&layer_plan),
                 Some(&nested),
+                None,
                 None,
                 None,
                 5.0,
