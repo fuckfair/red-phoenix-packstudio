@@ -1420,6 +1420,7 @@ export interface WorkspaceSessionState {
     | "tasks"
     | "capture"
     | "batch_nesting"
+    | "crate_loading"
     | "reports"
     | "materials"
     | "equipment"
@@ -2015,6 +2016,434 @@ export async function exportMonthlyCostReportCsv(
 ): Promise<CostReportCsvExportResult> {
   return invoke<CostReportCsvExportResult>("export_monthly_cost_report_csv", {
     month,
+    outputPath,
+  });
+}
+
+// === Slice 10: Outer Crate Specifications & 3D Crate Loading ===
+
+export type OuterCrateType = "wooden_crate" | "flight_case";
+export type OuterCrateStatus = "active" | "draft" | "retired";
+export type LoadingOrientationRule = "any" | "this_way_up" | "no_invert";
+export type LoadingFragilityLevel = "low" | "normal" | "high";
+
+export interface OuterCrateProfile {
+  id: number;
+  name: string;
+  crate_type: OuterCrateType;
+  inner_length_mm: number;
+  inner_width_mm: number;
+  inner_height_mm: number;
+  max_payload_kg: number;
+  tare_weight_kg: number;
+  status: OuterCrateStatus;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OuterCrateInput {
+  name: string;
+  crate_type: OuterCrateType;
+  inner_length_mm: number;
+  inner_width_mm: number;
+  inner_height_mm: number;
+  max_payload_kg: number;
+  tare_weight_kg: number;
+  status: OuterCrateStatus;
+  notes: string;
+}
+
+export interface CrateSelectionInput {
+  crate_id: number | null;
+  name: string;
+  crate_type: OuterCrateType;
+  inner_length_mm: number;
+  inner_width_mm: number;
+  inner_height_mm: number;
+  max_payload_kg: number;
+  tare_weight_kg: number;
+  quantity: number;
+}
+
+export interface LoadingUnitInput {
+  item_uid: string;
+  source_type: "task" | "manual";
+  task_id: number | null;
+  task_code: string;
+  label_name: string;
+  length_mm: number;
+  width_mm: number;
+  height_mm: number;
+  weight_kg: number;
+  weight_source_g: number | null;
+  orientation_rule: LoadingOrientationRule;
+  stackable: boolean;
+  fragility_level: LoadingFragilityLevel;
+}
+
+export interface CrateCogMetrics {
+  cog_x_mm: number;
+  cog_y_mm: number;
+  cog_z_mm: number;
+  crate_center_x_mm: number;
+  crate_center_y_mm: number;
+  crate_center_z_mm: number;
+  offset_x_mm: number;
+  offset_y_mm: number;
+  offset_x_pct: number;
+  offset_y_pct: number;
+  xy_radial_offset_mm: number;
+  xy_offset_pct: number;
+  z_height_ratio_pct: number;
+  balance_rating: "balanced" | "acceptable" | "off_center" | string;
+  balance_label: string;
+}
+
+export interface CrateVerificationReport {
+  passed: boolean;
+  bounds_ok: boolean;
+  no_overlap_ok: boolean;
+  gap_ok: boolean;
+  orientation_ok: boolean;
+  stacking_ok: boolean;
+  heavy_bottom_ok: boolean;
+  weight_ok: boolean;
+  out_of_bounds_count: number;
+  overlap_pair_count: number;
+  gap_violation_count: number;
+  orientation_violation_count: number;
+  non_stackable_violation_count: number;
+  heavy_on_light_violation_count: number;
+  unsupported_count: number;
+  min_clearance_mm: number | null;
+}
+
+export interface CrateFillerMaterialItem {
+  category: string;
+  name: string;
+  thickness_mm?: number | null;
+  sheet_count?: number;
+  sheet_size_mm?: string;
+  area_m2?: number | null;
+  volume_mm3?: number;
+  volume_l: number;
+  volume_m3: number;
+  note?: string;
+}
+
+export interface CrateFillerMaterials {
+  volume_conversion_note: string;
+  crate_inner_volume_mm3?: number;
+  crate_inner_volume_l?: number;
+  total_crate_inner_volume_l?: number;
+  items_volume_mm3?: number;
+  items_volume_l?: number;
+  total_items_volume_l?: number;
+  total_void_volume_mm3: number;
+  total_void_volume_l: number;
+  total_void_volume_m3: number;
+  materials: CrateFillerMaterialItem[];
+}
+
+export interface ProtrudingItemFootprint {
+  item_uid: string;
+  task_code: string;
+  label_name: string;
+  origin_layer_index: number;
+  x_mm: number;
+  y_mm: number;
+  dx_mm: number;
+  dy_mm: number;
+  z_end_mm: number;
+}
+
+export interface CrateLayerSummary {
+  layer_index: number;
+  layer_code: string;
+  z_start_mm: number;
+  z_end_mm: number;
+  layer_height_mm: number;
+  item_count: number;
+  layer_weight_kg: number;
+  layer_cog_x_mm: number;
+  layer_cog_y_mm: number;
+  item_uids: string[];
+  protruding_items: ProtrudingItemFootprint[];
+}
+
+export interface PlacedCrateUnit {
+  seq_no: number;
+  crate_code: string;
+  layer_index: number;
+  layer_code: string;
+  item_uid: string;
+  source_type: "task" | "manual";
+  task_id: number | null;
+  task_code: string;
+  label_name: string;
+  orig_length_mm: number;
+  orig_width_mm: number;
+  orig_height_mm: number;
+  x_mm: number;
+  y_mm: number;
+  z_mm: number;
+  placed_length_mm: number;
+  placed_width_mm: number;
+  placed_height_mm: number;
+  orientation_code: string;
+  orientation_label: string;
+  yaw_deg: number;
+  is_upright: boolean;
+  is_inverted: boolean;
+  orientation_rule: LoadingOrientationRule;
+  orientation_rule_label: string;
+  stackable: boolean;
+  fragility_level: LoadingFragilityLevel;
+  fragility_label: string;
+  weight_kg: number;
+  weight_source_g: number | null;
+  volume_l: number;
+}
+
+export interface SolvedCratePlan {
+  crate_index: number;
+  crate_code: string;
+  crate_id: number | null;
+  name: string;
+  crate_type: OuterCrateType;
+  crate_type_label: string;
+  inner_length_mm: number;
+  inner_width_mm: number;
+  inner_height_mm: number;
+  max_payload_kg: number;
+  tare_weight_kg: number;
+  item_count: number;
+  layer_count: number;
+  total_weight_kg: number;
+  gross_weight_kg: number;
+  payload_utilization_pct: number;
+  volume_utilization_pct: number;
+  center_of_gravity: CrateCogMetrics;
+  verification: CrateVerificationReport;
+  filler_materials: CrateFillerMaterials;
+  layers: CrateLayerSummary[];
+  placements: PlacedCrateUnit[];
+}
+
+export interface UnplacedLoadingUnit {
+  item_uid: string;
+  source_type: "task" | "manual";
+  task_id: number | null;
+  task_code: string;
+  label_name: string;
+  length_mm: number;
+  width_mm: number;
+  height_mm: number;
+  weight_kg: number;
+  weight_source_g: number | null;
+  orientation_rule: LoadingOrientationRule;
+  orientation_rule_label: string;
+  stackable: boolean;
+  fragility_level: LoadingFragilityLevel;
+  fragility_label: string;
+  reason_code: string;
+  reason: string;
+  suggestion: string;
+}
+
+export interface CrateLoadingResult {
+  unit: "mm";
+  weight_unit: "kg";
+  weight_conversion_note: string;
+  safety_disclaimer: string;
+  gap_mm: number;
+  strategy: string;
+  summary: {
+    total_item_count: number;
+    placed_item_count: number;
+    unplaced_item_count: number;
+    all_placed: boolean;
+    available_crate_count: number;
+    used_crate_count: number;
+    total_input_weight_kg: number;
+    total_placed_weight_kg: number;
+    overall_utilization_pct: number;
+    max_cog_xy_offset_pct: number;
+  };
+  verification: {
+    passed: boolean;
+    no_silent_drop_ok: boolean;
+    all_crates_valid: boolean;
+    total_overlap_pairs: number;
+    total_orientation_violations: number;
+    total_stacking_violations: number;
+    total_heavy_bottom_violations: number;
+    all_weights_within_limit: boolean;
+  };
+  recommendations: string[];
+  filler_summary: CrateFillerMaterials;
+  crates: SolvedCratePlan[];
+  unplaced_items: UnplacedLoadingUnit[];
+}
+
+export interface LoadingPlanSummary {
+  id: number;
+  plan_code: string;
+  plan_name: string;
+  shipment_no: string;
+  gap_mm: number;
+  total_item_count: number;
+  placed_item_count: number;
+  unplaced_item_count: number;
+  crate_used_count: number;
+  total_weight_kg: number;
+  overall_utilization_pct: number;
+  all_placed: boolean;
+  notes: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  item_codes: string[];
+}
+
+export interface LoadingPlanItemRecord {
+  id: number;
+  plan_id: number;
+  item_uid: string;
+  source_type: string;
+  task_id: number | null;
+  task_code: string;
+  label_name: string;
+  length_mm: number;
+  width_mm: number;
+  height_mm: number;
+  weight_kg: number;
+  weight_source_g: number | null;
+  orientation_rule: LoadingOrientationRule;
+  stackable: boolean;
+  fragility_level: LoadingFragilityLevel;
+  placed: boolean;
+  assigned_crate_code: string;
+  layer_index: number | null;
+  created_at: string;
+}
+
+export interface LoadingPlanDetail {
+  plan: LoadingPlanSummary;
+  items: LoadingPlanItemRecord[];
+  selected_crates_json: string;
+  items_json: string;
+  result_json: string;
+}
+
+export interface SaveLoadingPlanInput {
+  plan_name: string;
+  shipment_no: string;
+  gap_mm: number;
+  selected_crates_json: string;
+  items_json: string;
+  result_json: string;
+  notes: string;
+  created_by: string;
+}
+
+export interface LoadingWorkOrderPdfResult {
+  file_path: string;
+  unit: "mm";
+  weight_unit: "kg";
+  page_count: number;
+  page_width_mm: number;
+  page_height_mm: number;
+  file_size_bytes: number;
+  plan_code: string;
+  plan_name: string;
+  shipment_no: string;
+  crate_count: number;
+  layer_count: number;
+  checklist_item_count: number;
+  unplaced_item_count: number;
+  verification_passed: boolean;
+  max_overflow_mm: number;
+  embedded_fonts: string[];
+  generated_at: string;
+}
+
+export async function listOuterCrates(): Promise<OuterCrateProfile[]> {
+  return invoke<OuterCrateProfile[]>("list_outer_crates");
+}
+
+export async function createOuterCrate(input: OuterCrateInput): Promise<OuterCrateProfile> {
+  return invoke<OuterCrateProfile>("create_outer_crate", { input });
+}
+
+export async function updateOuterCrate(
+  id: number,
+  input: OuterCrateInput
+): Promise<OuterCrateProfile> {
+  return invoke<OuterCrateProfile>("update_outer_crate", { id, input });
+}
+
+export async function deleteOuterCrate(id: number): Promise<void> {
+  return invoke<void>("delete_outer_crate", { id });
+}
+
+export async function solveCrateLoading(params: {
+  crates: CrateSelectionInput[];
+  items: LoadingUnitInput[];
+  gapMm: number;
+}): Promise<CrateLoadingResult> {
+  return invoke<CrateLoadingResult>("solve_crate_loading", {
+    crates: params.crates,
+    items: params.items,
+    gapMm: params.gapMm,
+  });
+}
+
+export async function saveLoadingPlan(input: SaveLoadingPlanInput): Promise<LoadingPlanDetail> {
+  return invoke<LoadingPlanDetail>("save_loading_plan", { input });
+}
+
+export async function listLoadingPlans(): Promise<LoadingPlanSummary[]> {
+  return invoke<LoadingPlanSummary[]>("list_loading_plans");
+}
+
+export async function getLoadingPlanDetail(planId: number): Promise<LoadingPlanDetail> {
+  return invoke<LoadingPlanDetail>("get_loading_plan_detail", { planId });
+}
+
+export async function deleteLoadingPlan(planId: number): Promise<void> {
+  return invoke<void>("delete_loading_plan", { planId });
+}
+
+export async function pickLoadingPdfPath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_loading_pdf_path", { defaultFilename });
+}
+
+export async function exportLoadingWorkOrderPdf(params: {
+  outputPath: string;
+  planMeta: {
+    plan_code: string;
+    plan_name: string;
+    shipment_no: string;
+    created_by: string;
+    notes: string;
+  };
+  loadingResult: CrateLoadingResult;
+}): Promise<LoadingWorkOrderPdfResult> {
+  return invoke<LoadingWorkOrderPdfResult>("export_loading_work_order_pdf", {
+    outputPath: params.outputPath,
+    planMeta: params.planMeta,
+    loadingResult: params.loadingResult,
+  });
+}
+
+export async function exportSavedLoadingPlanPdf(
+  planId: number,
+  outputPath: string
+): Promise<LoadingWorkOrderPdfResult> {
+  return invoke<LoadingWorkOrderPdfResult>("export_saved_loading_plan_pdf", {
+    planId,
     outputPath,
   });
 }

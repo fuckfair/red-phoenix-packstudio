@@ -4,6 +4,7 @@ import ActionButton from "./components/ActionButton.vue";
 import BatchNestingWorkspace from "./components/BatchNestingWorkspace.vue";
 import CaptureWorkspace from "./components/CaptureWorkspace.vue";
 import CostReportWorkspace from "./components/CostReportWorkspace.vue";
+import CrateLoadingWorkspace from "./components/CrateLoadingWorkspace.vue";
 import EquipmentWorkspace from "./components/EquipmentWorkspace.vue";
 import GlobalFeedbackOverlay from "./components/GlobalFeedbackOverlay.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
@@ -25,6 +26,7 @@ type TabKey =
   | "tasks"
   | "capture"
   | "batch_nesting"
+  | "crate_loading"
   | "reports"
   | "materials"
   | "equipment"
@@ -39,6 +41,7 @@ const tabs: TabItem[] = [
   { key: "tasks", label: "任务" },
   { key: "capture", label: "取型" },
   { key: "batch_nesting", label: "拼板批次" },
+  { key: "crate_loading", label: "外箱装载" },
   { key: "reports", label: "成本报表" },
   { key: "materials", label: "材料库" },
   { key: "equipment", label: "设备库" },
@@ -278,6 +281,12 @@ onMounted(() => {
           :initial-batch-id="activeBatchRecallId"
           @open-task="handleBackToTask"
           @open-reports="handleOpenReports"
+          @db-updated="loadDatabaseStatus"
+        />
+        <CrateLoadingWorkspace
+          v-else-if="activeTab === 'crate_loading'"
+          :key="`crate-${restoreEpoch}`"
+          @open-task="handleBackToTask"
           @db-updated="loadDatabaseStatus"
         />
         <CostReportWorkspace
