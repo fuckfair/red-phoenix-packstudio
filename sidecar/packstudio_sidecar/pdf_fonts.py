@@ -500,55 +500,69 @@ def extract_pdf_embedded_text(pdf_bytes: bytes) -> str:
                 return zlib.decompress(raw_stream.rstrip(b"\r\n"))
         return raw_stream
 
-    # Find Page object (3 0 obj or first /Type /Page)
-    page_body = b""
+    # Collect Page objects in /Pages /Kids order (supports both single-page and multi-page PDFs)
+    page_bodies: list[bytes] = []
+    kids_ids: list[int] = []
     for body in obj_map.values():
-        if b"/Type /Page" in body and b"/Type /Pages" not in body:
-            page_body = body
-            break
-    if not page_body:
+        if b"/Type /Pages" in body:
+            km = re.search(rb"/Kids\s*\[(.*?)\]", body, flags=re.DOTALL)
+            if km:
+                kids_ids = [int(x) for x in re.findall(rb"(\d+)\s+0\s+R", km.group(1))]
+                break
+    if kids_ids:
+        for pid in kids_ids:
+            pbody = obj_map.get(pid, b"")
+            if pbody and b"/Type /Page" in pbody and b"/Type /Pages" not in pbody:
+                page_bodies.append(pbody)
+    if not page_bodies:
+        for oid in sorted(obj_map.keys()):
+            body = obj_map[oid]
+            if b"/Type /Page" in body and b"/Type /Pages" not in body:
+                page_bodies.append(body)
+    if not page_bodies:
         return ""
-
-    # Parse /Font << /F1 5 0 R ... >>
-    font_cmaps: dict[str, dict[int, str]] = {}
-    font_dict_match = re.search(rb"/Font\s*<<(.*?)>>", page_body, flags=re.DOTALL)
-    if font_dict_match:
-        for fm in re.finditer(rb"/(F\d+)\s+(\d+)\s+0\s+R", font_dict_match.group(1)):
-            fname = fm.group(1).decode("ascii")
-            type0_id = int(fm.group(2))
-            type0_body = obj_map.get(type0_id, b"")
-            tu_match = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", type0_body)
-            if not tu_match:
-                continue
-            cmap_bytes = _extract_stream(obj_map.get(int(tu_match.group(1)), b""))
-            cmap_text = cmap_bytes.decode("ascii", errors="ignore")
-            mapping: dict[int, str] = {}
-            for bm in re.finditer(r"<([0-9A-Fa-f]{4})>\s+<([0-9A-Fa-f]+)>", cmap_text):
-                gid = int(bm.group(1), 16)
-                u_bytes = bytes.fromhex(bm.group(2))
-                mapping[gid] = u_bytes.decode("utf-16-be")
-            font_cmaps[fname] = mapping
-
-    # Extract page contents stream
-    contents_match = re.search(rb"/Contents\s+(\d+)\s+0\s+R", page_body)
-    if not contents_match:
-        return ""
-    content_text = _extract_stream(obj_map.get(int(contents_match.group(1)), b"")).decode(
-        "ascii", errors="ignore"
-    )
 
     out_lines: list[str] = []
-    current_font = ""
-    for token in re.finditer(r"/(F\d+)\s+[\d.]+\s+Tf|<([0-9A-Fa-f]+)>\s+Tj", content_text):
-        if token.group(1):
-            current_font = token.group(1)
-        elif token.group(2):
-            hex_str = token.group(2)
-            cmap = font_cmaps.get(current_font, {})
-            chars: list[str] = []
-            for i in range(0, len(hex_str), 4):
-                gid = int(hex_str[i : i + 4], 16)
-                chars.append(cmap.get(gid, ""))
-            out_lines.append("".join(chars))
+    for page_body in page_bodies:
+        # Parse /Font << /F1 5 0 R ... >>
+        font_cmaps: dict[str, dict[int, str]] = {}
+        font_dict_match = re.search(rb"/Font\s*<<(.*?)>>", page_body, flags=re.DOTALL)
+        if font_dict_match:
+            for fm in re.finditer(rb"/(F\d+)\s+(\d+)\s+0\s+R", font_dict_match.group(1)):
+                fname = fm.group(1).decode("ascii")
+                type0_id = int(fm.group(2))
+                type0_body = obj_map.get(type0_id, b"")
+                tu_match = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", type0_body)
+                if not tu_match:
+                    continue
+                cmap_bytes = _extract_stream(obj_map.get(int(tu_match.group(1)), b""))
+                cmap_text = cmap_bytes.decode("ascii", errors="ignore")
+                mapping: dict[int, str] = {}
+                for bm in re.finditer(r"<([0-9A-Fa-f]{4})>\s+<([0-9A-Fa-f]+)>", cmap_text):
+                    gid = int(bm.group(1), 16)
+                    u_bytes = bytes.fromhex(bm.group(2))
+                    mapping[gid] = u_bytes.decode("utf-16-be")
+                font_cmaps[fname] = mapping
+
+        # Extract page contents stream
+        contents_match = re.search(rb"/Contents\s+(\d+)\s+0\s+R", page_body)
+        if not contents_match:
+            continue
+        content_text = _extract_stream(obj_map.get(int(contents_match.group(1)), b"")).decode(
+            "ascii", errors="ignore"
+        )
+
+        current_font = ""
+        for token in re.finditer(r"/(F\d+)\s+[\d.]+\s+Tf|<([0-9A-Fa-f]+)>\s+Tj", content_text):
+            if token.group(1):
+                current_font = token.group(1)
+            elif token.group(2):
+                hex_str = token.group(2)
+                cmap = font_cmaps.get(current_font, {})
+                chars: list[str] = []
+                for i in range(0, len(hex_str), 4):
+                    gid = int(hex_str[i : i + 4], 16)
+                    chars.append(cmap.get(gid, ""))
+                out_lines.append("".join(chars))
     return "\n".join(out_lines)
 

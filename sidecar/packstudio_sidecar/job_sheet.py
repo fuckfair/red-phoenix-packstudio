@@ -23,6 +23,7 @@ from typing import Any, Mapping, Sequence
 import cv2
 import numpy as np
 
+from .box_calc import extract_box_summary_for_display
 from .calibration import (
     _mm_to_pt,
     _normalize_pdf_output_path,
@@ -498,6 +499,7 @@ def generate_job_sheet_pdf(
     equipment: Mapping[str, Any] | None = None,
     layer_plan: Mapping[str, Any] | None = None,
     nesting_result: Mapping[str, Any] | None = None,
+    box_design: Mapping[str, Any] | None = None,
     offset_mm: float = 0.0,
     tolerance_mm: float = 0.5,
     chord_tolerance_mm: float = 0.1,
@@ -525,6 +527,19 @@ def generate_job_sheet_pdf(
         material=material,
         sheet_thickness_mm=sheet_thickness_mm,
     )
+    normalized_box = extract_box_summary_for_display(box_design)
+    has_box_over_limit = bool(normalized_box and normalized_box.get("over_limit"))
+    if normalized_box and normalized_box.get("warnings"):
+        for bw in normalized_box["warnings"]:
+            if isinstance(bw, Mapping) and bw.get("level") == "danger":
+                warnings.append(
+                    {
+                        "code": str(bw.get("code") or "box_warning"),
+                        "level": str(bw.get("level") or "warning"),
+                        "title": str(bw.get("title") or "箱体超档警告"),
+                        "message": str(bw.get("message") or ""),
+                    }
+                )
     has_unfinalized = bool(material and _is_material_unfinalized(str(material.get("status") or "")))
     has_laser_epe = any(w["code"] == "laser_epe_warning" for w in warnings)
 
@@ -610,6 +625,15 @@ def generate_job_sheet_pdf(
         canvas.draw_text_mm("【警告：激光切割 EPE 风险】", badge_x + 22.0, 33.4, 6.4, align="center")
         badge_x += 46.0
 
+    if has_box_over_limit:
+        canvas.set_fill_rgb(0.99, 0.88, 0.88)
+        canvas.set_stroke_rgb(0.82, 0.18, 0.18)
+        canvas.set_line_width_mm(0.22)
+        canvas.fill_stroke_rect_mm(badge_x, 30.8, 46.0, 3.6)
+        canvas.set_fill_rgb(0.75, 0.10, 0.10)
+        canvas.draw_text_mm("【超档警告：>500kg 需专项箱】", badge_x + 23.0, 33.4, 6.3, align="center")
+        badge_x += 48.0
+
     # Vector Task QR Code (top right of header)
     qr_box_size = 20.5
     qr_x = margin_l + content_w - qr_box_size - 3.5
@@ -627,14 +651,14 @@ def generate_job_sheet_pdf(
     )
 
     # -----------------------------------------------------------------------
-    # ROW 1 (y = 37 .. 103 mm): Sample Photo (Left) + Contour & Key Dimensions (Right)
+    # ROW 1 (y = 36.5 .. 97.5 mm): Sample Photo (Left) + Contour & Key Dimensions (Right)
     # -----------------------------------------------------------------------
     col_gap = 4.0
     col_w = (content_w - col_gap) * 0.5  # 93 mm each
     left_x = margin_l
     right_x = margin_l + col_w + col_gap
-    row1_y = 37.5
-    row1_h = 65.5
+    row1_y = 36.5
+    row1_h = 61.0
 
     # Left card: Sample Photo
     canvas.set_stroke_rgb(0.82, 0.85, 0.90)
@@ -701,9 +725,9 @@ def generate_job_sheet_pdf(
     _draw_contour_diagram(
         canvas=canvas,
         x_mm=right_x + 2.5,
-        y_top_mm=row1_y + 7.2,
+        y_top_mm=row1_y + 7.0,
         w_mm=col_w - 5.0,
-        h_mm=36.0,
+        h_mm=33.5,
         base_polyline_mm=base_c.get("polyline_mm"),
         offset_polyline_mm=(off_c or {}).get("polyline_mm"),
         base_bbox=base_bbox,
@@ -711,7 +735,7 @@ def generate_job_sheet_pdf(
     )
 
     # Key dimension grid under contour diagram
-    dim_y0 = row1_y + 46.8
+    dim_y0 = row1_y + 44.2
     orig_w = float((base_bbox or {}).get("width_mm", 0.0))
     orig_h = float((base_bbox or {}).get("height_mm", 0.0))
     out_w = float((off_bbox or base_bbox or {}).get("width_mm", 0.0))
@@ -730,15 +754,15 @@ def generate_job_sheet_pdf(
     ]
     canvas.set_fill_rgb(0.14, 0.18, 0.26)
     for row_i, (col_l_txt, col_r_txt) in enumerate(dim_lines):
-        yy = dim_y0 + row_i * 5.2
+        yy = dim_y0 + row_i * 4.9
         canvas.draw_text_mm(col_l_txt, right_x + 3.0, yy, 6.8, max_width_mm=43.5)
         canvas.draw_text_mm(col_r_txt, right_x + 48.0, yy, 6.8, max_width_mm=43.0)
 
     # -----------------------------------------------------------------------
-    # ROW 2 (y = 105.5 .. 138.0 mm): Clearance & Nesting Params (Left) + Equipment Profile (Right)
+    # ROW 2 (y = 99.5 .. 131.0 mm): Clearance & Nesting Params (Left) + Equipment Profile (Right)
     # -----------------------------------------------------------------------
-    row2_y = 105.5
-    row2_h = 33.5
+    row2_y = 99.5
+    row2_h = 31.5
 
     # Left card: Clearance & Nesting Parameters
     canvas.set_stroke_rgb(0.82, 0.85, 0.90)
@@ -772,7 +796,7 @@ def generate_job_sheet_pdf(
     ]
     canvas.set_fill_rgb(0.14, 0.18, 0.26)
     for r_i, (c1, c2) in enumerate(clearance_rows):
-        yy = row2_y + 11.2 + r_i * 5.4
+        yy = row2_y + 10.6 + r_i * 5.0
         canvas.draw_text_mm(c1, left_x + 3.0, yy, 6.8, max_width_mm=44.0)
         canvas.draw_text_mm(c2, left_x + 48.0, yy, 6.8, max_width_mm=43.0)
 
@@ -804,7 +828,7 @@ def generate_job_sheet_pdf(
     ]
     canvas.set_fill_rgb(0.14, 0.18, 0.26)
     for r_i, (c1, c2) in enumerate(eq_rows):
-        yy = row2_y + 11.2 + r_i * 5.4
+        yy = row2_y + 10.6 + r_i * 5.0
         canvas.draw_text_mm(c1, right_x + 3.0, yy, 6.8, bold_ascii=(r_i == 0), max_width_mm=43.5)
         canvas.draw_text_mm(c2, right_x + 47.5, yy, 6.8, max_width_mm=43.5)
 
@@ -820,13 +844,13 @@ def generate_job_sheet_pdf(
         alert_text = f"提示：{first_warn['title']} — {first_warn['message']}"
         alert_color = (0.76, 0.12, 0.12) if first_warn["level"] == "danger" else (0.68, 0.36, 0.04)
     canvas.set_fill_rgb(*alert_color)
-    canvas.draw_text_mm(alert_text, right_x + 3.0, row2_y + 29.8, 6.3, max_width_mm=col_w - 6.0)
+    canvas.draw_text_mm(alert_text, right_x + 3.0, row2_y + 28.2, 6.3, max_width_mm=col_w - 6.0)
 
     # -----------------------------------------------------------------------
-    # ROW 3 (y = 141.5 .. 170.5 mm): Material BOM Table
+    # ROW 3 (y = 133.0 .. 159.5 mm): Material BOM Table
     # -----------------------------------------------------------------------
-    row3_y = 141.5
-    row3_h = 28.5
+    row3_y = 133.0
+    row3_h = 26.5
     canvas.set_stroke_rgb(0.82, 0.85, 0.90)
     canvas.set_line_width_mm(0.24)
     canvas.stroke_rect_mm(margin_l, row3_y, content_w, row3_h)
@@ -916,10 +940,10 @@ def generate_job_sheet_pdf(
     canvas.draw_text_mm(bom_note, tbl_x, row3_y + row3_h - 2.4, 6.2, max_width_mm=tbl_w)
 
     # -----------------------------------------------------------------------
-    # ROW 4 (y = 172.5 .. 234.0 mm): Layer Schedule Table
+    # ROW 4 (y = 161.5 .. 213.5 mm): Layer Schedule Table
     # -----------------------------------------------------------------------
-    row4_y = 172.5
-    row4_h = 61.5
+    row4_y = 161.5
+    row4_h = 52.0
     layers_list: list[Mapping[str, Any]] = list((layer_plan or {}).get("layers") or [])
     canvas.set_stroke_rgb(0.82, 0.85, 0.90)
     canvas.set_line_width_mm(0.24)
@@ -973,11 +997,11 @@ def generate_job_sheet_pdf(
             align="center",
         )
     else:
-        max_visible_rows = 9
+        max_visible_rows = 8
         truncated = len(layers_list) > max_visible_rows
         display_layers = layers_list[: max_visible_rows - 1] if truncated else layers_list
-        avail_body_h = row4_h - 14.5
-        row_step = min(5.4, avail_body_h / max(1, len(display_layers) + (1 if truncated else 0)))
+        avail_body_h = row4_h - 14.0
+        row_step = min(5.0, avail_body_h / max(1, len(display_layers) + (1 if truncated else 0)))
 
         cur_y = l_tbl_y + 5.2
         for idx_row, lyr in enumerate(display_layers):
@@ -1042,10 +1066,10 @@ def generate_job_sheet_pdf(
             )
 
     # -----------------------------------------------------------------------
-    # ROW 5 (y = 236.5 .. 289.0 mm): Trial-Fit Acceptance Checklist
+    # ROW 5 (y = 215.5 .. 260.0 mm): Trial-Fit Acceptance Checklist
     # -----------------------------------------------------------------------
-    row5_y = 236.5
-    row5_h = 52.5
+    row5_y = 215.5
+    row5_h = 44.5
     canvas.set_stroke_rgb(0.82, 0.85, 0.90)
     canvas.set_line_width_mm(0.24)
     canvas.stroke_rect_mm(margin_l, row5_y, content_w, row5_h)
@@ -1058,46 +1082,171 @@ def generate_job_sheet_pdf(
         "4. 核验器物高度、内衬总厚与缓冲余量，外箱封合稳固无晃动。",
     ]
 
-    ck_y = row5_y + 9.2
+    ck_y = row5_y + 8.6
     for item_text in check_items:
-        # Vector checkbox square (3.2 x 3.2 mm)
+        # Vector checkbox square (3.0 x 3.0 mm)
         canvas.set_fill_rgb(1.0, 1.0, 1.0)
         canvas.set_stroke_rgb(0.20, 0.26, 0.36)
-        canvas.set_line_width_mm(0.30)
-        canvas.fill_stroke_rect_mm(margin_l + 3.5, ck_y - 2.6, 3.2, 3.2)
+        canvas.set_line_width_mm(0.28)
+        canvas.fill_stroke_rect_mm(margin_l + 3.5, ck_y - 2.4, 3.0, 3.0)
 
         canvas.set_fill_rgb(0.12, 0.16, 0.24)
-        canvas.draw_text_mm(item_text, margin_l + 9.0, ck_y + 0.1, 7.0, max_width_mm=content_w - 13.0)
-        ck_y += 6.6
+        canvas.draw_text_mm(item_text, margin_l + 8.6, ck_y + 0.1, 6.7, max_width_mm=content_w - 12.5)
+        ck_y += 5.4
 
     # Acceptance conclusion checkboxes
-    concl_y = ck_y + 1.5
+    concl_y = ck_y + 1.0
     canvas.set_fill_rgb(0.10, 0.14, 0.22)
-    canvas.draw_text_mm("验收结论：", margin_l + 3.5, concl_y + 0.2, 7.2, bold_ascii=True)
+    canvas.draw_text_mm("验收结论：", margin_l + 3.5, concl_y + 0.2, 6.9, bold_ascii=True)
 
     for opt_x, opt_label in (
-        (margin_l + 24.0, "试装合格，准予包装放行"),
-        (margin_l + 76.0, "需微调间隙/返修重切"),
-        (margin_l + 126.0, "材料待定版后复核"),
+        (margin_l + 23.5, "试装合格，准予包装放行"),
+        (margin_l + 75.0, "需微调间隙/返修重切"),
+        (margin_l + 125.0, "材料待定版后复核"),
     ):
         canvas.set_fill_rgb(1.0, 1.0, 1.0)
         canvas.set_stroke_rgb(0.20, 0.26, 0.36)
-        canvas.set_line_width_mm(0.30)
-        canvas.fill_stroke_rect_mm(opt_x, concl_y - 2.6, 3.2, 3.2)
+        canvas.set_line_width_mm(0.28)
+        canvas.fill_stroke_rect_mm(opt_x, concl_y - 2.4, 3.0, 3.0)
         canvas.set_fill_rgb(0.12, 0.16, 0.24)
-        canvas.draw_text_mm(opt_label, opt_x + 4.8, concl_y + 0.1, 7.0)
+        canvas.draw_text_mm(opt_label, opt_x + 4.4, concl_y + 0.1, 6.7)
 
     # Notes & Sign-off bar
     canvas.set_stroke_rgb(0.84, 0.87, 0.92)
     canvas.set_line_width_mm(0.20)
-    canvas.stroke_line_mm(margin_l + 3.0, row5_y + 42.5, margin_l + content_w - 3.0, row5_y + 42.5)
+    canvas.stroke_line_mm(margin_l + 3.0, row5_y + 36.6, margin_l + content_w - 3.0, row5_y + 36.6)
     canvas.set_fill_rgb(0.24, 0.30, 0.40)
     canvas.draw_text_mm(
         "制单：____________      加工操作：____________      试装验收：____________      日期：______年____月____日",
         margin_l + 3.5,
-        row5_y + 48.5,
-        7.0,
+        row5_y + 41.8,
+        6.8,
     )
+
+    # -----------------------------------------------------------------------
+    # ROW 6 (y = 262.0 .. 290.0 mm): Box / Clamshell Calculation (GB/T 23862, mm)
+    # -----------------------------------------------------------------------
+    row6_y = 262.0
+    row6_h = 28.0
+    canvas.set_stroke_rgb(0.82, 0.85, 0.90)
+    canvas.set_line_width_mm(0.24)
+    canvas.stroke_rect_mm(margin_l, row6_y, content_w, row6_h)
+
+    if normalized_box is not None:
+        b_in = normalized_box["inputs"]
+        b_inner = normalized_box["inner_mm"]
+        b_outer = normalized_box["outer_mm"]
+        b_lid = normalized_box.get("lid_split_mm") or {}
+        sel_lbl = str(normalized_box.get("selected_box_label") or normalized_box.get("recommended_box_label") or "囊匣")
+        tier_range = str(normalized_box.get("tier_range_label") or "—")
+        right_tag = (
+            "【超档警告 >500kg】"
+            if has_box_over_limit
+            else f"箱型：{sel_lbl}（{tier_range}）"
+        )
+        _draw_section_header(
+            canvas,
+            "八、箱体 / 囊匣尺寸计算（GB/T 23862 · 单位：mm）",
+            margin_l,
+            row6_y,
+            content_w,
+            right_tag=right_tag,
+        )
+
+        l0 = float(b_in.get("liner_length_mm", 0.0))
+        w0 = float(b_in.get("liner_width_mm", 0.0))
+        h0 = float(b_in.get("liner_height_mm", 0.0))
+        bs = float(b_in.get("side_buffer_mm", 0.0))
+        bv = float(b_in.get("vertical_buffer_mm", bs))
+        wt = float(b_in.get("wall_thickness_mm", 0.0))
+        lid_pct = float(b_in.get("lid_height_pct", float(b_in.get("lid_height_ratio", 0.25)) * 100.0))
+
+        il = float(b_inner.get("length_mm", 0.0))
+        iw = float(b_inner.get("width_mm", 0.0))
+        ih = float(b_inner.get("height_mm", 0.0))
+
+        ol = float(b_outer.get("length_mm", 0.0))
+        ow = float(b_outer.get("width_mm", 0.0))
+        oh = float(b_outer.get("height_mm", 0.0))
+
+        lid_oh = float(b_lid.get("lid_outer_height_mm", round(oh * lid_pct / 100.0, 2)))
+        base_oh = float(b_lid.get("base_outer_height_mm", round(oh - lid_oh, 2)))
+
+        w_kg = normalized_box.get("weight_kg")
+        w_str = f"{float(w_kg):.2f} kg" if w_kg is not None else "未填重量"
+        rec_lbl = str(normalized_box.get("recommended_box_label") or sel_lbl)
+
+        buf_str = f"{bs:.1f} mm（六面）" if abs(bs - bv) < 1e-6 else f"四周 {bs:.1f} / 上下 {bv:.1f} mm"
+        canvas.set_fill_rgb(0.14, 0.18, 0.26)
+        canvas.draw_text_mm(
+            f"内衬外尺寸：{l0:.1f} × {w0:.1f} × {h0:.1f} mm    |    缓冲余量（单侧）：{buf_str}    |    箱壁厚度：{wt:.1f} mm    |    盖高占比：{lid_pct:.1f}%",
+            margin_l + 3.0,
+            row6_y + 10.0,
+            6.5,
+            max_width_mm=content_w - 6.0,
+        )
+        canvas.set_fill_rgb(0.08, 0.14, 0.26)
+        canvas.draw_text_mm(
+            f"箱体内尺寸：{il:.1f} × {iw:.1f} × {ih:.1f} mm    |    包装单元外尺寸：{ol:.1f} × {ow:.1f} × {oh:.1f} mm    |    箱盖 / 箱身外高：{lid_oh:.1f} / {base_oh:.1f} mm",
+            margin_l + 3.0,
+            row6_y + 15.0,
+            6.8,
+            bold_ascii=True,
+            max_width_mm=content_w - 6.0,
+        )
+        canvas.set_fill_rgb(0.24, 0.30, 0.40)
+        canvas.draw_text_mm(
+            f"透明公式：内尺寸 = 内衬 + 2×余量；外尺寸 = 内尺寸 + 2×壁厚    |    任务重量：{w_str} → GB/T 23862 建议：{rec_lbl}（{tier_range}）",
+            margin_l + 3.0,
+            row6_y + 20.0,
+            6.3,
+            max_width_mm=content_w - 6.0,
+        )
+
+        box_warns = normalized_box.get("warnings") or []
+        if box_warns:
+            first_bw = box_warns[0]
+            for item_w in box_warns:
+                if item_w.get("level") == "danger":
+                    first_bw = item_w
+                    break
+            bw_color = (0.76, 0.10, 0.10) if first_bw.get("level") == "danger" else (0.68, 0.36, 0.04)
+            canvas.set_fill_rgb(*bw_color)
+            canvas.draw_text_mm(
+                f"箱型提示：{first_bw.get('title', '')} — {first_bw.get('message', '')}",
+                margin_l + 3.0,
+                row6_y + 25.0,
+                6.2,
+                bold_ascii=(first_bw.get("level") == "danger"),
+                max_width_mm=content_w - 6.0,
+            )
+        else:
+            canvas.set_fill_rgb(0.32, 0.40, 0.50)
+            canvas.draw_text_mm(
+                "包装单元外尺寸已写入任务记录，可供后续外箱装载计算与包装单元标签打印直接使用。",
+                margin_l + 3.0,
+                row6_y + 25.0,
+                6.2,
+                max_width_mm=content_w - 6.0,
+            )
+    else:
+        _draw_section_header(
+            canvas,
+            "八、箱体 / 囊匣尺寸计算（GB/T 23862 · 单位：mm）",
+            margin_l,
+            row6_y,
+            content_w,
+            right_tag="未计算",
+        )
+        canvas.set_fill_rgb(0.46, 0.52, 0.60)
+        canvas.draw_text_mm(
+            "尚未保存箱体/囊匣尺寸计算结果（可在任务详情「箱体 / 囊匣」页签配置缓冲余量、壁厚与盖高占比并写入任务）。",
+            margin_l + content_w * 0.5,
+            row6_y + 17.5,
+            6.8,
+            align="center",
+            max_width_mm=content_w - 8.0,
+        )
 
     pdf_bytes = canvas.to_pdf_bytes()
     out_path.write_bytes(pdf_bytes)
@@ -1114,6 +1263,7 @@ def generate_job_sheet_pdf(
         "qr_content": safe_task,
         "qr_module_count": qr_modules,
         "has_sample_photo": has_embedded_photo,
+        "has_box_design": normalized_box is not None,
         "equipment_name": eq_name,
         "material_name": mat_name,
         "material_unfinalized": has_unfinalized,

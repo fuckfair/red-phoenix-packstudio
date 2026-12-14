@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tasks_db::{
     FinalizeTaskInput, ImportedAuditLogRecord, ImportedTaskPackage, ImportedTrialRecord,
-    PackagingTask, TaskDetail, TaskInput, TrialFittingInput, TrialFittingRecord,
+    PackagingTask, SaveTaskBoxDesignPayload, TaskDetail, TaskInput, TrialFittingInput,
+    TrialFittingRecord,
 };
 use tauri::{Manager, RunEvent};
 use tauri_plugin_dialog::DialogExt;
@@ -771,6 +772,20 @@ fn resolve_optional_photo_for_report(
     (photo_path, project.photo_filename)
 }
 
+fn resolve_optional_box_design_for_report(
+    project_id: Option<i64>,
+    explicit_box_design: Option<Value>,
+    database: &DatabaseState,
+) -> Option<Value> {
+    if explicit_box_design.is_some() {
+        return explicit_box_design;
+    }
+    let pid = project_id?;
+    let task = database.get_task_by_capture_project(pid).ok()??;
+    let raw = task.box_design_json?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn generate_job_sheet_pdf(
@@ -783,6 +798,7 @@ async fn generate_job_sheet_pdf(
     equipment: Option<Value>,
     layer_plan: Option<Value>,
     nesting_result: Option<Value>,
+    box_design: Option<Value>,
     offset_mm: f64,
     tolerance_mm: f64,
     chord_tolerance_mm: Option<f64>,
@@ -795,6 +811,8 @@ async fn generate_job_sheet_pdf(
     let sidecar = sidecar.inner().clone();
     run_blocking(move || {
         let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
+        let resolved_box =
+            resolve_optional_box_design_for_report(project_id, box_design, &database);
         sidecar.generate_job_sheet_pdf(
             &output_path,
             &task_code,
@@ -806,6 +824,7 @@ async fn generate_job_sheet_pdf(
             equipment.as_ref(),
             layer_plan.as_ref(),
             nesting_result.as_ref(),
+            resolved_box.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
@@ -828,6 +847,7 @@ async fn export_outsource_package(
     equipment: Option<Value>,
     layer_plan: Option<Value>,
     nesting_result: Option<Value>,
+    box_design: Option<Value>,
     offset_mm: f64,
     tolerance_mm: f64,
     chord_tolerance_mm: Option<f64>,
@@ -840,6 +860,8 @@ async fn export_outsource_package(
     let sidecar = sidecar.inner().clone();
     run_blocking(move || {
         let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
+        let resolved_box =
+            resolve_optional_box_design_for_report(project_id, box_design, &database);
         sidecar.export_outsource_package(
             &output_path,
             &task_code,
@@ -851,11 +873,348 @@ async fn export_outsource_package(
             equipment.as_ref(),
             layer_plan.as_ref(),
             nesting_result.as_ref(),
+            resolved_box.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
             &calibration_mode,
             px_per_mm,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn calculate_box_dimensions(
+    liner_length_mm: f64,
+    liner_width_mm: f64,
+    liner_height_mm: f64,
+    side_buffer_mm: f64,
+    vertical_buffer_mm: Option<f64>,
+    wall_thickness_mm: f64,
+    lid_height_ratio: f64,
+    weight_g: Option<f64>,
+    selected_box_type: Option<String>,
+    liner_source: Option<String>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    let src = liner_source.unwrap_or_else(|| "manual".to_string());
+    run_blocking(move || {
+        sidecar.calculate_box_dimensions(
+            liner_length_mm,
+            liner_width_mm,
+            liner_height_mm,
+            side_buffer_mm,
+            vertical_buffer_mm,
+            wall_thickness_mm,
+            lid_height_ratio,
+            weight_g,
+            selected_box_type.as_deref(),
+            &src,
+        )
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SaveTaskBoxDesignInput {
+    task_id: i64,
+    liner_length_mm: f64,
+    liner_width_mm: f64,
+    liner_height_mm: f64,
+    side_buffer_mm: f64,
+    vertical_buffer_mm: Option<f64>,
+    wall_thickness_mm: f64,
+    lid_height_ratio: f64,
+    selected_box_type: Option<String>,
+    #[serde(default = "default_liner_source")]
+    liner_source: String,
+    #[serde(default = "default_label_orientation")]
+    label_orientation: String,
+    #[serde(default = "default_label_fragile")]
+    label_fragile: bool,
+    #[serde(default)]
+    actor: String,
+}
+
+fn default_liner_source() -> String {
+    "manual".to_string()
+}
+
+fn default_label_orientation() -> String {
+    "this_way_up".to_string()
+}
+
+fn default_label_fragile() -> bool {
+    true
+}
+
+#[tauri::command]
+async fn save_task_box_design(
+    input: SaveTaskBoxDesignInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<TaskDetail, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_task_detail(input.task_id)?;
+        if detail.task.is_locked {
+            return Err(format!(
+                "任务 {} (v{}) 已定稿锁定，不能修改箱体/囊匣计算参数；如需调整请先新建版本。",
+                detail.task.task_code, detail.task.version_no
+            ));
+        }
+
+        let calc = sidecar.calculate_box_dimensions(
+            input.liner_length_mm,
+            input.liner_width_mm,
+            input.liner_height_mm,
+            input.side_buffer_mm,
+            input.vertical_buffer_mm,
+            input.wall_thickness_mm,
+            input.lid_height_ratio,
+            detail.task.weight_g,
+            input.selected_box_type.as_deref(),
+            &input.liner_source,
+        )?;
+
+        let inner = calc
+            .get("inner_mm")
+            .ok_or_else(|| "箱体计算结果缺少 inner_mm".to_string())?;
+        let outer = calc
+            .get("outer_mm")
+            .ok_or_else(|| "箱体计算结果缺少 outer_mm".to_string())?;
+
+        let unit_inner_length_mm = inner
+            .get("length_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "箱体计算结果缺少 inner_mm.length_mm".to_string())?;
+        let unit_inner_width_mm = inner
+            .get("width_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "箱体计算结果缺少 inner_mm.width_mm".to_string())?;
+        let unit_inner_height_mm = inner
+            .get("height_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "箱体计算结果缺少 inner_mm.height_mm".to_string())?;
+
+        let unit_outer_length_mm = outer
+            .get("length_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "箱体计算结果缺少 outer_mm.length_mm".to_string())?;
+        let unit_outer_width_mm = outer
+            .get("width_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "箱体计算结果缺少 outer_mm.width_mm".to_string())?;
+        let unit_outer_height_mm = outer
+            .get("height_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "箱体计算结果缺少 outer_mm.height_mm".to_string())?;
+
+        let box_type = calc
+            .get("selected_box_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("clamshell_case")
+            .to_string();
+
+        let box_design_json = serde_json::to_string(&calc)
+            .map_err(|err| format!("failed to serialize box design JSON: {err}"))?;
+
+        let payload = SaveTaskBoxDesignPayload {
+            box_design_json,
+            unit_outer_length_mm,
+            unit_outer_width_mm,
+            unit_outer_height_mm,
+            unit_inner_length_mm,
+            unit_inner_width_mm,
+            unit_inner_height_mm,
+            box_type,
+            label_orientation: input.label_orientation,
+            label_fragile: input.label_fragile,
+            actor: input.actor,
+        };
+        database.save_task_box_design(input.task_id, &payload)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pick_label_pdf_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    let safe_name =
+        sanitize_default_filename_with_ext(&default_filename, "pdf", "packstudio_labels.pdf");
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("保存包装单元标签 PDF")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("PDF 文档", &["pdf"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_pdf_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            if !has_pdf_ext {
+                path.set_extension("pdf");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn generate_task_labels_pdf(
+    output_path: String,
+    task_ids: Vec<i64>,
+    layout_mode: String,
+    a4_preset: String,
+    thermal_width_mm: f64,
+    thermal_height_mm: f64,
+    copies_per_task: i64,
+    show_cut_guides: bool,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        if task_ids.is_empty() {
+            return Err("请至少选择一个任务后再导出标签 PDF。".to_string());
+        }
+        let mut items: Vec<Value> = Vec::with_capacity(task_ids.len());
+        for tid in task_ids {
+            let detail = database.get_task_detail(tid)?;
+            let t = &detail.task;
+            let parsed_box: Option<Value> = t
+                .box_design_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let lid_outer_height_mm = parsed_box
+                .as_ref()
+                .and_then(|b| b.get("lid_split_mm"))
+                .and_then(|s| s.get("lid_outer_height_mm"))
+                .and_then(|v| v.as_f64());
+            let base_outer_height_mm = parsed_box
+                .as_ref()
+                .and_then(|b| b.get("lid_split_mm"))
+                .and_then(|s| s.get("base_outer_height_mm"))
+                .and_then(|v| v.as_f64());
+            items.push(json!({
+                "task_id": t.id,
+                "task_code": t.task_code,
+                "artifact_name": t.artifact_name,
+                "artifact_type": t.artifact_type,
+                "version_no": t.version_no,
+                "packaging_level": t.packaging_level,
+                "weight_g": t.weight_g,
+                "length_mm": t.length_mm,
+                "width_mm": t.width_mm,
+                "height_mm": t.height_mm,
+                "unit_outer_length_mm": t.unit_outer_length_mm,
+                "unit_outer_width_mm": t.unit_outer_width_mm,
+                "unit_outer_height_mm": t.unit_outer_height_mm,
+                "box_type": t.box_type,
+                "lid_outer_height_mm": lid_outer_height_mm,
+                "base_outer_height_mm": base_outer_height_mm,
+                "label_orientation": t.label_orientation,
+                "label_fragile": t.label_fragile,
+            }));
+        }
+        let items_val = Value::Array(items);
+        sidecar.generate_labels_pdf(
+            &output_path,
+            &items_val,
+            &layout_mode,
+            &a4_preset,
+            thermal_width_mm,
+            thermal_height_mm,
+            copies_per_task,
+            show_cut_guides,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_task_job_sheet_pdf(
+    task_id: i64,
+    output_path: String,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_task_detail(task_id)?;
+        let (photo_path, photo_filename) =
+            resolve_optional_photo_for_report(Some(detail.project.id), &database);
+        let contour_summary: Option<Value> = detail
+            .project
+            .contour_result_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let layer_plan: Option<Value> = detail
+            .project
+            .layer_design_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("plan").cloned())
+            .filter(|v| !v.is_null());
+        let nesting_result: Option<Value> = detail
+            .project
+            .nesting_design_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("result").cloned())
+            .filter(|v| !v.is_null());
+        let box_design: Option<Value> = detail
+            .task
+            .box_design_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let mat_val = detail
+            .material
+            .as_ref()
+            .and_then(|m| serde_json::to_value(m).ok());
+        let eq_val = detail
+            .equipment
+            .as_ref()
+            .and_then(|e| serde_json::to_value(e).ok());
+
+        sidecar.generate_job_sheet_pdf(
+            &output_path,
+            &detail.task.task_code,
+            &detail.task.artifact_name,
+            photo_path.as_deref(),
+            photo_filename.as_deref(),
+            contour_summary.as_ref(),
+            mat_val.as_ref(),
+            eq_val.as_ref(),
+            layer_plan.as_ref(),
+            nesting_result.as_ref(),
+            box_design.as_ref(),
+            detail.project.offset_mm,
+            detail.project.tolerance_mm,
+            Some(0.1),
+            &detail.project.calibration_mode,
+            detail.project.px_per_mm,
         )
     })
     .await
@@ -1728,6 +2087,30 @@ fn import_rppack_into_database(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            box_design_json: task_obj
+                .get("box_design_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            unit_outer_length_mm: task_obj.get("unit_outer_length_mm").and_then(|v| v.as_f64()),
+            unit_outer_width_mm: task_obj.get("unit_outer_width_mm").and_then(|v| v.as_f64()),
+            unit_outer_height_mm: task_obj.get("unit_outer_height_mm").and_then(|v| v.as_f64()),
+            unit_inner_length_mm: task_obj.get("unit_inner_length_mm").and_then(|v| v.as_f64()),
+            unit_inner_width_mm: task_obj.get("unit_inner_width_mm").and_then(|v| v.as_f64()),
+            unit_inner_height_mm: task_obj.get("unit_inner_height_mm").and_then(|v| v.as_f64()),
+            box_type: task_obj
+                .get("box_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            label_orientation: task_obj
+                .get("label_orientation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("this_way_up")
+                .to_string(),
+            label_fragile: task_obj
+                .get("label_fragile")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
             project_name,
             photo_path: orig_photo_dest,
             photo_filename: design_obj
@@ -2289,8 +2672,13 @@ pub fn run() {
             export_nested_dxf,
             pick_job_sheet_pdf_path,
             pick_outsource_zip_path,
+            pick_label_pdf_path,
             generate_job_sheet_pdf,
             export_outsource_package,
+            export_task_job_sheet_pdf,
+            calculate_box_dimensions,
+            save_task_box_design,
+            generate_task_labels_pdf,
             list_tasks,
             get_task_detail,
             get_task_by_capture_project,

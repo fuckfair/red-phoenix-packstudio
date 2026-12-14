@@ -35,6 +35,16 @@ pub struct PackagingTask {
     pub finalized_material_status: String,
     pub finalize_forced: bool,
     pub finalize_override_reason: String,
+    pub box_design_json: Option<String>,
+    pub unit_outer_length_mm: Option<f64>,
+    pub unit_outer_width_mm: Option<f64>,
+    pub unit_outer_height_mm: Option<f64>,
+    pub unit_inner_length_mm: Option<f64>,
+    pub unit_inner_width_mm: Option<f64>,
+    pub unit_inner_height_mm: Option<f64>,
+    pub box_type: String,
+    pub label_orientation: String,
+    pub label_fragile: bool,
     pub created_at: String,
     pub updated_at: String,
     // Enriched summary fields joined from capture_projects / materials / equipment / trial_fitting_records
@@ -42,10 +52,26 @@ pub struct PackagingTask {
     pub has_contour: bool,
     pub has_layer_plan: bool,
     pub has_nesting: bool,
+    pub has_box_design: bool,
     pub trial_count: i64,
     pub material_name: Option<String>,
     pub material_status: Option<String>,
     pub equipment_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveTaskBoxDesignPayload {
+    pub box_design_json: String,
+    pub unit_outer_length_mm: f64,
+    pub unit_outer_width_mm: f64,
+    pub unit_outer_height_mm: f64,
+    pub unit_inner_length_mm: f64,
+    pub unit_inner_width_mm: f64,
+    pub unit_inner_height_mm: f64,
+    pub box_type: String,
+    pub label_orientation: String,
+    pub label_fragile: bool,
+    pub actor: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -190,6 +216,16 @@ pub struct ImportedTaskPackage {
     pub finalized_material_status: String,
     pub finalize_forced: bool,
     pub finalize_override_reason: String,
+    pub box_design_json: Option<String>,
+    pub unit_outer_length_mm: Option<f64>,
+    pub unit_outer_width_mm: Option<f64>,
+    pub unit_outer_height_mm: Option<f64>,
+    pub unit_inner_length_mm: Option<f64>,
+    pub unit_inner_width_mm: Option<f64>,
+    pub unit_inner_height_mm: Option<f64>,
+    pub box_type: String,
+    pub label_orientation: String,
+    pub label_fragile: bool,
     pub project_name: String,
     pub photo_path: Option<String>,
     pub photo_filename: Option<String>,
@@ -264,12 +300,23 @@ const TASK_SELECT_SQL: &str = "
         t.finalized_material_status,
         t.finalize_forced,
         t.finalize_override_reason,
+        t.box_design_json,
+        t.unit_outer_length_mm,
+        t.unit_outer_width_mm,
+        t.unit_outer_height_mm,
+        t.unit_inner_length_mm,
+        t.unit_inner_width_mm,
+        t.unit_inner_height_mm,
+        t.box_type,
+        t.label_orientation,
+        t.label_fragile,
         t.created_at,
         t.updated_at,
         CASE WHEN cp.photo_path IS NOT NULL AND cp.photo_path != '' THEN 1 ELSE 0 END AS has_photo,
         CASE WHEN cp.contour_result_json IS NOT NULL AND cp.contour_result_json != '' THEN 1 ELSE 0 END AS has_contour,
         CASE WHEN cp.layer_design_json IS NOT NULL AND cp.layer_design_json LIKE '%\"layers\":%' THEN 1 ELSE 0 END AS has_layer_plan,
         CASE WHEN cp.nesting_design_json IS NOT NULL AND cp.nesting_design_json LIKE '%\"sheets\":%' THEN 1 ELSE 0 END AS has_nesting,
+        CASE WHEN t.unit_outer_length_mm IS NOT NULL AND t.unit_outer_width_mm IS NOT NULL AND t.unit_outer_height_mm IS NOT NULL THEN 1 ELSE 0 END AS has_box_design,
         (SELECT COUNT(*) FROM trial_fitting_records tr WHERE tr.task_id = t.id) AS trial_count,
         m.name AS material_name,
         m.status AS material_status,
@@ -308,16 +355,27 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<PackagingTask> {
         finalized_material_status: row.get(23)?,
         finalize_forced: row.get::<_, i64>(24)? != 0,
         finalize_override_reason: row.get(25)?,
-        created_at: row.get(26)?,
-        updated_at: row.get(27)?,
-        has_photo: row.get::<_, i64>(28)? != 0,
-        has_contour: row.get::<_, i64>(29)? != 0,
-        has_layer_plan: row.get::<_, i64>(30)? != 0,
-        has_nesting: row.get::<_, i64>(31)? != 0,
-        trial_count: row.get(32)?,
-        material_name: row.get(33)?,
-        material_status: row.get(34)?,
-        equipment_name: row.get(35)?,
+        box_design_json: row.get(26)?,
+        unit_outer_length_mm: row.get(27)?,
+        unit_outer_width_mm: row.get(28)?,
+        unit_outer_height_mm: row.get(29)?,
+        unit_inner_length_mm: row.get(30)?,
+        unit_inner_width_mm: row.get(31)?,
+        unit_inner_height_mm: row.get(32)?,
+        box_type: row.get(33)?,
+        label_orientation: row.get(34)?,
+        label_fragile: row.get::<_, i64>(35)? != 0,
+        created_at: row.get(36)?,
+        updated_at: row.get(37)?,
+        has_photo: row.get::<_, i64>(38)? != 0,
+        has_contour: row.get::<_, i64>(39)? != 0,
+        has_layer_plan: row.get::<_, i64>(40)? != 0,
+        has_nesting: row.get::<_, i64>(41)? != 0,
+        has_box_design: row.get::<_, i64>(42)? != 0,
+        trial_count: row.get(43)?,
+        material_name: row.get(44)?,
+        material_status: row.get(45)?,
+        equipment_name: row.get(46)?,
     })
 }
 
@@ -1050,6 +1108,126 @@ pub(crate) fn update_task_conn(
     get_task_detail_conn(conn, id)
 }
 
+pub(crate) fn save_task_box_design_conn(
+    conn: &mut Connection,
+    task_id: i64,
+    input: &SaveTaskBoxDesignPayload,
+) -> Result<TaskDetail, String> {
+    let existing = get_task_conn(conn, task_id)?;
+    if existing.is_locked {
+        return Err(format!(
+            "任务 {} (v{}) 已定稿锁定，不能修改箱体/囊匣计算参数；如需调整请先新建版本。",
+            existing.task_code, existing.version_no
+        ));
+    }
+
+    let orientation = match input.label_orientation.trim() {
+        "this_way_up" | "keep_flat" | "no_invert" => input.label_orientation.trim().to_string(),
+        other => {
+            return Err(format!(
+                "不支持的朝向标记：{other}（仅支持 this_way_up/keep_flat/no_invert）"
+            ))
+        }
+    };
+    let box_type = match input.box_type.trim() {
+        "clamshell_case" | "wooden_crate" | "skid_wooden_crate" | "over_limit" => {
+            input.box_type.trim().to_string()
+        }
+        other => {
+            return Err(format!(
+                "不支持的箱型代码：{other}（仅支持 clamshell_case/wooden_crate/skid_wooden_crate/over_limit）"
+            ))
+        }
+    };
+
+    for (val, label) in [
+        (input.unit_outer_length_mm, "包装单元外长 (mm)"),
+        (input.unit_outer_width_mm, "包装单元外宽 (mm)"),
+        (input.unit_outer_height_mm, "包装单元外高 (mm)"),
+        (input.unit_inner_length_mm, "箱体内长 (mm)"),
+        (input.unit_inner_width_mm, "箱体内宽 (mm)"),
+        (input.unit_inner_height_mm, "箱体内高 (mm)"),
+    ] {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(format!("{label}必须为大于 0 的数值"));
+        }
+    }
+
+    let effective_actor = if input.actor.trim().is_empty() {
+        existing.assignee.clone()
+    } else {
+        input.actor.trim().to_string()
+    };
+
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("failed to begin save box design transaction: {err}"))?;
+
+    tx.execute(
+        "UPDATE packaging_tasks
+         SET box_design_json = ?1,
+             unit_outer_length_mm = ?2,
+             unit_outer_width_mm = ?3,
+             unit_outer_height_mm = ?4,
+             unit_inner_length_mm = ?5,
+             unit_inner_width_mm = ?6,
+             unit_inner_height_mm = ?7,
+             box_type = ?8,
+             label_orientation = ?9,
+             label_fragile = ?10,
+             updated_at = datetime('now')
+         WHERE id = ?11",
+        params![
+            input.box_design_json,
+            (input.unit_outer_length_mm * 100.0).round() / 100.0,
+            (input.unit_outer_width_mm * 100.0).round() / 100.0,
+            (input.unit_outer_height_mm * 100.0).round() / 100.0,
+            (input.unit_inner_length_mm * 100.0).round() / 100.0,
+            (input.unit_inner_width_mm * 100.0).round() / 100.0,
+            (input.unit_inner_height_mm * 100.0).round() / 100.0,
+            box_type,
+            orientation,
+            if input.label_fragile { 1i64 } else { 0i64 },
+            task_id,
+        ],
+    )
+    .map_err(|err| format!("failed to save box design for task {task_id}: {err}"))?;
+
+    insert_audit_log_conn(
+        &tx,
+        task_id,
+        "box_design_saved",
+        &effective_actor,
+        "",
+        "",
+        &format!(
+            "保存箱体/囊匣计算：外尺寸 {:.1}×{:.1}×{:.1} mm（内尺寸 {:.1}×{:.1}×{:.1} mm）",
+            input.unit_outer_length_mm,
+            input.unit_outer_width_mm,
+            input.unit_outer_height_mm,
+            input.unit_inner_length_mm,
+            input.unit_inner_width_mm,
+            input.unit_inner_height_mm,
+        ),
+        Some(
+            &json!({
+                "box_type": box_type,
+                "unit_outer_length_mm": (input.unit_outer_length_mm * 100.0).round() / 100.0,
+                "unit_outer_width_mm": (input.unit_outer_width_mm * 100.0).round() / 100.0,
+                "unit_outer_height_mm": (input.unit_outer_height_mm * 100.0).round() / 100.0,
+                "label_orientation": orientation,
+                "label_fragile": input.label_fragile,
+            })
+            .to_string(),
+        ),
+    )?;
+
+    tx.commit()
+        .map_err(|err| format!("failed to commit save box design transaction: {err}"))?;
+
+    get_task_detail_conn(conn, task_id)
+}
+
 pub(crate) fn delete_task_conn(
     conn: &mut Connection,
     id: i64,
@@ -1333,13 +1511,19 @@ pub(crate) fn create_task_version_conn(
              artifact_name, task_code, artifact_type,
              length_mm, width_mm, height_mm, weight_g,
              packaging_level, status, assignee, notes,
-             capture_project_id, material_id, equipment_id, is_locked
+             capture_project_id, material_id, equipment_id, is_locked,
+             box_design_json, unit_outer_length_mm, unit_outer_width_mm, unit_outer_height_mm,
+             unit_inner_length_mm, unit_inner_width_mm, unit_inner_height_mm,
+             box_type, label_orientation, label_fragile
          ) VALUES (
              ?1, ?2, ?3, ?4,
              ?5, ?6, ?7,
              ?8, ?9, ?10, ?11,
              ?12, 'designing', ?13, ?14,
-             ?15, ?16, ?17, 0
+             ?15, ?16, ?17, 0,
+             ?18, ?19, ?20, ?21,
+             ?22, ?23, ?24,
+             ?25, ?26, ?27
          )",
         params![
             new_uid,
@@ -1359,6 +1543,16 @@ pub(crate) fn create_task_version_conn(
             new_project_id,
             source_task.material_id,
             source_task.equipment_id,
+            source_task.box_design_json,
+            source_task.unit_outer_length_mm,
+            source_task.unit_outer_width_mm,
+            source_task.unit_outer_height_mm,
+            source_task.unit_inner_length_mm,
+            source_task.unit_inner_width_mm,
+            source_task.unit_inner_height_mm,
+            source_task.box_type,
+            source_task.label_orientation,
+            if source_task.label_fragile { 1i64 } else { 0i64 },
         ],
     )
     .map_err(|err| format!("failed to insert new task version: {err}"))?;
@@ -1768,6 +1962,11 @@ pub(crate) fn import_task_package_conn(
     };
     let effective_locked = pkg.is_locked || safe_status == "finalized" || safe_status == "packed";
 
+    let safe_orientation = match pkg.label_orientation.as_str() {
+        "this_way_up" | "keep_flat" | "no_invert" => pkg.label_orientation.as_str(),
+        _ => "this_way_up",
+    };
+
     tx.execute(
         "INSERT INTO packaging_tasks (
              task_uid, task_group_uid, version_no, parent_task_id,
@@ -1777,7 +1976,10 @@ pub(crate) fn import_task_package_conn(
              capture_project_id, material_id, equipment_id,
              is_locked, finalized_at, finalized_by,
              finalized_material_name, finalized_material_status,
-             finalize_forced, finalize_override_reason
+             finalize_forced, finalize_override_reason,
+             box_design_json, unit_outer_length_mm, unit_outer_width_mm, unit_outer_height_mm,
+             unit_inner_length_mm, unit_inner_width_mm, unit_inner_height_mm,
+             box_type, label_orientation, label_fragile
          ) VALUES (
              ?1, ?2, ?3, NULL,
              ?4, ?5, ?6,
@@ -1786,7 +1988,10 @@ pub(crate) fn import_task_package_conn(
              ?15, ?16, ?17,
              ?18, ?19, ?20,
              ?21, ?22,
-             ?23, ?24
+             ?23, ?24,
+             ?25, ?26, ?27, ?28,
+             ?29, ?30, ?31,
+             ?32, ?33, ?34
          )",
         params![
             final_uid,
@@ -1813,6 +2018,16 @@ pub(crate) fn import_task_package_conn(
             pkg.finalized_material_status,
             if pkg.finalize_forced { 1i64 } else { 0i64 },
             pkg.finalize_override_reason,
+            pkg.box_design_json,
+            pkg.unit_outer_length_mm,
+            pkg.unit_outer_width_mm,
+            pkg.unit_outer_height_mm,
+            pkg.unit_inner_length_mm,
+            pkg.unit_inner_width_mm,
+            pkg.unit_inner_height_mm,
+            pkg.box_type,
+            safe_orientation,
+            if pkg.label_fragile { 1i64 } else { 0i64 },
         ],
     )
     .map_err(|err| format!("failed to insert imported packaging task: {err}"))?;

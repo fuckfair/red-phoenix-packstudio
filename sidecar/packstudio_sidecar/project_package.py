@@ -155,6 +155,7 @@ def export_rppack(
     nesting_design = _parse_optional_json(design_params.get("nesting_design_json"))
     layer_plan = layer_design.get("plan") if isinstance(layer_design, dict) else None
     nesting_result = nesting_design.get("result") if isinstance(nesting_design, dict) else None
+    box_design = _parse_optional_json(task.get("box_design_json"))
 
     offset_mm = float(design_params.get("offset_mm") or 0.0)
     tolerance_mm = float(design_params.get("tolerance_mm") or 0.5)
@@ -309,6 +310,7 @@ def export_rppack(
             equipment=eq,
             layer_plan=layer_plan if isinstance(layer_plan, dict) else None,
             nesting_result=nesting_result if isinstance(nesting_result, dict) else None,
+            box_design=box_design if isinstance(box_design, dict) else None,
             offset_mm=offset_mm,
             tolerance_mm=tolerance_mm,
             chord_tolerance_mm=float(chord_tolerance_mm),
@@ -342,6 +344,16 @@ def export_rppack(
             "finalized_material_status": str(task.get("finalized_material_status") or ""),
             "finalize_forced": bool(task.get("finalize_forced", False)),
             "finalize_override_reason": str(task.get("finalize_override_reason") or ""),
+            "box_design_json": task.get("box_design_json"),
+            "unit_outer_length_mm": task.get("unit_outer_length_mm"),
+            "unit_outer_width_mm": task.get("unit_outer_width_mm"),
+            "unit_outer_height_mm": task.get("unit_outer_height_mm"),
+            "unit_inner_length_mm": task.get("unit_inner_length_mm"),
+            "unit_inner_width_mm": task.get("unit_inner_width_mm"),
+            "unit_inner_height_mm": task.get("unit_inner_height_mm"),
+            "box_type": str(task.get("box_type") or ""),
+            "label_orientation": str(task.get("label_orientation") or "this_way_up"),
+            "label_fragile": bool(task.get("label_fragile", True)),
             "created_at": str(task.get("created_at") or ""),
             "updated_at": str(task.get("updated_at") or ""),
         }
@@ -434,6 +446,10 @@ def export_rppack(
                 "width_mm": task_payload["width_mm"],
                 "height_mm": task_payload["height_mm"],
                 "weight_g": task_payload["weight_g"],
+                "unit_outer_length_mm": task_payload["unit_outer_length_mm"],
+                "unit_outer_width_mm": task_payload["unit_outer_width_mm"],
+                "unit_outer_height_mm": task_payload["unit_outer_height_mm"],
+                "box_type": task_payload["box_type"],
             },
             "material_summary": (
                 {
