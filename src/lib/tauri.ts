@@ -17,7 +17,7 @@ export interface DatabaseStatus {
 }
 
 export type ForegroundMode = "auto" | "dark" | "light";
-export type CalibrationMode = "auto" | "manual";
+export type CalibrationMode = "auto" | "marker_pads" | "manual";
 export type BoardPreset = "A4" | "A3" | "custom";
 export type MaterialType = "surface" | "cushion" | "barrier" | "case";
 export type MaterialStatus = "active" | "draft" | "retired";
@@ -535,6 +535,13 @@ export interface PhotoQualityIssue {
   message: string;
 }
 
+export interface MarkerGuidance {
+  marker_id: number;
+  corner_label: string;
+  corner_code: string;
+  message: string;
+}
+
 export interface PhotoQualityReport {
   passed: boolean;
   blur: {
@@ -555,24 +562,93 @@ export interface PhotoQualityReport {
     required_count: number;
     detected_ids: number[];
     missing_ids: number[];
+    guidance?: MarkerGuidance[];
   };
+  retake_tips?: string[];
   issues: PhotoQualityIssue[];
 }
 
+export interface MarkerScaleCheck {
+  expected_marker_size_mm: number;
+  observed_marker_size_mm: number;
+  deviation_pct: number;
+  warning: boolean;
+  message: string | null;
+}
+
 export interface StoredCalibrationParams {
-  success: boolean;
-  failure_reason: string | null;
-  aruco_dict: string | null;
-  board_preset: BoardPreset | null;
-  marker_center_dx_mm: number | null;
-  marker_center_dy_mm: number | null;
-  detected_marker_ids: number[];
-  missing_marker_ids: number[];
-  detected_markers: DetectedArucoMarker[];
-  quality: PhotoQualityReport | null;
-  homography_matrix: number[][] | null;
-  reprojection_error_px: number | null;
-  auto_px_per_mm: number | null;
+  success?: boolean;
+  failure_reason?: string | null;
+  calibration_mode?: CalibrationMode | null;
+  calibration_mode_label?: string | null;
+  aruco_dict?: string | null;
+  board_preset?: BoardPreset | null;
+  marker_size_mm?: number | null;
+  preset_id?: number | null;
+  preset_name?: string | null;
+  mat_spec?: string | null;
+  marker_center_dx_mm?: number | null;
+  marker_center_dy_mm?: number | null;
+  detected_marker_ids?: number[];
+  missing_marker_ids?: number[];
+  detected_markers?: DetectedArucoMarker[];
+  quality?: PhotoQualityReport | null;
+  shooting_guidance?: {
+    has_issues?: boolean;
+    missing_markers?: MarkerGuidance[];
+    retake_tips?: string[];
+  } | null;
+  scale_check?: MarkerScaleCheck | null;
+  homography_matrix?: number[][] | null;
+  reprojection_error_px?: number | null;
+  auto_px_per_mm?: number | null;
+  height_comp_enabled?: boolean;
+  shooting_distance_mm?: number | null;
+}
+
+export interface CalibrationPreset {
+  id: number;
+  name: string;
+  mat_spec: string;
+  marker_size_mm: number;
+  marker_center_dx_mm: number;
+  marker_center_dy_mm: number;
+  notes: string;
+  is_builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CalibrationPresetInput {
+  name: string;
+  mat_spec: string;
+  marker_size_mm: number;
+  marker_center_dx_mm: number;
+  marker_center_dy_mm: number;
+  notes: string;
+}
+
+export interface HeightCompensationReport {
+  enabled: boolean;
+  unit: "mm";
+  artifact_height_mm: number;
+  shooting_distance_mm: number;
+  compensation_factor: number;
+  perspective_magnification: number;
+  size_reduction_pct: number;
+  distance_height_ratio: number | null;
+  min_recommended_ratio: number;
+  recommended_min_distance_mm: number;
+  ratio_warning: boolean;
+  warning_message: string | null;
+  base_px_per_mm: number | null;
+  effective_px_per_mm: number | null;
+  raw_bbox_mm: { width_mm: number; height_mm: number } | null;
+  compensated_bbox_mm: { width_mm: number; height_mm: number } | null;
+  delta_width_mm: number | null;
+  delta_height_mm: number | null;
+  formula_expression: string;
+  formula_explanation: string;
 }
 
 export interface AutoCalibrationResult {
@@ -758,7 +834,9 @@ export interface ContourExtractionResult {
   is_manual_edited?: boolean;
   image_width_mm: number;
   image_height_mm: number;
+  base_px_per_mm?: number;
   px_per_mm: number;
+  height_compensation?: HeightCompensationReport | null;
   threshold: number;
   foreground_mode: ForegroundMode;
   resolved_foreground_mode: "dark" | "light";
@@ -968,13 +1046,72 @@ export async function generateCalibrationBoardPdf(
   });
 }
 
+export interface MarkerPadsPdfResult {
+  file_path: string;
+  unit: "mm";
+  file_size_bytes: number;
+  embedded_fonts: string[];
+  marker_size_mm: number;
+  spec_label: string;
+  page_count: number;
+  page_width_mm: number;
+  page_height_mm: number;
+  verification_ruler_mm: number;
+  aruco_dict: string;
+  marker_ids: number[];
+}
+
+export async function generateMarkerPadsPdf(
+  outputPath: string,
+  markerSizeMm: number
+): Promise<MarkerPadsPdfResult> {
+  return invoke<MarkerPadsPdfResult>("generate_marker_pads_pdf", {
+    outputPath,
+    markerSizeMm,
+  });
+}
+
+export async function listCalibrationPresets(): Promise<CalibrationPreset[]> {
+  return invoke<CalibrationPreset[]>("list_calibration_presets");
+}
+
+export async function createCalibrationPreset(
+  input: CalibrationPresetInput
+): Promise<CalibrationPreset> {
+  return invoke<CalibrationPreset>("create_calibration_preset", { input });
+}
+
+export async function updateCalibrationPreset(
+  id: number,
+  input: CalibrationPresetInput
+): Promise<CalibrationPreset> {
+  return invoke<CalibrationPreset>("update_calibration_preset", { id, input });
+}
+
+export async function deleteCalibrationPreset(id: number): Promise<void> {
+  return invoke<void>("delete_calibration_preset", { id });
+}
+
 export async function autoCalibrateCapturePhoto(params: {
   projectId: number;
   boardPreset: BoardPreset;
   markerCenterDxMm: number;
   markerCenterDyMm: number;
+  calibrationMode?: CalibrationMode;
+  markerSizeMm?: number | null;
+  presetName?: string | null;
+  matSpec?: string | null;
 }): Promise<AutoCalibrateResponse> {
-  return invoke<AutoCalibrateResponse>("auto_calibrate_capture_photo", params);
+  return invoke<AutoCalibrateResponse>("auto_calibrate_capture_photo", {
+    projectId: params.projectId,
+    boardPreset: params.boardPreset,
+    markerCenterDxMm: params.markerCenterDxMm,
+    markerCenterDyMm: params.markerCenterDyMm,
+    calibrationMode: params.calibrationMode ?? "auto",
+    markerSizeMm: params.markerSizeMm ?? null,
+    presetName: params.presetName ?? null,
+    matSpec: params.matSpec ?? null,
+  });
 }
 
 export async function extractCaptureContour(params: {
@@ -986,6 +1123,9 @@ export async function extractCaptureContour(params: {
   toleranceMm: number;
   previewMaxDim?: number | null;
   useRectified?: boolean | null;
+  heightCompensationEnabled?: boolean;
+  artifactHeightMm?: number | null;
+  shootingDistanceMm?: number | null;
 }): Promise<ContourExtractionResult> {
   return invoke<ContourExtractionResult>("extract_capture_contour", {
     projectId: params.projectId,
@@ -996,6 +1136,9 @@ export async function extractCaptureContour(params: {
     toleranceMm: params.toleranceMm,
     previewMaxDim: params.previewMaxDim ?? null,
     useRectified: params.useRectified ?? null,
+    heightCompensationEnabled: params.heightCompensationEnabled ?? false,
+    artifactHeightMm: params.artifactHeightMm ?? null,
+    shootingDistanceMm: params.shootingDistanceMm ?? null,
   });
 }
 
@@ -1009,8 +1152,16 @@ export async function refitCaptureManualContour(params: {
   resolvedForegroundMode: "dark" | "light";
   offsetMm: number;
   toleranceMm: number;
+  heightCompensationEnabled?: boolean;
+  artifactHeightMm?: number | null;
+  shootingDistanceMm?: number | null;
 }): Promise<ContourExtractionResult> {
-  return invoke<ContourExtractionResult>("refit_capture_manual_contour", params);
+  return invoke<ContourExtractionResult>("refit_capture_manual_contour", {
+    ...params,
+    heightCompensationEnabled: params.heightCompensationEnabled ?? false,
+    artifactHeightMm: params.artifactHeightMm ?? null,
+    shootingDistanceMm: params.shootingDistanceMm ?? null,
+  });
 }
 
 export async function pickDxfSavePath(defaultFilename: string): Promise<string | null> {

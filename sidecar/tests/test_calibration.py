@@ -19,7 +19,9 @@ from packstudio_sidecar.calibration import (
     QUALITY_MAX_OVEREXPOSED_RATIO,
     QUALITY_MIN_LAPLACIAN_VAR,
     auto_calibrate_aruco,
+    compute_height_compensation,
     generate_calibration_board_pdf,
+    generate_marker_pads_pdf,
     get_calibration_board_presets,
 )
 from packstudio_sidecar.contour import calibrate_scale, process_photo_contour
@@ -298,8 +300,13 @@ class ArucoCalibrationTest(unittest.TestCase):
         self.assertFalse(cal["quality"]["passed"])
         self.assertFalse(cal["quality"]["markers"]["passed"])
         self.assertIn("ID 2", cal["failure_reason"])
+        self.assertIn("右下", cal["failure_reason"])
+        self.assertIn("遮挡", cal["failure_reason"])
         self.assertIn("缺角", cal["failure_reason"])
         self.assertIn("手动", cal["failure_reason"])
+        guidance = cal["quality"]["markers"]["guidance"]
+        self.assertEqual(guidance[0]["marker_id"], 2)
+        self.assertIn("右下标记（ID 2）未检出，检查遮挡/反光", guidance[0]["message"])
         self.assertFalse(rect_path.exists())
 
     def test_quality_check_flags_blur_and_glare(self) -> None:
@@ -386,6 +393,257 @@ class ArucoCalibrationTest(unittest.TestCase):
         self.assertTrue(resp_cal["ok"])
         self.assertTrue(resp_cal["result"]["success"])
         self.assertTrue(rect_path.is_file())
+
+    def test_marker_pads_pdf_embeds_chinese_orientation_and_ruler(self) -> None:
+        for size_mm, pages, page_w, page_h in (
+            (40.0, 1, 210.0, 297.0),
+            (80.0, 2, 297.0, 210.0),
+        ):
+            out_path = self.tmp_path / f"pads_{int(size_mm)}"
+            res = generate_marker_pads_pdf(str(out_path), marker_size_mm=size_mm)
+            pdf_file = Path(res["file_path"])
+            raw = pdf_file.read_bytes()
+            self.assertTrue(raw.startswith(b"%PDF-1.4\n"))
+            self.assertEqual(res["page_count"], pages)
+            self.assertEqual(res["verification_ruler_mm"], 100.0)
+            self.assertEqual(res["marker_ids"], [0, 1, 2, 3])
+            self.assertNotIn(b"/STSong-Light", raw)
+            self.assertIn(b"/FontFile2", raw)
+            self.assertTrue(res["embedded_fonts"])
+            expected_box = f"/MediaBox [0 0 {page_w * MM_TO_PT:.4f} {page_h * MM_TO_PT:.4f}]".encode(
+                "ascii"
+            )
+            self.assertIn(expected_box, raw)
+            text = extract_pdf_embedded_text(raw)
+            self.assertIn("独立", text)
+            self.assertIn("朝上 TOP", text)
+            self.assertIn("编号 ID 2", text)
+            self.assertIn("右下", text)
+            self.assertIn("100%", text)
+            self.assertIn("100 mm", text)
+            self.assertIn(f"{size_mm:.0f} mm", text)
+
+        with self.assertRaises(ValueError):
+            generate_marker_pads_pdf(str(self.tmp_path / "bad_pads.pdf"), marker_size_mm=50)
+
+    def test_standalone_marker_pads_bbox_within_2mm(self) -> None:
+        true_w_mm = 120.0
+        true_h_mm = 80.0
+        dx_mm = 400.0
+        dy_mm = 300.0
+        upright = _render_marker_pad_scene(
+            dx_mm=dx_mm,
+            dy_mm=dy_mm,
+            marker_size_mm=40.0,
+            px_per_mm=6.0,
+            sample_w_mm=true_w_mm,
+            sample_h_mm=true_h_mm,
+        )
+        h_u, w_u = upright.shape[:2]
+        src = np.float32([[0, 0], [w_u - 1, 0], [w_u - 1, h_u - 1], [0, h_u - 1]])
+        dst = np.float32(
+            [
+                [w_u * 0.06, h_u * 0.04],
+                [w_u * 0.94, h_u * 0.02],
+                [w_u * 0.97, h_u * 0.96],
+                [w_u * 0.03, h_u * 0.93],
+            ]
+        )
+        homography = cv2.getPerspectiveTransform(src, dst)
+        tilted = cv2.warpPerspective(
+            upright, homography, (w_u, h_u), borderValue=(232, 232, 232)
+        )
+        photo_path = self.tmp_path / "pads_tilted.png"
+        rect_path = self.tmp_path / "pads_rectified.png"
+        cv2.imwrite(str(photo_path), tilted)
+
+        cal = auto_calibrate_aruco(
+            image_path=str(photo_path),
+            output_image_path=str(rect_path),
+            marker_center_dx_mm=dx_mm,
+            marker_center_dy_mm=dy_mm,
+            calibration_mode="marker_pads",
+            marker_size_mm=40.0,
+            preset_name="小型器物垫 · 400×300 档",
+            mat_spec="500×400 mm 哑光灰背景垫",
+        )
+        self.assertTrue(cal["success"], cal.get("failure_reason"))
+        self.assertEqual(cal["calibration_mode"], "marker_pads")
+        self.assertEqual(cal["calibration_mode_label"], "独立标记板")
+        self.assertEqual(cal["preset_name"], "小型器物垫 · 400×300 档")
+        self.assertLess(cal["reprojection_error_px"], 0.05)
+
+        contour = process_photo_contour(
+            image_path=str(rect_path),
+            px_per_mm=cal["px_per_mm"],
+            threshold=130,
+            foreground_mode="dark",
+            offset_mm=0.0,
+            tolerance_mm=0.5,
+        )
+        bbox = contour["base_contour"]["bbox_mm"]
+        self.assertLessEqual(abs(bbox["width_mm"] - true_w_mm), 2.0)
+        self.assertLessEqual(abs(bbox["height_mm"] - true_h_mm), 2.0)
+
+    def test_occluded_marker_pad_names_the_missing_corner(self) -> None:
+        img = _render_marker_pad_scene(occlude_id=2)
+        photo_path = self.tmp_path / "pads_occluded.png"
+        cv2.imwrite(str(photo_path), img)
+        cal = auto_calibrate_aruco(
+            image_path=str(photo_path),
+            output_image_path=str(self.tmp_path / "pads_occluded_rect.png"),
+            marker_center_dx_mm=400.0,
+            marker_center_dy_mm=300.0,
+            calibration_mode="marker_pads",
+            marker_size_mm=40.0,
+        )
+        self.assertFalse(cal["success"])
+        self.assertEqual(cal["missing_marker_ids"], [2])
+        self.assertIn("右下标记（ID 2）未检出，检查遮挡/反光", cal["failure_reason"])
+        self.assertTrue(any("重拍" in tip or "遮挡" in tip for tip in cal["quality"]["retake_tips"]))
+
+    def test_height_compensation_corrects_300mm_sample_within_2_percent(self) -> None:
+        apparent_w = 120.0
+        apparent_h = 96.0
+        true_w = 100.0
+        true_h = 80.0
+        px_per_mm = 8.0
+        artifact_h = 300.0
+        distance = 1800.0
+        img = _render_dark_rectangle(apparent_w, apparent_h, px_per_mm)
+        photo_path = self.tmp_path / "tall_top.png"
+        cv2.imwrite(str(photo_path), img)
+
+        raw = process_photo_contour(
+            image_path=str(photo_path),
+            px_per_mm=px_per_mm,
+            threshold=128,
+            foreground_mode="dark",
+            height_compensation_enabled=False,
+            artifact_height_mm=artifact_h,
+            shooting_distance_mm=distance,
+        )
+        raw_bbox = raw["base_contour"]["bbox_mm"]
+        self.assertLessEqual(abs(raw_bbox["width_mm"] - apparent_w), 1.0)
+        self.assertIsNone(raw["height_compensation"])
+
+        corrected = process_photo_contour(
+            image_path=str(photo_path),
+            px_per_mm=px_per_mm,
+            threshold=128,
+            foreground_mode="dark",
+            height_compensation_enabled=True,
+            artifact_height_mm=artifact_h,
+            shooting_distance_mm=distance,
+        )
+        report = corrected["height_compensation"]
+        self.assertTrue(report["enabled"])
+        self.assertFalse(report["ratio_warning"])
+        self.assertAlmostEqual(report["compensation_factor"], (distance - artifact_h) / distance, places=4)
+        self.assertIn("(1800.0 - 300.0) / 1800.0", report["formula_expression"])
+        self.assertIn("(D - H) / D", report["formula_explanation"])
+        bbox = corrected["base_contour"]["bbox_mm"]
+        self.assertLessEqual(abs(bbox["width_mm"] - true_w) / true_w, 0.02)
+        self.assertLessEqual(abs(bbox["height_mm"] - true_h) / true_h, 0.02)
+        self.assertAlmostEqual(report["compensated_bbox_mm"]["width_mm"], bbox["width_mm"], places=3)
+        self.assertGreater(report["raw_bbox_mm"]["width_mm"], bbox["width_mm"])
+
+        near = compute_height_compensation(artifact_h, 1200.0, enabled=True)
+        self.assertTrue(near["ratio_warning"])
+        self.assertIn("5 倍", near["warning_message"])
+        self.assertAlmostEqual(near["compensation_factor"], 900.0 / 1200.0, places=4)
+
+        resp, should_exit = handle_request(
+            {
+                "id": 210,
+                "method": "compute_height_compensation",
+                "params": {
+                    "artifact_height_mm": artifact_h,
+                    "shooting_distance_mm": distance,
+                    "enabled": True,
+                    "base_px_per_mm": px_per_mm,
+                    "raw_width_mm": apparent_w,
+                    "raw_height_mm": apparent_h,
+                },
+            }
+        )
+        self.assertFalse(should_exit)
+        self.assertTrue(resp["ok"])
+        self.assertAlmostEqual(resp["result"]["compensated_bbox_mm"]["width_mm"], true_w, places=2)
+        self.assertAlmostEqual(resp["result"]["compensated_bbox_mm"]["height_mm"], true_h, places=2)
+
+
+def _render_marker_pad_scene(
+    *,
+    dx_mm: float = 400.0,
+    dy_mm: float = 300.0,
+    marker_size_mm: float = 40.0,
+    px_per_mm: float = 6.0,
+    sample_w_mm: float = 120.0,
+    sample_h_mm: float = 80.0,
+    margin_mm: float = 70.0,
+    paper_gray: int = 232,
+    occlude_id: int | None = None,
+) -> np.ndarray:
+    """Top-down scene with four standalone ArUco pads outside a known dark sample."""
+    canvas_w_mm = dx_mm + marker_size_mm + margin_mm * 2.0
+    canvas_h_mm = dy_mm + marker_size_mm + margin_mm * 2.0
+    w_px = int(round(canvas_w_mm * px_per_mm))
+    h_px = int(round(canvas_h_mm * px_per_mm))
+    img = np.full((h_px, w_px, 3), paper_gray, dtype=np.uint8)
+    dictionary = cv2.aruco.getPredefinedDictionary(ARUCO_DICT_ID)
+    marker_px = int(round(marker_size_mm * px_per_mm))
+    left = (margin_mm + marker_size_mm * 0.5) * px_per_mm
+    top = (margin_mm + marker_size_mm * 0.5) * px_per_mm
+    centers = {
+        0: (left, top),
+        1: (left + dx_mm * px_per_mm, top),
+        2: (left + dx_mm * px_per_mm, top + dy_mm * px_per_mm),
+        3: (left, top + dy_mm * px_per_mm),
+    }
+    for mid, (cx, cy) in centers.items():
+        x0 = int(round(cx - marker_px * 0.5))
+        y0 = int(round(cy - marker_px * 0.5))
+        marker_gray = cv2.aruco.generateImageMarker(dictionary, mid, marker_px)
+        marker_bgr = cv2.cvtColor(marker_gray, cv2.COLOR_GRAY2BGR)
+        marker_bgr[marker_gray >= 128] = (paper_gray, paper_gray, paper_gray)
+        marker_bgr[marker_gray < 128] = (18, 18, 18)
+        img[y0 : y0 + marker_px, x0 : x0 + marker_px] = marker_bgr
+        if occlude_id == mid:
+            pad = int(round(marker_px * 0.7))
+            cv2.rectangle(
+                img,
+                (int(cx - pad), int(cy - pad)),
+                (int(cx + pad), int(cy + pad)),
+                (paper_gray, paper_gray, paper_gray),
+                thickness=-1,
+            )
+
+    cx = left + dx_mm * px_per_mm * 0.5
+    cy = top + dy_mm * px_per_mm * 0.5
+    hw = sample_w_mm * px_per_mm * 0.5
+    hh = sample_h_mm * px_per_mm * 0.5
+    cv2.rectangle(
+        img,
+        (int(round(cx - hw)), int(round(cy - hh))),
+        (int(round(cx + hw)) - 1, int(round(cy + hh)) - 1),
+        (36, 40, 44),
+        thickness=-1,
+    )
+    return img
+
+
+def _render_dark_rectangle(width_mm: float, height_mm: float, px_per_mm: float) -> np.ndarray:
+    margin_mm = 40.0
+    w_px = int(round((width_mm + margin_mm * 2.0) * px_per_mm))
+    h_px = int(round((height_mm + margin_mm * 2.0) * px_per_mm))
+    img = np.full((h_px, w_px, 3), 236, dtype=np.uint8)
+    x0 = int(round(margin_mm * px_per_mm))
+    y0 = int(round(margin_mm * px_per_mm))
+    x1 = int(round((margin_mm + width_mm) * px_per_mm)) - 1
+    y1 = int(round((margin_mm + height_mm) * px_per_mm)) - 1
+    cv2.rectangle(img, (x0, y0), (x1, y1), (32, 32, 32), thickness=-1)
+    return img
 
 
 if __name__ == "__main__":

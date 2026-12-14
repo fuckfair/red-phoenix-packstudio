@@ -19,7 +19,9 @@ from .box_calc import calculate_box_dimensions
 from .crate_loading import DEFAULT_GAP_MM, solve_crate_loading
 from .calibration import (
     auto_calibrate_aruco,
+    compute_height_compensation,
     generate_calibration_board_pdf,
+    generate_marker_pads_pdf,
     get_calibration_board_presets,
 )
 from .contour import (
@@ -136,6 +138,8 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             params = _require_params(request)
             raw_preview = params.get("preview_max_dim")
             preview_max_dim = int(raw_preview) if raw_preview is not None else None
+            raw_ah = params.get("artifact_height_mm")
+            raw_sd = params.get("shooting_distance_mm")
             result = process_photo_contour(
                 image_path=str(params["image_path"]),
                 px_per_mm=float(params["px_per_mm"]),
@@ -144,11 +148,16 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
                 preview_max_dim=preview_max_dim,
+                height_compensation_enabled=bool(params.get("height_compensation_enabled", False)),
+                artifact_height_mm=float(raw_ah) if raw_ah is not None else None,
+                shooting_distance_mm=float(raw_sd) if raw_sd is not None else None,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
         if method == "refit_manual_contour":
             params = _require_params(request)
+            raw_ah = params.get("artifact_height_mm")
+            raw_sd = params.get("shooting_distance_mm")
             result = refit_manual_contour(
                 control_points_mm=params["control_points_mm"],
                 px_per_mm=float(params["px_per_mm"]),
@@ -159,6 +168,9 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 resolved_foreground_mode=str(params.get("resolved_foreground_mode", "dark")),
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
+                height_compensation_enabled=bool(params.get("height_compensation_enabled", False)),
+                artifact_height_mm=float(raw_ah) if raw_ah is not None else None,
+                shooting_distance_mm=float(raw_sd) if raw_sd is not None else None,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
@@ -255,14 +267,44 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
+        if method == "generate_marker_pads_pdf":
+            params = _require_params(request)
+            result = generate_marker_pads_pdf(
+                output_path=str(params["output_path"]),
+                marker_size_mm=float(params.get("marker_size_mm", 40.0)),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "compute_height_compensation":
+            params = _require_params(request)
+            raw_base_px = params.get("base_px_per_mm")
+            raw_w = params.get("raw_width_mm")
+            raw_h = params.get("raw_height_mm")
+            result = compute_height_compensation(
+                artifact_height_mm=float(params["artifact_height_mm"]),
+                shooting_distance_mm=float(params["shooting_distance_mm"]),
+                enabled=bool(params.get("enabled", True)),
+                base_px_per_mm=float(raw_base_px) if raw_base_px is not None else None,
+                raw_width_mm=float(raw_w) if raw_w is not None else None,
+                raw_height_mm=float(raw_h) if raw_h is not None else None,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
         if method == "auto_calibrate_aruco":
             params = _require_params(request)
+            raw_ms = params.get("marker_size_mm")
+            raw_pn = params.get("preset_name")
+            raw_mat = params.get("mat_spec")
             result = auto_calibrate_aruco(
                 image_path=str(params["image_path"]),
                 output_image_path=str(params["output_image_path"]),
                 marker_center_dx_mm=float(params.get("marker_center_dx_mm", 240.0)),
                 marker_center_dy_mm=float(params.get("marker_center_dy_mm", 150.0)),
                 board_preset=str(params.get("board_preset", "A4")),
+                calibration_mode=str(params.get("calibration_mode", "auto")),
+                marker_size_mm=float(raw_ms) if raw_ms is not None else None,
+                preset_name=str(raw_pn) if raw_pn is not None else None,
+                mat_spec=str(raw_mat) if raw_mat is not None else None,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

@@ -14,8 +14,8 @@ use batches_db::{
     NestingBatchSummary, SaveNestingBatchInput,
 };
 use db::{
-    CaptureProject, DatabaseState, DatabaseStatus, EquipmentInput, EquipmentProfile,
-    MaterialInput, MaterialProfile, SaveCaptureProjectInput,
+    CalibrationPreset, CalibrationPresetInput, CaptureProject, DatabaseState, DatabaseStatus,
+    EquipmentInput, EquipmentProfile, MaterialInput, MaterialProfile, SaveCaptureProjectInput,
 };
 use loading_db::{
     LoadingPlanDetail, LoadingPlanSummary, OuterCrateInput, OuterCrateProfile, SaveLoadingPlanInput,
@@ -229,13 +229,20 @@ async fn import_capture_photo(
     .await
 }
 
+fn uses_rectified_calibration(mode: &str) -> bool {
+    mode == "auto" || mode == "marker_pads"
+}
+
 fn resolve_active_photo_path(
     project: &CaptureProject,
     use_rectified: Option<bool>,
 ) -> Result<String, String> {
     let want_rectified = match use_rectified {
         Some(flag) => flag,
-        None => project.calibration_mode == "auto" && project.rectified_photo_path.is_some(),
+        None => {
+            uses_rectified_calibration(&project.calibration_mode)
+                && project.rectified_photo_path.is_some()
+        }
     };
     if want_rectified {
         project
@@ -556,11 +563,16 @@ async fn generate_calibration_board_pdf(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn auto_calibrate_capture_photo(
     project_id: i64,
     board_preset: String,
     marker_center_dx_mm: f64,
     marker_center_dy_mm: f64,
+    calibration_mode: Option<String>,
+    marker_size_mm: Option<f64>,
+    preset_name: Option<String>,
+    mat_spec: Option<String>,
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
     paths: tauri::State<'_, AppPaths>,
@@ -587,12 +599,22 @@ async fn auto_calibrate_capture_photo(
             .join(format!("project_{project_id}_{epoch_ms}_rectified.png"));
         let rect_dest_str = rect_dest.display().to_string();
 
+        let norm_mode = if calibration_mode.as_deref() == Some("marker_pads") {
+            "marker_pads"
+        } else {
+            "auto"
+        };
+
         let calibration = sidecar.auto_calibrate_aruco(
             &orig_photo_path,
             &rect_dest_str,
             marker_center_dx_mm,
             marker_center_dy_mm,
             &board_preset,
+            norm_mode,
+            marker_size_mm,
+            preset_name.as_deref(),
+            mat_spec.as_deref(),
         )?;
 
         let success = calibration
@@ -603,14 +625,21 @@ async fn auto_calibrate_capture_photo(
         let params_snapshot = serde_json::json!({
             "success": success,
             "failure_reason": calibration.get("failure_reason").cloned().unwrap_or(Value::Null),
+            "calibration_mode": calibration.get("calibration_mode").cloned().unwrap_or(Value::Null),
+            "calibration_mode_label": calibration.get("calibration_mode_label").cloned().unwrap_or(Value::Null),
             "aruco_dict": calibration.get("aruco_dict").cloned().unwrap_or(Value::Null),
             "board_preset": calibration.get("board_preset").cloned().unwrap_or(Value::Null),
+            "marker_size_mm": calibration.get("marker_size_mm").cloned().unwrap_or(Value::Null),
+            "preset_name": calibration.get("preset_name").cloned().unwrap_or(Value::Null),
+            "mat_spec": calibration.get("mat_spec").cloned().unwrap_or(Value::Null),
             "marker_center_dx_mm": calibration.get("marker_center_dx_mm").cloned().unwrap_or(Value::Null),
             "marker_center_dy_mm": calibration.get("marker_center_dy_mm").cloned().unwrap_or(Value::Null),
             "detected_marker_ids": calibration.get("detected_marker_ids").cloned().unwrap_or(Value::Null),
             "missing_marker_ids": calibration.get("missing_marker_ids").cloned().unwrap_or(Value::Null),
             "detected_markers": calibration.get("detected_markers").cloned().unwrap_or(Value::Null),
             "quality": calibration.get("quality").cloned().unwrap_or(Value::Null),
+            "shooting_guidance": calibration.get("shooting_guidance").cloned().unwrap_or(Value::Null),
+            "scale_check": calibration.get("scale_check").cloned().unwrap_or(Value::Null),
             "homography_matrix": calibration.get("homography_matrix").cloned().unwrap_or(Value::Null),
             "reprojection_error_px": calibration.get("reprojection_error_px").cloned().unwrap_or(Value::Null),
             "auto_px_per_mm": calibration.get("px_per_mm").cloned().unwrap_or(Value::Null),
@@ -629,6 +658,7 @@ async fn auto_calibrate_capture_photo(
 
             let saved = database.update_capture_project_auto_calibration(
                 project_id,
+                norm_mode,
                 &board_preset,
                 marker_center_dx_mm,
                 marker_center_dy_mm,
@@ -651,6 +681,7 @@ async fn auto_calibrate_capture_photo(
             let _ = fs::remove_file(&rect_dest);
             let saved = database.update_capture_project_auto_calibration(
                 project_id,
+                norm_mode,
                 &board_preset,
                 marker_center_dx_mm,
                 marker_center_dy_mm,
@@ -668,12 +699,102 @@ async fn auto_calibrate_capture_photo(
             saved
         };
 
+        let mode_label = calibration
+            .get("calibration_mode_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if norm_mode == "marker_pads" {
+                "独立标记板"
+            } else {
+                "整板标定"
+            });
+        let failure = calibration
+            .get("failure_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("标记未齐或拍摄质量不合格");
+        let reason = if success {
+            let px = calibration
+                .get("px_per_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            format!(
+                "标定成功（{mode_label}）：中心距 {marker_center_dx_mm:.1}×{marker_center_dy_mm:.1} mm，{px:.4} px/mm"
+            )
+        } else {
+            format!("标定失败（{mode_label}）：{failure}")
+        };
+        let audit_details = json!({
+            "calibration_mode": norm_mode,
+            "calibration_mode_label": mode_label,
+            "board_preset": board_preset,
+            "marker_size_mm": calibration.get("marker_size_mm").cloned().unwrap_or(Value::Null),
+            "preset_name": calibration.get("preset_name").cloned().unwrap_or(Value::Null),
+            "mat_spec": calibration.get("mat_spec").cloned().unwrap_or(Value::Null),
+            "marker_center_dx_mm": marker_center_dx_mm,
+            "marker_center_dy_mm": marker_center_dy_mm,
+            "px_per_mm": calibration.get("px_per_mm").cloned().unwrap_or(Value::Null),
+            "success": success,
+            "failure_reason": calibration.get("failure_reason").cloned().unwrap_or(Value::Null),
+            "missing_marker_ids": calibration.get("missing_marker_ids").cloned().unwrap_or(Value::Null),
+            "detected_marker_ids": calibration.get("detected_marker_ids").cloned().unwrap_or(Value::Null),
+        });
+        let audit_json = serde_json::to_string(&audit_details)
+            .map_err(|err| format!("failed to serialize calibration audit: {err}"))?;
+        database.record_project_calibration_audit(
+            project_id,
+            "calibration_recorded",
+            "",
+            &reason,
+            Some(&audit_json),
+        )?;
+
         Ok(AutoCalibrateResponse {
             project: updated,
             calibration,
         })
     })
     .await
+}
+
+#[tauri::command]
+async fn generate_marker_pads_pdf(
+    output_path: String,
+    marker_size_mm: f64,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || sidecar.generate_marker_pads_pdf(&output_path, marker_size_mm)).await
+}
+
+#[tauri::command]
+fn list_calibration_presets(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<CalibrationPreset>, String> {
+    database.list_calibration_presets()
+}
+
+#[tauri::command]
+fn create_calibration_preset(
+    input: CalibrationPresetInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<CalibrationPreset, String> {
+    database.create_calibration_preset(&input)
+}
+
+#[tauri::command]
+fn update_calibration_preset(
+    id: i64,
+    input: CalibrationPresetInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<CalibrationPreset, String> {
+    database.update_calibration_preset(id, &input)
+}
+
+#[tauri::command]
+fn delete_calibration_preset(
+    id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    database.delete_calibration_preset(id)
 }
 
 #[tauri::command]
@@ -687,6 +808,9 @@ async fn extract_capture_contour(
     tolerance_mm: f64,
     preview_max_dim: Option<i64>,
     use_rectified: Option<bool>,
+    height_compensation_enabled: Option<bool>,
+    artifact_height_mm: Option<f64>,
+    shooting_distance_mm: Option<f64>,
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
@@ -695,15 +819,30 @@ async fn extract_capture_contour(
     run_blocking(move || {
         let project = database.get_capture_project(project_id)?;
         let photo_path = resolve_active_photo_path(&project, use_rectified)?;
-        sidecar.extract_contour(
-            &photo_path,
-            px_per_mm,
-            threshold,
-            &foreground_mode,
-            offset_mm,
-            tolerance_mm,
-            preview_max_dim,
-        )
+        if height_compensation_enabled.unwrap_or(false) {
+            sidecar.extract_contour_with_compensation(
+                &photo_path,
+                px_per_mm,
+                threshold,
+                &foreground_mode,
+                offset_mm,
+                tolerance_mm,
+                preview_max_dim,
+                true,
+                artifact_height_mm,
+                shooting_distance_mm,
+            )
+        } else {
+            sidecar.extract_contour(
+                &photo_path,
+                px_per_mm,
+                threshold,
+                &foreground_mode,
+                offset_mm,
+                tolerance_mm,
+                preview_max_dim,
+            )
+        }
     })
     .await
 }
@@ -720,21 +859,41 @@ async fn refit_capture_manual_contour(
     resolved_foreground_mode: String,
     offset_mm: f64,
     tolerance_mm: f64,
+    height_compensation_enabled: Option<bool>,
+    artifact_height_mm: Option<f64>,
+    shooting_distance_mm: Option<f64>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     let sidecar = sidecar.inner().clone();
     run_blocking(move || {
-        sidecar.refit_manual_contour(
-            &control_points_mm,
-            px_per_mm,
-            image_width_px,
-            image_height_px,
-            threshold,
-            &foreground_mode,
-            &resolved_foreground_mode,
-            offset_mm,
-            tolerance_mm,
-        )
+        if height_compensation_enabled.unwrap_or(false) {
+            sidecar.refit_manual_contour_with_compensation(
+                &control_points_mm,
+                px_per_mm,
+                image_width_px,
+                image_height_px,
+                threshold,
+                &foreground_mode,
+                &resolved_foreground_mode,
+                offset_mm,
+                tolerance_mm,
+                true,
+                artifact_height_mm,
+                shooting_distance_mm,
+            )
+        } else {
+            sidecar.refit_manual_contour(
+                &control_points_mm,
+                px_per_mm,
+                image_width_px,
+                image_height_px,
+                threshold,
+                &foreground_mode,
+                &resolved_foreground_mode,
+                offset_mm,
+                tolerance_mm,
+            )
+        }
     })
     .await
 }
@@ -979,7 +1138,8 @@ fn resolve_optional_photo_for_report(
     let Ok(project) = database.get_capture_project(pid) else {
         return (None, None);
     };
-    let photo_path = if project.calibration_mode == "auto" && project.rectified_photo_path.is_some()
+    let photo_path = if uses_rectified_calibration(&project.calibration_mode)
+        && project.rectified_photo_path.is_some()
     {
         project.rectified_photo_path.or(project.photo_path)
     } else {
@@ -3663,6 +3823,11 @@ pub fn run() {
             get_calibration_board_presets,
             pick_calibration_board_pdf_path,
             generate_calibration_board_pdf,
+            generate_marker_pads_pdf,
+            list_calibration_presets,
+            create_calibration_preset,
+            update_calibration_preset,
+            delete_calibration_preset,
             auto_calibrate_capture_photo,
             extract_capture_contour,
             extract_view_contour,

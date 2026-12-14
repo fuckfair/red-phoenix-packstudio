@@ -628,7 +628,12 @@ def generate_job_sheet_pdf(
 
     # Task meta line
     canvas.set_fill_rgb(0.10, 0.14, 0.22)
-    cal_str = "ArUco 自动标定" if calibration_mode == "auto" else "手动两点标定"
+    if calibration_mode == "marker_pads":
+        cal_str = "ArUco 独立标记板"
+    elif calibration_mode == "auto":
+        cal_str = "ArUco 整板标定"
+    else:
+        cal_str = "手动两点标定"
     px_str = f"{float(px_per_mm):.3f} px/mm" if px_per_mm is not None else "—"
     canvas.draw_text_mm(
         f"任务编号：{safe_task}    |    项目名称：{safe_project}",

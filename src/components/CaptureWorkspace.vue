@@ -7,8 +7,10 @@ import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   autoCalibrateCapturePhoto,
   calibrateCaptureScale,
+  createCalibrationPreset,
   createCaptureProject,
   createTaskVersion,
+  deleteCalibrationPreset,
   deleteCaptureProject,
   exportCaptureDxf,
   exportLayeredDxf,
@@ -19,10 +21,12 @@ import {
   extractHeightProfile,
   generateCalibrationBoardPdf,
   generateJobSheetPdf,
+  generateMarkerPadsPdf,
   generateLayerPlan,
   getTaskByCaptureProject,
   importCapturePhoto,
   inspectCapturePhoto,
+  listCalibrationPresets,
   listCaptureProjects,
   listEquipment,
   listMaterials,
@@ -36,10 +40,13 @@ import {
   readCapturePhotoObjectUrl,
   refitCaptureManualContour,
   saveCaptureProject,
+  updateCalibrationPreset,
   type BezierSegmentMm,
   type BoardPreset,
   type CalibrationBoardPdfResult,
   type CalibrationMode,
+  type CalibrationPreset,
+  type CalibrationPresetInput,
   type CaptureProject,
   type ContourExtractionResult,
   type DxfExportResult,
@@ -57,6 +64,7 @@ import {
   type LayerScaleSource,
   type LayerSliceMm,
   type LayeredDxfExportResult,
+  type MarkerPadsPdfResult,
   type MaterialProfile,
   type MaterialStatus,
   type MaterialType,
@@ -125,6 +133,13 @@ const NESTING_PART_COLORS = [
   { fill: "rgba(217, 119, 6, 0.16)", stroke: "#d97706" },
   { fill: "rgba(220, 38, 38, 0.16)", stroke: "#dc2626" },
   { fill: "rgba(8, 145, 178, 0.16)", stroke: "#0891b2" },
+];
+
+const SHOOTING_DISTANCE_PRESETS: { code: string; label: string; distanceMm: number }[] = [
+  { code: "1000", label: "低架 1000", distanceMm: 1000 },
+  { code: "1500", label: "三脚架 1500", distanceMm: 1500 },
+  { code: "1800", label: "高拍 1800", distanceMm: 1800 },
+  { code: "2400", label: "大件 2400", distanceMm: 2400 },
 ];
 
 const BOARD_PRESET_SPECS: Record<"A4" | "A3", { dxMm: number; dyMm: number }> = {
@@ -211,11 +226,31 @@ const markerCenterDxMm = ref<number>(240);
 const markerCenterDyMm = ref<number>(150);
 const calibrationParams = ref<StoredCalibrationParams | null>(null);
 const autoCalibratingBusy = ref<boolean>(false);
+const markerPadSizeMm = ref<40 | 80>(40);
+const calibrationPresets = ref<CalibrationPreset[]>([]);
+const selectedPresetId = ref<number | null>(null);
+const presetEditorOpen = ref<boolean>(false);
+const presetDraft = ref<CalibrationPresetInput & { id: number | null }>({
+  id: null,
+  name: "",
+  mat_spec: "",
+  marker_size_mm: 40,
+  marker_center_dx_mm: 400,
+  marker_center_dy_mm: 300,
+  notes: "",
+});
+const presetBusy = ref<boolean>(false);
+const presetError = ref<string | null>(null);
+const heightCompEnabled = ref<boolean>(false);
+const shootingDistanceMm = ref<number>(1500);
 
 // Printable ArUco calibration board PDF export state
 const generatingBoardPdf = ref<boolean>(false);
 const boardPdfError = ref<string | null>(null);
 const lastBoardPdfResult = ref<CalibrationBoardPdfResult | null>(null);
+const generatingPadsPdf = ref<boolean>(false);
+const padsPdfError = ref<string | null>(null);
+const lastPadsPdfResult = ref<MarkerPadsPdfResult | null>(null);
 
 // Manual calibration state (pixel endpoints + actual length in mm -> px_per_mm from Python sidecar)
 const calibratingMode = ref<boolean>(false);
@@ -390,9 +425,13 @@ let lastPreviewKey: string | null = null;
 let lastFullResKey: string | null = null;
 let lastManualKey: string | null = null;
 
+const isArucoMode = computed<boolean>(
+  () => calibrationMode.value === "auto" || calibrationMode.value === "marker_pads"
+);
+
 const isUsingRectifiedPhoto = computed<boolean>(
   () =>
-    calibrationMode.value === "auto" &&
+    isArucoMode.value &&
     rectifiedPhotoPath.value !== null &&
     rectifiedWidthPx.value > 0 &&
     rectifiedHeightPx.value > 0
@@ -423,24 +462,90 @@ const qualityIssues = computed<PhotoQualityIssue[]>(() => qualityReport.value?.i
 const hasQualityWarning = computed<boolean>(() => qualityIssues.value.length > 0);
 
 const autoCalibrationFailed = computed<boolean>(
-  () =>
-    calibrationMode.value === "auto" &&
-    calibrationParams.value !== null &&
-    !calibrationParams.value.success
+  () => isArucoMode.value && calibrationParams.value?.success === false
 );
 
 const detectedMarkersOverlay = computed(() => {
-  if (calibrationMode.value !== "auto" || isUsingRectifiedPhoto.value) return [];
+  if (!isArucoMode.value || isUsingRectifiedPhoto.value) return [];
   return calibrationParams.value?.detected_markers ?? [];
 });
 
-const calibrationMethodLabel = computed<string>(() =>
-  calibrationMode.value === "auto" ? "ArUco 自动标定（透视校正）" : "手动两点标定"
+const markerGuidance = computed(() => {
+  const fromQuality = calibrationParams.value?.quality?.markers?.guidance ?? [];
+  if (fromQuality.length > 0) return fromQuality;
+  return calibrationParams.value?.shooting_guidance?.missing_markers ?? [];
+});
+
+const retakeTips = computed(() => {
+  const fromQuality = calibrationParams.value?.quality?.retake_tips ?? [];
+  if (fromQuality.length > 0) return fromQuality;
+  return calibrationParams.value?.shooting_guidance?.retake_tips ?? [];
+});
+
+const nonMarkerQualityIssues = computed(() =>
+  qualityIssues.value.filter((issue) => issue.code !== "missing_markers")
 );
 
-const calibrationMethodShort = computed<string>(() =>
-  calibrationMode.value === "auto" ? "ArUco 自动标定" : "手动两点标定"
+const selectedCalibrationPreset = computed(
+  () => calibrationPresets.value.find((preset) => preset.id === selectedPresetId.value) ?? null
 );
+
+const calibrationMethodLabel = computed<string>(() => {
+  if (calibrationMode.value === "marker_pads") return "独立标记板标定（透视校正）";
+  if (calibrationMode.value === "auto") return "整板标定（透视校正）";
+  return "手动两点标定";
+});
+
+const calibrationMethodShort = computed<string>(() => {
+  if (calibrationMode.value === "marker_pads") return "独立标记板";
+  if (calibrationMode.value === "auto") return "整板标定";
+  return "手动两点";
+});
+
+const heightCompPreview = computed(() => {
+  const h = Number(artifactHeightMm.value);
+  const d = Number(shootingDistanceMm.value);
+  if (!Number.isFinite(h) || h < 0 || !Number.isFinite(d) || d <= 0) return null;
+  if (!heightCompEnabled.value || h <= 1e-9) {
+    return {
+      enabled: false,
+      invalid: false,
+      warning: false,
+      factor: 1,
+      expression: "k = (D - H) / D = 1.0000（未启用高度补偿）",
+      explanation: "未启用高度补偿，轮廓按标定面（z = 0 mm）比例直接换算。",
+      warningMessage: null as string | null,
+    };
+  }
+  if (d <= h) {
+    return {
+      enabled: true,
+      invalid: true,
+      warning: true,
+      factor: null as number | null,
+      expression: "拍摄距离必须大于器物高度",
+      explanation:
+        "按针孔透视成像关系：标定面位于 z = 0，器物顶部高 H mm 距镜头 (D - H) mm，在标定面上被放大 D/(D - H) 倍；因此修正后真实尺寸 = 标定面投影尺寸 × (D - H) / D。",
+      warningMessage: `拍摄距离（${d.toFixed(1)} mm）必须大于器物高度（${h.toFixed(1)} mm）。`,
+    };
+  }
+  const factor = (d - h) / d;
+  const ratio = d / h;
+  const warning = ratio < 5;
+  const reduction = (1 - factor) * 100;
+  return {
+    enabled: true,
+    invalid: factor <= 0.05,
+    warning,
+    factor,
+    expression: `k = (D - H) / D = (${d.toFixed(1)} - ${h.toFixed(1)}) / ${d.toFixed(1)} = ${factor.toFixed(4)}（放大倍率 ${(d / (d - h)).toFixed(4)}×，修正缩减 -${reduction.toFixed(2)}%）`,
+    explanation:
+      "按针孔透视成像关系：标定面位于 z = 0，器物顶部高 H mm 距镜头 (D - H) mm，在标定面上被放大 D/(D - H) 倍；因此修正后真实尺寸 = 标定面投影尺寸 × (D - H) / D。",
+    warningMessage: warning
+      ? `拍摄距离不足 5 倍器物高度：当前 ${d.toFixed(1)} mm / ${h.toFixed(1)} mm = ${ratio.toFixed(2)}×（建议 ≥ ${(5 * h).toFixed(0)} mm）。`
+      : null,
+  };
+});
 
 const mmPerPx = computed<number | null>(() => {
   if (!isCalibrated.value || pxPerMm.value === null) return null;
@@ -1107,6 +1212,26 @@ function normalizedToleranceMm(): number {
   return Number.isFinite(val) && val >= 0.05 ? val : 0.5;
 }
 
+function normalizedShootingDistanceMm(): number {
+  const val = Number(shootingDistanceMm.value);
+  return Number.isFinite(val) && val > 0 ? val : 1500;
+}
+
+function heightCompensationArgs(): {
+  heightCompensationEnabled: boolean;
+  artifactHeightMm: number | null;
+  shootingDistanceMm: number | null;
+} {
+  const enabled = heightCompEnabled.value;
+  const h = Number(artifactHeightMm.value);
+  const d = normalizedShootingDistanceMm();
+  return {
+    heightCompensationEnabled: enabled,
+    artifactHeightMm: Number.isFinite(h) ? h : null,
+    shootingDistanceMm: Number.isFinite(d) ? d : null,
+  };
+}
+
 function buildAutoParamKey(): string {
   return JSON.stringify({
     projectId: activeProjectId.value,
@@ -1118,6 +1243,7 @@ function buildAutoParamKey(): string {
     foregroundMode: foregroundMode.value,
     offsetMm: normalizedOffsetMm(),
     toleranceMm: normalizedToleranceMm(),
+    ...heightCompensationArgs(),
   });
 }
 
@@ -1128,6 +1254,7 @@ function buildManualParamKey(nodes: [number, number][]): string {
     nodes,
     offsetMm: normalizedOffsetMm(),
     toleranceMm: normalizedToleranceMm(),
+    ...heightCompensationArgs(),
   });
 }
 
@@ -1657,9 +1784,7 @@ async function persistProjectNow(): Promise<void> {
       board_preset: boardPreset.value,
       marker_center_dx_mm: normalizedMarkerDxMm(),
       marker_center_dy_mm: normalizedMarkerDyMm(),
-      calibration_params_json: calibrationParams.value
-        ? JSON.stringify(calibrationParams.value)
-        : null,
+      calibration_params_json: buildCalibrationParamsForSave(),
       layer_design_json: serializeLayerDesign(),
       nesting_design_json: serializeNestingDesign(),
       three_view_json: serializeThreeViewData(),
@@ -2509,6 +2634,46 @@ function normalizedMarkerDyMm(): number {
   return Number.isFinite(val) && val > 0 ? val : 150;
 }
 
+function buildCalibrationParamsForSave(): string | null {
+  const base = calibrationParams.value ? { ...calibrationParams.value } : {};
+  const preset = selectedCalibrationPreset.value;
+  const merged: StoredCalibrationParams = {
+    ...base,
+    calibration_mode: calibrationMode.value,
+    marker_size_mm: markerPadSizeMm.value,
+    preset_id: selectedPresetId.value,
+    preset_name: preset?.name ?? base.preset_name ?? null,
+    mat_spec: preset?.mat_spec ?? base.mat_spec ?? null,
+    height_comp_enabled: heightCompEnabled.value,
+    shooting_distance_mm: normalizedShootingDistanceMm(),
+  };
+  return JSON.stringify(merged);
+}
+
+function restoreFieldCalibrationUi(contour: ContourExtractionResult | null): void {
+  const params = calibrationParams.value;
+  const report = contour?.height_compensation ?? null;
+  if (params?.marker_size_mm === 80 || params?.marker_size_mm === 40) {
+    markerPadSizeMm.value = params.marker_size_mm;
+  }
+  if (typeof params?.preset_id === "number") {
+    selectedPresetId.value = params.preset_id;
+  } else {
+    selectedPresetId.value = null;
+  }
+  if (typeof params?.height_comp_enabled === "boolean") {
+    heightCompEnabled.value = params.height_comp_enabled;
+  } else {
+    heightCompEnabled.value = Boolean(report?.enabled);
+  }
+  const savedDistance = params?.shooting_distance_mm ?? report?.shooting_distance_mm;
+  if (typeof savedDistance === "number" && Number.isFinite(savedDistance) && savedDistance > 0) {
+    shootingDistanceMm.value = savedDistance;
+  } else {
+    shootingDistanceMm.value = 1500;
+  }
+}
+
 function parseCalibrationParams(raw: string | null): StoredCalibrationParams | null {
   if (!raw) return null;
   try {
@@ -2584,7 +2749,10 @@ async function runAutoCalibrationAndExtract(): Promise<void> {
     await runAsyncTask(
       {
         key: "capture:auto-calibrate",
-        label: "正在识别 ArUco 标定板并透视校正…",
+        label:
+          calibrationMode.value === "marker_pads"
+            ? "正在识别四块独立标记板并透视校正…"
+            : "正在识别整板 ArUco 标记并透视校正…",
         initialProgress: 25,
         errorTitle: "自动标定与透视校正失败",
         onError: (msg) => {
@@ -2592,15 +2760,27 @@ async function runAutoCalibrationAndExtract(): Promise<void> {
         },
       },
       async (ctx) => {
+        const preset = selectedCalibrationPreset.value;
         const { project, calibration } = await autoCalibrateCapturePhoto({
           projectId: activeProjectId.value!,
-          boardPreset: boardPreset.value,
+          boardPreset: calibrationMode.value === "marker_pads" ? "custom" : boardPreset.value,
           markerCenterDxMm: dxMm,
           markerCenterDyMm: dyMm,
+          calibrationMode: calibrationMode.value === "marker_pads" ? "marker_pads" : "auto",
+          markerSizeMm: calibrationMode.value === "marker_pads" ? markerPadSizeMm.value : null,
+          presetName:
+            calibrationMode.value === "marker_pads"
+              ? preset?.name ?? calibrationParams.value?.preset_name ?? null
+              : null,
+          matSpec:
+            calibrationMode.value === "marker_pads"
+              ? preset?.mat_spec ?? calibrationParams.value?.mat_spec ?? null
+              : null,
         });
         ctx.setProgress(65, "正在加载校正图像并提取轮廓…");
         upsertProjectInList(project);
-        calibrationMode.value = "auto";
+        calibrationMode.value =
+          project.calibration_mode === "marker_pads" ? "marker_pads" : "auto";
         boardPreset.value = project.board_preset;
         markerCenterDxMm.value = project.marker_center_dx_mm;
         markerCenterDyMm.value = project.marker_center_dy_mm;
@@ -2664,7 +2844,7 @@ async function switchCalibrationMode(nextMode: CalibrationMode): Promise<void> {
     return;
   }
 
-  // Switch to ArUco auto-calibration mode
+  // Switch to whole-board or standalone marker-pad ArUco calibration.
   calibratingMode.value = false;
   if (activeProjectId.value !== null && origPhotoWidthPx.value > 0) {
     await runAutoCalibrationAndExtract();
@@ -2691,7 +2871,17 @@ function onMarkerSpacingInput(): void {
   if (hydrating) return;
   const dx = Number(markerCenterDxMm.value);
   const dy = Number(markerCenterDyMm.value);
-  if (Math.abs(dx - 240) < 1e-6 && Math.abs(dy - 150) < 1e-6) {
+  if (calibrationMode.value === "marker_pads") {
+    const size = markerPadSizeMm.value;
+    const match = calibrationPresets.value.find(
+      (preset) =>
+        Math.abs(preset.marker_center_dx_mm - dx) < 0.05 &&
+        Math.abs(preset.marker_center_dy_mm - dy) < 0.05 &&
+        Math.abs(preset.marker_size_mm - size) < 0.05
+    );
+    selectedPresetId.value = match ? match.id : null;
+    boardPreset.value = "custom";
+  } else if (Math.abs(dx - 240) < 1e-6 && Math.abs(dy - 150) < 1e-6) {
     boardPreset.value = "A4";
   } else if (Math.abs(dx - 340) < 1e-6 && Math.abs(dy - 220) < 1e-6) {
     boardPreset.value = "A3";
@@ -2707,7 +2897,7 @@ function onMarkerSpacingCommit(): void {
   const dx = Number(markerCenterDxMm.value);
   const dy = Number(markerCenterDyMm.value);
   if (
-    calibrationMode.value === "auto" &&
+    isArucoMode.value &&
     origPhotoWidthPx.value > 0 &&
     Number.isFinite(dx) &&
     dx > 0 &&
@@ -2824,6 +3014,7 @@ async function runContourExtraction(options: {
         },
       },
       async () => {
+        const comp = heightCompensationArgs();
         const res = await extractCaptureContour({
           projectId: activeProjectId.value!,
           pxPerMm: scale,
@@ -2833,6 +3024,7 @@ async function runContourExtraction(options: {
           toleranceMm: normalizedToleranceMm(),
           previewMaxDim: options.preview ? PREVIEW_MAX_DIM_PX : null,
           useRectified: isUsingRectifiedPhoto.value,
+          ...comp,
         });
 
         if (mySeq !== computeSeq) return;
@@ -2900,6 +3092,7 @@ async function runManualContourRefit(saveImmediately = false): Promise<void> {
           contourResult.value?.resolved_foreground_mode ??
           (foregroundMode.value === "light" ? "light" : "dark");
 
+        const comp = heightCompensationArgs();
         const res = await refitCaptureManualContour({
           controlPointsMm: nodes,
           pxPerMm: scale,
@@ -2910,6 +3103,7 @@ async function runManualContourRefit(saveImmediately = false): Promise<void> {
           resolvedForegroundMode: resolvedMode,
           offsetMm: normalizedOffsetMm(),
           toleranceMm: normalizedToleranceMm(),
+          ...comp,
         });
 
         if (mySeq !== computeSeq) return;
@@ -3549,6 +3743,8 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     activeSheetIndex.value = 1;
   }
 
+  restoreFieldCalibrationUi(contourResult.value);
+
   calibratingMode.value =
     calibrationMode.value === "manual" &&
     Boolean(project.photo_path) &&
@@ -3556,7 +3752,7 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
 
   if (project.photo_path) {
     const useRectified =
-      calibrationMode.value === "auto" &&
+      isArucoMode.value &&
       Boolean(project.rectified_photo_path) &&
       (project.rectified_width_px ?? 0) > 0 &&
       (project.rectified_height_px ?? 0) > 0;
@@ -3628,9 +3824,191 @@ async function handleDeleteProject(): Promise<void> {
   emit("db-updated");
 }
 
+async function loadCalibrationPresets(): Promise<void> {
+  try {
+    calibrationPresets.value = await listCalibrationPresets();
+    presetError.value = null;
+  } catch (err) {
+    presetError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function applyCalibrationPreset(preset: CalibrationPreset, runNow: boolean): void {
+  selectedPresetId.value = preset.id;
+  markerPadSizeMm.value = Math.abs(preset.marker_size_mm - 80) < 0.1 ? 80 : 40;
+  markerCenterDxMm.value = preset.marker_center_dx_mm;
+  markerCenterDyMm.value = preset.marker_center_dy_mm;
+  boardPreset.value = "custom";
+  calibrationMode.value = "marker_pads";
+  if (runNow && !hydrating && origPhotoWidthPx.value > 0) {
+    void runAutoCalibrationAndExtract();
+  } else if (!hydrating) {
+    scheduleAutoSave();
+  }
+}
+
+function onPresetSelectElement(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  selectedPresetId.value = value ? Number(value) : null;
+  onPresetSelectChange();
+}
+
+function onPresetSelectChange(): void {
+  const preset = selectedCalibrationPreset.value;
+  if (!preset) {
+    scheduleAutoSave();
+    return;
+  }
+  applyCalibrationPreset(preset, true);
+}
+
+function beginCreatePreset(): void {
+  presetEditorOpen.value = true;
+  presetError.value = null;
+  presetDraft.value = {
+    id: null,
+    name: "",
+    mat_spec: "",
+    marker_size_mm: markerPadSizeMm.value,
+    marker_center_dx_mm: normalizedMarkerDxMm(),
+    marker_center_dy_mm: normalizedMarkerDyMm(),
+    notes: "",
+  };
+}
+
+function beginEditPreset(): void {
+  const preset = selectedCalibrationPreset.value;
+  if (!preset) {
+    presetError.value = "请先选择要修改的背景垫预设。";
+    return;
+  }
+  presetEditorOpen.value = true;
+  presetError.value = null;
+  presetDraft.value = {
+    id: preset.id,
+    name: preset.name,
+    mat_spec: preset.mat_spec,
+    marker_size_mm: preset.marker_size_mm,
+    marker_center_dx_mm: preset.marker_center_dx_mm,
+    marker_center_dy_mm: preset.marker_center_dy_mm,
+    notes: preset.notes,
+  };
+}
+
+async function savePresetDraft(): Promise<void> {
+  if (presetBusy.value) return;
+  const draft = presetDraft.value;
+  const input: CalibrationPresetInput = {
+    name: draft.name.trim(),
+    mat_spec: draft.mat_spec.trim(),
+    marker_size_mm: Math.abs(Number(draft.marker_size_mm) - 80) < 0.1 ? 80 : 40,
+    marker_center_dx_mm: Number(draft.marker_center_dx_mm),
+    marker_center_dy_mm: Number(draft.marker_center_dy_mm),
+    notes: draft.notes.trim(),
+  };
+  presetBusy.value = true;
+  presetError.value = null;
+  try {
+    const saved = draft.id
+      ? await updateCalibrationPreset(draft.id, input)
+      : await createCalibrationPreset(input);
+    await loadCalibrationPresets();
+    presetEditorOpen.value = false;
+    applyCalibrationPreset(saved, false);
+  } catch (err) {
+    presetError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    presetBusy.value = false;
+  }
+}
+
+async function deleteSelectedPreset(): Promise<void> {
+  const preset = selectedCalibrationPreset.value;
+  if (!preset || presetBusy.value) return;
+  if (!window.confirm(`删除背景垫预设「${preset.name}」？已用该档标定的任务不会被改写。`)) return;
+  presetBusy.value = true;
+  presetError.value = null;
+  try {
+    await deleteCalibrationPreset(preset.id);
+    selectedPresetId.value = null;
+    presetEditorOpen.value = false;
+    await loadCalibrationPresets();
+    scheduleAutoSave();
+  } catch (err) {
+    presetError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    presetBusy.value = false;
+  }
+}
+
+function selectMarkerPadSize(size: 40 | 80): void {
+  markerPadSizeMm.value = size;
+  onMarkerSpacingInput();
+  if (origPhotoWidthPx.value > 0 && calibrationMode.value === "marker_pads") {
+    void runAutoCalibrationAndExtract();
+  }
+}
+
+function selectShootingDistance(distanceMm: number): void {
+  shootingDistanceMm.value = distanceMm;
+  onHeightCompensationChanged();
+}
+
+function onHeightCompensationChanged(): void {
+  if (hydrating) return;
+  if (heightCompEnabled.value && heightCompPreview.value?.invalid) {
+    scheduleAutoSave();
+    return;
+  }
+  manualControlPointsMm.value = null;
+  clearNodeHistory();
+  resetComputeKeys();
+  if (isCalibrated.value && hasPhoto.value) {
+    void runContourExtraction({ preview: false, saveImmediately: true });
+  } else {
+    scheduleAutoSave();
+  }
+}
+
+function onArtifactHeightCommit(): void {
+  scheduleAutoSave();
+  if (heightCompEnabled.value) {
+    onHeightCompensationChanged();
+  }
+}
+
+async function handleGenerateMarkerPadsPdf(markerSizeMm: 40 | 80): Promise<void> {
+  if (generatingPadsPdf.value || isTaskRunning("capture:pads-pdf")) return;
+  padsPdfError.value = null;
+  generatingPadsPdf.value = true;
+  try {
+    const defaultName = `PackStudio_ArUco_MarkerPads_${markerSizeMm}mm.pdf`;
+    const chosenPath = await pickCalibrationBoardPdfPath(defaultName);
+    if (!chosenPath) return;
+    await runAsyncTask(
+      {
+        key: "capture:pads-pdf",
+        label: `正在生成 ${markerSizeMm} mm 独立标记板 PDF…`,
+        errorTitle: "标记板 PDF 生成失败",
+        successToast: () => `${markerSizeMm} mm 标记板 PDF 已保存：${chosenPath}`,
+        onError: (msg) => {
+          padsPdfError.value = msg;
+        },
+      },
+      async () => {
+        const res = await generateMarkerPadsPdf(chosenPath, markerSizeMm);
+        lastPadsPdfResult.value = res;
+        return res;
+      }
+    );
+  } finally {
+    generatingPadsPdf.value = false;
+  }
+}
+
 async function initProjects(): Promise<void> {
   try {
-    await Promise.all([loadMaterialsCatalog(), loadEquipmentCatalog()]);
+    await Promise.all([loadMaterialsCatalog(), loadEquipmentCatalog(), loadCalibrationPresets()]);
     let list = await listCaptureProjects();
     if (list.length === 0) {
       const created = await createCaptureProject("默认取型项目");
@@ -4365,7 +4743,7 @@ onBeforeUnmount(() => {
             <span>正在检测四角 ArUco 标记并计算透视正射校正…</span>
           </div>
           <div
-            v-else-if="calibrationMode === 'auto' && hasQualityWarning"
+            v-else-if="isArucoMode && hasQualityWarning"
             class="hud-banner hud-banner-warn"
             @pointerdown.stop
             @pointerup.stop
@@ -4467,7 +4845,7 @@ onBeforeUnmount(() => {
         <div class="panel-header">
           <h3>1. 标定与透视校正（mm）</h3>
           <span v-if="autoCalibratingBusy" class="pill-neutral">检测中…</span>
-          <span v-else-if="isCalibrated && calibrationMode === 'auto'" class="pill-ok">自动已校正</span>
+          <span v-else-if="isCalibrated && isArucoMode" class="pill-ok">已校正</span>
           <span v-else-if="isCalibrated" class="pill-ok">手动已标定</span>
           <span v-else-if="autoCalibrationFailed" class="pill-err">识别失败</span>
           <span v-else class="pill-warn">待标定</span>
@@ -4510,15 +4888,23 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Calibration mode toggle (Auto ArUco vs Manual two-point fallback) -->
-        <div class="segmented segmented-2" role="group" aria-label="标定方式">
+        <!-- Calibration mode: whole board, standalone pads, or manual two-point -->
+        <div class="segmented" role="group" aria-label="标定方式">
           <button
             type="button"
             :class="['seg-btn', { active: calibrationMode === 'auto' }]"
             :disabled="autoCalibratingBusy || calibratingBusy"
             @click="switchCalibrationMode('auto')"
           >
-            ArUco 自动标定
+            整板标定
+          </button>
+          <button
+            type="button"
+            :class="['seg-btn', { active: calibrationMode === 'marker_pads' }]"
+            :disabled="autoCalibratingBusy || calibratingBusy"
+            @click="switchCalibrationMode('marker_pads')"
+          >
+            标记板
           </button>
           <button
             type="button"
@@ -4526,13 +4912,13 @@ onBeforeUnmount(() => {
             :disabled="autoCalibratingBusy || calibratingBusy"
             @click="switchCalibrationMode('manual')"
           >
-            手动两点标定
+            手动两点
           </button>
         </div>
 
-        <!-- Auto ArUco calibration controls -->
-        <template v-if="calibrationMode === 'auto'">
-          <div class="segmented" role="group" aria-label="标定板尺寸预设">
+        <!-- ArUco calibration controls (whole board or four standalone pads) -->
+        <template v-if="isArucoMode">
+          <div v-if="calibrationMode === 'auto'" class="segmented" role="group" aria-label="标定板尺寸预设">
             <button
               type="button"
               :class="['seg-btn', { active: boardPreset === 'A4' }]"
@@ -4558,6 +4944,150 @@ onBeforeUnmount(() => {
               自定义
             </button>
           </div>
+
+          <template v-if="calibrationMode === 'marker_pads'">
+            <p class="hint-line">
+              四块独立标记板放在器物四角外。选背景垫预设即带入中心距，不必再填实测值；也可改水平/垂直中心距。
+            </p>
+            <div class="segmented segmented-2" role="group" aria-label="标记板边长">
+              <button
+                type="button"
+                :class="['seg-btn', { active: markerPadSizeMm === 40 }]"
+                :disabled="autoCalibratingBusy"
+                @click="selectMarkerPadSize(40)"
+              >
+                小号 40 mm
+              </button>
+              <button
+                type="button"
+                :class="['seg-btn', { active: markerPadSizeMm === 80 }]"
+                :disabled="autoCalibratingBusy"
+                @click="selectMarkerPadSize(80)"
+              >
+                大号 80 mm
+              </button>
+            </div>
+            <label class="field-label" for="mat-preset">背景垫预设</label>
+            <select
+              id="mat-preset"
+              class="select-input"
+              :value="selectedPresetId ?? ''"
+              :disabled="autoCalibratingBusy || presetBusy"
+              @change="onPresetSelectElement"
+            >
+              <option value="">不使用预设，手工输入中心距</option>
+              <option v-for="preset in calibrationPresets" :key="preset.id" :value="String(preset.id)">
+                {{ preset.name }} · {{ preset.marker_center_dx_mm.toFixed(0) }}×{{
+                  preset.marker_center_dy_mm.toFixed(0)
+                }}
+                mm
+              </option>
+            </select>
+            <p v-if="selectedCalibrationPreset" class="hint-line">
+              {{ selectedCalibrationPreset.mat_spec || "未填垫子规格" }}
+              <template v-if="selectedCalibrationPreset.notes"> · {{ selectedCalibrationPreset.notes }}</template>
+            </p>
+            <div class="btn-row">
+              <button type="button" class="btn btn-subtle" :disabled="presetBusy" @click="beginCreatePreset">
+                新增预设
+              </button>
+              <button
+                type="button"
+                class="btn btn-subtle"
+                :disabled="presetBusy || !selectedCalibrationPreset"
+                @click="beginEditPreset"
+              >
+                修改
+              </button>
+              <button
+                type="button"
+                class="btn btn-subtle"
+                :disabled="presetBusy || !selectedCalibrationPreset"
+                @click="deleteSelectedPreset"
+              >
+                删除
+              </button>
+            </div>
+            <div v-if="presetEditorOpen" class="preset-editor">
+              <label class="field-label" for="preset-name">预设名称</label>
+              <input id="preset-name" v-model="presetDraft.name" class="select-input" type="text" maxlength="80" />
+              <label class="field-label" for="preset-spec">垫子规格</label>
+              <input
+                id="preset-spec"
+                v-model="presetDraft.mat_spec"
+                class="select-input"
+                type="text"
+                maxlength="120"
+                placeholder="例如 750×550 mm 哑光灰背景垫"
+              />
+              <div class="spacing-grid">
+                <div class="spacing-field">
+                  <label class="field-label" for="preset-size">标记边长</label>
+                  <select id="preset-size" v-model.number="presetDraft.marker_size_mm" class="select-input">
+                    <option :value="40">40 mm</option>
+                    <option :value="80">80 mm</option>
+                  </select>
+                </div>
+                <div class="spacing-field">
+                  <label class="field-label" for="preset-notes">备注</label>
+                  <input id="preset-notes" v-model="presetDraft.notes" class="select-input" type="text" maxlength="200" />
+                </div>
+              </div>
+              <div class="spacing-grid">
+                <div class="spacing-field">
+                  <label class="field-label" for="preset-dx">水平中心距</label>
+                  <div class="unit-input unit-input-sm">
+                    <input id="preset-dx" v-model.number="presetDraft.marker_center_dx_mm" type="number" min="10" step="1" />
+                    <span class="unit-suffix">mm</span>
+                  </div>
+                </div>
+                <div class="spacing-field">
+                  <label class="field-label" for="preset-dy">垂直中心距</label>
+                  <div class="unit-input unit-input-sm">
+                    <input id="preset-dy" v-model.number="presetDraft.marker_center_dy_mm" type="number" min="10" step="1" />
+                    <span class="unit-suffix">mm</span>
+                  </div>
+                </div>
+              </div>
+              <div class="btn-row">
+                <ActionButton type="button" class="btn btn-primary" :loading="presetBusy" @click="savePresetDraft">
+                  保存预设
+                </ActionButton>
+                <button type="button" class="btn btn-subtle" :disabled="presetBusy" @click="presetEditorOpen = false">
+                  取消
+                </button>
+              </div>
+            </div>
+            <p v-if="presetError" class="hint-line text-err">{{ presetError }}</p>
+            <div class="btn-row">
+              <ActionButton
+                type="button"
+                class="btn btn-subtle"
+                :loading="generatingPadsPdf"
+                loading-text="生成中…"
+                @click="handleGenerateMarkerPadsPdf(40)"
+              >
+                导出 40 mm 标记板
+              </ActionButton>
+              <ActionButton
+                type="button"
+                class="btn btn-subtle"
+                :loading="generatingPadsPdf"
+                loading-text="生成中…"
+                @click="handleGenerateMarkerPadsPdf(80)"
+              >
+                导出 80 mm 标记板
+              </ActionButton>
+            </div>
+            <p v-if="padsPdfError" class="hint-line text-err">标记板 PDF 失败：{{ padsPdfError }}</p>
+            <div v-else-if="lastPadsPdfResult" class="board-pdf-saved">
+              <div>已保存 {{ lastPadsPdfResult.spec_label }}</div>
+              <div class="board-pdf-path" :title="lastPadsPdfResult.file_path">
+                {{ lastPadsPdfResult.file_path }}
+              </div>
+              <div class="hint-line">请按 100% 实际大小打印，打完用钢尺实测 100 mm 校验尺与标记黑框。</div>
+            </div>
+          </template>
 
           <div class="spacing-grid">
             <div class="spacing-field">
@@ -4613,11 +5143,11 @@ onBeforeUnmount(() => {
             :class="['quality-alert', autoCalibrationFailed ? 'quality-alert-err' : 'quality-alert-warn']"
           >
             <div class="quality-alert-title">
-              {{
-                autoCalibrationFailed
-                  ? "自动标定失败 · 请重拍或切回手动标定"
-                  : "拍摄质量告警 · 建议重拍以保证精度"
-              }}
+            {{
+              autoCalibrationFailed
+                ? "标定失败 · 请按缺失标记重拍，或切回手动标定"
+                : "拍摄质量告警 · 建议重拍以保证精度"
+            }}
             </div>
             <p
               v-if="
@@ -4629,11 +5159,15 @@ onBeforeUnmount(() => {
             >
               {{ calibrationParams.failure_reason }}
             </p>
-            <ul v-if="qualityIssues.length > 0" class="quality-issue-list">
-              <li v-for="issue in qualityIssues" :key="issue.code">
+            <ul v-if="markerGuidance.length > 0 || nonMarkerQualityIssues.length > 0" class="quality-issue-list">
+              <li v-for="guide in markerGuidance" :key="`marker-${guide.marker_id}`">
+                {{ guide.message }}
+              </li>
+              <li v-for="issue in nonMarkerQualityIssues" :key="issue.code">
                 <strong>[{{ issue.label }}]</strong> {{ issue.message }}
               </li>
             </ul>
+            <p v-if="retakeTips.length > 0" class="hint-line">重拍建议：{{ retakeTips.join("；") }}</p>
             <div v-if="autoCalibrationFailed" class="btn-row">
               <button
                 type="button"
@@ -4714,6 +5248,17 @@ onBeforeUnmount(() => {
                 {{ mmPerPx !== null ? `${mmPerPx.toFixed(4)} mm/px` : "—" }}
               </span>
             </div>
+            <div v-if="calibrationParams?.preset_name" class="kv-item">
+              <span class="kv-label">背景垫预设</span>
+              <span class="kv-val">{{ calibrationParams.preset_name }}</span>
+            </div>
+            <div v-if="calibrationParams?.mat_spec" class="kv-item">
+              <span class="kv-label">垫子规格</span>
+              <span class="kv-val">{{ calibrationParams.mat_spec }}</span>
+            </div>
+            <p v-if="calibrationParams?.scale_check?.warning" class="hint-line text-err">
+              {{ calibrationParams.scale_check.message }}
+            </p>
             <div
               v-if="calibrationParams?.reprojection_error_px !== null && calibrationParams?.reprojection_error_px !== undefined"
               class="kv-item"
@@ -4798,6 +5343,100 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
+
+        <div class="height-comp-box">
+          <div class="panel-header">
+            <h3>高度补偿（俯视透视）</h3>
+            <span v-if="heightCompEnabled && heightCompPreview?.warning" class="pill-warn">距离偏近</span>
+            <span v-else-if="contourResult?.height_compensation?.enabled" class="pill-ok">已修正</span>
+          </div>
+          <label class="legend-item">
+            <input
+              v-model="heightCompEnabled"
+              type="checkbox"
+              @change="onHeightCompensationChanged"
+            />
+            <span>按器物高度修正俯视轮廓尺寸</span>
+          </label>
+          <div class="spacing-grid">
+            <div class="spacing-field">
+              <label class="field-label" for="comp-height-mm">器物高度 H</label>
+              <div class="unit-input unit-input-sm">
+                <input
+                  id="comp-height-mm"
+                  v-model.number="artifactHeightMm"
+                  type="number"
+                  min="0"
+                  step="1"
+                  @change="onArtifactHeightCommit"
+                />
+                <span class="unit-suffix">mm</span>
+              </div>
+            </div>
+            <div class="spacing-field">
+              <label class="field-label" for="comp-distance-mm">拍摄距离 D</label>
+              <div class="unit-input unit-input-sm">
+                <input
+                  id="comp-distance-mm"
+                  v-model.number="shootingDistanceMm"
+                  type="number"
+                  min="1"
+                  step="10"
+                  @change="onHeightCompensationChanged"
+                />
+                <span class="unit-suffix">mm</span>
+              </div>
+            </div>
+          </div>
+          <div class="btn-row shoot-gears" role="group" aria-label="拍摄高度档">
+            <button
+              v-for="gear in SHOOTING_DISTANCE_PRESETS"
+              :key="gear.code"
+              type="button"
+              :class="['btn', 'btn-subtle', { 'btn-active': Math.abs(Number(shootingDistanceMm) - gear.distanceMm) < 0.5 }]"
+              @click="selectShootingDistance(gear.distanceMm)"
+            >
+              {{ gear.label }}
+            </button>
+          </div>
+          <p v-if="heightCompPreview" class="formula-line">{{ heightCompPreview.expression }}</p>
+          <p v-if="heightCompPreview" class="hint-line">{{ heightCompPreview.explanation }}</p>
+          <p v-if="heightCompPreview?.warningMessage" class="hint-line text-err">
+            {{ heightCompPreview.warningMessage }}
+          </p>
+          <div v-if="contourResult?.height_compensation" class="kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">修正前包围盒</span>
+              <span class="kv-val">
+                <template v-if="contourResult.height_compensation.raw_bbox_mm">
+                  {{ contourResult.height_compensation.raw_bbox_mm.width_mm.toFixed(2) }} ×
+                  {{ contourResult.height_compensation.raw_bbox_mm.height_mm.toFixed(2) }} mm
+                </template>
+                <template v-else>—</template>
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">修正后包围盒</span>
+              <span class="kv-val kv-strong">
+                <template v-if="contourResult.height_compensation.compensated_bbox_mm">
+                  {{ contourResult.height_compensation.compensated_bbox_mm.width_mm.toFixed(2) }} ×
+                  {{ contourResult.height_compensation.compensated_bbox_mm.height_mm.toFixed(2) }} mm
+                </template>
+                <template v-else>—</template>
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">修正比例 k</span>
+              <span class="kv-val kv-strong">
+                {{ contourResult.height_compensation.compensation_factor.toFixed(4) }}
+                （{{ contourResult.height_compensation.size_reduction_pct.toFixed(2) }}%）
+              </span>
+            </div>
+          </div>
+          <p v-if="contourResult?.height_compensation" class="formula-line">
+            {{ contourResult.height_compensation.formula_expression }}
+          </p>
+        </div>
       </section>
 
       <!-- Step 2: OpenCV Background Segmentation -->
@@ -5013,7 +5652,7 @@ onBeforeUnmount(() => {
           <span
             :class="[
               'pill-mode',
-              calibrationMode === 'auto' ? 'pill-mode-auto' : 'pill-mode-manual',
+              calibrationMode === 'manual' ? 'pill-mode-manual' : 'pill-mode-auto',
             ]"
           >
             {{ calibrationMethodLabel }}
@@ -5035,7 +5674,18 @@ onBeforeUnmount(() => {
               {{ contourResult.base_contour.bbox_mm.height_mm.toFixed(2) }} mm
             </div>
             <div class="metric-sub">
-              <span>包围盒（宽 × 高）</span>
+              <span>
+                {{
+                  contourResult.height_compensation?.enabled
+                    ? "修正后包围盒（宽 × 高）"
+                    : "包围盒（宽 × 高）"
+                }}
+              </span>
+            </div>
+            <div v-if="contourResult.height_compensation?.raw_bbox_mm" class="metric-delta">
+              修正前 {{ contourResult.height_compensation.raw_bbox_mm.width_mm.toFixed(2) }} ×
+              {{ contourResult.height_compensation.raw_bbox_mm.height_mm.toFixed(2) }} mm · 比例
+              k={{ contourResult.height_compensation.compensation_factor.toFixed(4) }}
             </div>
             <div class="metric-meta">
               <span v-if="contourResult.is_manual_edited">
@@ -5102,9 +5752,9 @@ onBeforeUnmount(() => {
               <span class="kv-label">标定方式</span>
               <span class="kv-val kv-strong">
                 {{
-                  calibrationMode === "auto"
-                    ? `自动校正 (${markerCenterDxMm.toFixed(0)}×${markerCenterDyMm.toFixed(0)} mm)`
-                    : "手动两点标定"
+                  calibrationMode === "manual"
+                    ? "手动两点标定"
+                    : `${calibrationMethodShort} (${markerCenterDxMm.toFixed(0)}×${markerCenterDyMm.toFixed(0)} mm)`
                 }}
               </span>
             </div>
@@ -5198,7 +5848,7 @@ onBeforeUnmount(() => {
                 step="1"
                 :disabled="generatingLayers"
                 @input="scheduleAutoSave"
-                @change="scheduleAutoSave"
+                @change="onArtifactHeightCommit"
               />
               <span class="unit-suffix">mm</span>
             </div>
@@ -7749,6 +8399,31 @@ onBeforeUnmount(() => {
   flex: 1;
   width: 0;
   min-width: 0;
+}
+
+.height-comp-box,
+.preset-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.formula-line {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.btn-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong, var(--border));
 }
 
 .quality-alert {

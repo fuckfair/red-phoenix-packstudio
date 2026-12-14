@@ -51,6 +51,27 @@ QUALITY_REQUIRED_MARKER_COUNT = 4
 MAX_RECTIFIED_DIM_PX = 3600
 MIN_RECTIFIED_PX_PER_MM = 2.0
 
+# Standalone 4-marker-pad specifications (mm) and height compensation constants.
+MARKER_PAD_SIZES_MM: tuple[float, ...] = (40.0, 80.0)
+ARUCO_CORNER_EN: dict[int, str] = {
+    0: "TL",
+    1: "TR",
+    2: "BR",
+    3: "BL",
+}
+HEIGHT_COMP_MIN_DISTANCE_RATIO = 5.0
+SHOOTING_DISTANCE_PRESETS_MM: tuple[dict[str, Any], ...] = (
+    {"code": "1000", "label": "低架档 · 1000 mm", "distance_mm": 1000.0},
+    {"code": "1500", "label": "标准三脚架 · 1500 mm", "distance_mm": 1500.0},
+    {"code": "1800", "label": "高拍立柱 · 1800 mm", "distance_mm": 1800.0},
+    {"code": "2400", "label": "大件高架 · 2400 mm", "distance_mm": 2400.0},
+)
+CALIBRATION_MODE_LABELS: dict[str, str] = {
+    "auto": "整板标定",
+    "marker_pads": "独立标记板",
+    "manual": "手动两点",
+}
+
 # PDF conversion constant: 1 inch = 72 pt = 25.4 mm.
 MM_TO_PT = 72.0 / 25.4
 
@@ -121,12 +142,15 @@ CALIBRATION_BOARD_PRESETS: dict[str, CalibrationBoardSpec] = {
 
 
 def get_calibration_board_presets() -> dict[str, Any]:
-    """Return board specs and quality check thresholds for UI / API inspection."""
+    """Return board specs, marker pad specs, shooting height presets, and quality check thresholds."""
     return {
         "unit": "mm",
         "aruco_dict": ARUCO_DICT_NAME,
         "marker_ids": list(ARUCO_REQUIRED_IDS),
         "presets": {k: v.to_dict() for k, v in CALIBRATION_BOARD_PRESETS.items()},
+        "marker_pad_sizes_mm": list(MARKER_PAD_SIZES_MM),
+        "shooting_distance_presets_mm": list(SHOOTING_DISTANCE_PRESETS_MM),
+        "height_compensation_min_ratio": HEIGHT_COMP_MIN_DISTANCE_RATIO,
         "quality_thresholds": {
             "eval_max_dim_px": QUALITY_EVAL_MAX_DIM_PX,
             "min_laplacian_var": QUALITY_MIN_LAPLACIAN_VAR,
@@ -134,6 +158,138 @@ def get_calibration_board_presets() -> dict[str, Any]:
             "max_overexposed_ratio": QUALITY_MAX_OVEREXPOSED_RATIO,
             "required_marker_count": QUALITY_REQUIRED_MARKER_COUNT,
         },
+    }
+
+
+def compute_height_compensation(
+    artifact_height_mm: float,
+    shooting_distance_mm: float,
+    *,
+    enabled: bool = True,
+    base_px_per_mm: float | None = None,
+    raw_width_mm: float | None = None,
+    raw_height_mm: float | None = None,
+) -> dict[str, Any]:
+    """Compute overhead pinhole perspective magnification compensation in exact mm.
+
+    Formula (explicit, non-black-box):
+      Calibration plane sits at z = 0, camera lens optical center sits at distance D above z = 0,
+      and artifact top contour sits at height H above z = 0.
+      Apparent projection onto z = 0 is magnified by M = D / (D - H).
+      Therefore true top-plane size = raw_size * k, where:
+        k = (D - H) / D = 1 - H / D
+      Equivalently, at the artifact top plane the effective pixel scale is:
+        effective_px_per_mm = base_px_per_mm / k = base_px_per_mm * D / (D - H).
+
+    When D < 5 * H (distance-to-height ratio < 5.0), a clear warning is raised.
+    """
+    h_mm = float(artifact_height_mm)
+    d_mm = float(shooting_distance_mm)
+    if not math.isfinite(h_mm) or h_mm < 0.0:
+        raise ValueError("器物高度（artifact_height_mm）必须为非负数值（mm）。")
+    if not math.isfinite(d_mm) or d_mm <= 0.0:
+        raise ValueError("拍摄距离（shooting_distance_mm）必须为大于 0 的数值（mm）。")
+
+    if not enabled or h_mm <= 1e-9:
+        ratio = (d_mm / h_mm) if h_mm > 1e-9 else None
+        recommended_min = (HEIGHT_COMP_MIN_DISTANCE_RATIO * h_mm) if h_mm > 1e-9 else 0.0
+        eff_scale = float(base_px_per_mm) if base_px_per_mm is not None else None
+        raw_bbox = (
+            {"width_mm": round(float(raw_width_mm), 4), "height_mm": round(float(raw_height_mm), 4)}
+            if raw_width_mm is not None and raw_height_mm is not None
+            else None
+        )
+        return {
+            "enabled": False,
+            "unit": "mm",
+            "artifact_height_mm": round(h_mm, 3),
+            "shooting_distance_mm": round(d_mm, 3),
+            "compensation_factor": 1.0,
+            "perspective_magnification": 1.0,
+            "size_reduction_pct": 0.0,
+            "distance_height_ratio": round(ratio, 3) if ratio is not None else None,
+            "min_recommended_ratio": HEIGHT_COMP_MIN_DISTANCE_RATIO,
+            "recommended_min_distance_mm": round(recommended_min, 2),
+            "ratio_warning": False,
+            "warning_message": None,
+            "base_px_per_mm": round(float(base_px_per_mm), 6) if base_px_per_mm is not None else None,
+            "effective_px_per_mm": round(eff_scale, 6) if eff_scale is not None else None,
+            "raw_bbox_mm": raw_bbox,
+            "compensated_bbox_mm": raw_bbox,
+            "delta_width_mm": 0.0 if raw_bbox else None,
+            "delta_height_mm": 0.0 if raw_bbox else None,
+            "formula_expression": "k = (D - H) / D = 1.0000（未启用高度补偿）",
+            "formula_explanation": "未启用高度补偿，轮廓按标定面（z = 0 mm）比例直接换算。",
+        }
+
+    if d_mm <= h_mm:
+        raise ValueError(
+            f"拍摄距离（{d_mm:.1f} mm）必须大于器物高度（{h_mm:.1f} mm），请核对镜头到背景垫的垂直距离。"
+        )
+
+    factor = (d_mm - h_mm) / d_mm
+    if factor <= 0.05:
+        raise ValueError(
+            f"拍摄距离（{d_mm:.1f} mm）过于接近器物高度（{h_mm:.1f} mm），透视畸变过大无法补偿，请升高机位后重拍。"
+        )
+
+    magnification = d_mm / (d_mm - h_mm)
+    ratio = d_mm / h_mm
+    recommended_min_d = HEIGHT_COMP_MIN_DISTANCE_RATIO * h_mm
+    ratio_warning = ratio < HEIGHT_COMP_MIN_DISTANCE_RATIO
+    warning_msg: str | None = None
+    if ratio_warning:
+        warning_msg = (
+            f"拍摄距离不足 5 倍器物高度：当前距离 {d_mm:.1f} mm / 器物高度 {h_mm:.1f} mm = {ratio:.2f}×"
+            f"（建议拍摄距离 ≥ {recommended_min_d:.0f} mm），俯拍透视畸变与侧壁遮挡误差偏大，建议升高机位重拍。"
+        )
+
+    eff_scale = (float(base_px_per_mm) / factor) if base_px_per_mm is not None else None
+    raw_bbox: dict[str, float] | None = None
+    comp_bbox: dict[str, float] | None = None
+    delta_w: float | None = None
+    delta_h: float | None = None
+    if raw_width_mm is not None and raw_height_mm is not None:
+        rw = float(raw_width_mm)
+        rh = float(raw_height_mm)
+        cw = rw * factor
+        ch = rh * factor
+        raw_bbox = {"width_mm": round(rw, 4), "height_mm": round(rh, 4)}
+        comp_bbox = {"width_mm": round(cw, 4), "height_mm": round(ch, 4)}
+        delta_w = round(cw - rw, 4)
+        delta_h = round(ch - rh, 4)
+
+    reduction_pct = (1.0 - factor) * 100.0
+    formula_expr = (
+        f"k = (D - H) / D = ({d_mm:.1f} - {h_mm:.1f}) / {d_mm:.1f} = {factor:.4f}"
+        f"（放大倍率 {magnification:.4f}×，修正缩减 -{reduction_pct:.2f}%）"
+    )
+    formula_expl = (
+        "按针孔透视成像关系：标定面位于 z = 0，器物顶部高 H mm 距镜头 (D - H) mm，"
+        "在标定面上被放大 D/(D - H) 倍；因此修正后真实尺寸 = 标定面投影尺寸 × (D - H) / D。"
+    )
+
+    return {
+        "enabled": True,
+        "unit": "mm",
+        "artifact_height_mm": round(h_mm, 3),
+        "shooting_distance_mm": round(d_mm, 3),
+        "compensation_factor": round(factor, 6),
+        "perspective_magnification": round(magnification, 6),
+        "size_reduction_pct": round(reduction_pct, 3),
+        "distance_height_ratio": round(ratio, 3),
+        "min_recommended_ratio": HEIGHT_COMP_MIN_DISTANCE_RATIO,
+        "recommended_min_distance_mm": round(recommended_min_d, 2),
+        "ratio_warning": bool(ratio_warning),
+        "warning_message": warning_msg,
+        "base_px_per_mm": round(float(base_px_per_mm), 6) if base_px_per_mm is not None else None,
+        "effective_px_per_mm": round(eff_scale, 6) if eff_scale is not None else None,
+        "raw_bbox_mm": raw_bbox,
+        "compensated_bbox_mm": comp_bbox,
+        "delta_width_mm": delta_w,
+        "delta_height_mm": delta_h,
+        "formula_expression": formula_expr,
+        "formula_explanation": formula_expl,
     }
 
 
@@ -225,12 +381,25 @@ class _PdfCanvasMm:
     def set_line_width_mm(self, width_mm: float) -> None:
         self.ops.append(f"{_mm_to_pt(width_mm):.4f} w")
 
+    def set_dash_mm(self, dash_on_mm: float | None = None, dash_off_mm: float | None = None) -> None:
+        if dash_on_mm is None or dash_off_mm is None:
+            self.ops.append("[] 0 d")
+        else:
+            self.ops.append(f"[{_mm_to_pt(dash_on_mm):.3f} {_mm_to_pt(dash_off_mm):.3f}] 0 d")
+
     def fill_rect_mm(self, x_mm: float, y_top_mm: float, w_mm: float, h_mm: float) -> None:
         x_pt = self._x(x_mm)
         y_bottom_pt = self._y_top(y_top_mm + h_mm)
         w_pt = _mm_to_pt(w_mm)
         h_pt = _mm_to_pt(h_mm)
         self.ops.append(f"{x_pt:.4f} {y_bottom_pt:.4f} {w_pt:.4f} {h_pt:.4f} re f")
+
+    def stroke_rect_mm(self, x_mm: float, y_top_mm: float, w_mm: float, h_mm: float) -> None:
+        x_pt = self._x(x_mm)
+        y_bottom_pt = self._y_top(y_top_mm + h_mm)
+        w_pt = _mm_to_pt(w_mm)
+        h_pt = _mm_to_pt(h_mm)
+        self.ops.append(f"{x_pt:.4f} {y_bottom_pt:.4f} {w_pt:.4f} {h_pt:.4f} re S")
 
     def stroke_line_mm(self, x1_mm: float, y1_top_mm: float, x2_mm: float, y2_top_mm: float) -> None:
         self.ops.append(
@@ -621,6 +790,439 @@ def generate_calibration_board_pdf(
     }
 
 
+def _draw_verification_ruler_mm(
+    canvas: _PdfCanvasMm,
+    mid_x_mm: float,
+    ruler_base_y_mm: float,
+    ruler_len_mm: float = 100.0,
+    compact: bool = False,
+) -> None:
+    """Draw an exact-mm 100 mm verification ruler with 1/5/10 mm graduations."""
+    ruler_x0 = mid_x_mm - ruler_len_mm * 0.5
+    ruler_x1 = mid_x_mm + ruler_len_mm * 0.5
+    major_h = 4.5 if compact else 5.2
+    mid_h = 3.0 if compact else 3.5
+    minor_h = 1.7 if compact else 2.0
+
+    canvas.set_dash_mm(None, None)
+    canvas.set_stroke_gray(0.10)
+    canvas.set_fill_gray(0.10)
+    canvas.set_line_width_mm(0.30)
+    canvas.stroke_line_mm(ruler_x0, ruler_base_y_mm, ruler_x1, ruler_base_y_mm)
+
+    for mm_i in range(int(round(ruler_len_mm)) + 1):
+        tx = ruler_x0 + float(mm_i)
+        if mm_i % 10 == 0:
+            canvas.set_line_width_mm(0.30)
+            canvas.stroke_line_mm(tx, ruler_base_y_mm - major_h, tx, ruler_base_y_mm)
+            label_str = f"{mm_i}" if mm_i < int(round(ruler_len_mm)) else f"{int(round(ruler_len_mm))} mm"
+            canvas.draw_text_mm(
+                label_str,
+                tx,
+                ruler_base_y_mm + (3.2 if compact else 3.6),
+                6.2 if compact else 7.0,
+                align="center",
+            )
+        elif mm_i % 5 == 0:
+            canvas.set_line_width_mm(0.22)
+            canvas.stroke_line_mm(tx, ruler_base_y_mm - mid_h, tx, ruler_base_y_mm)
+        else:
+            canvas.set_line_width_mm(0.14)
+            canvas.stroke_line_mm(tx, ruler_base_y_mm - minor_h, tx, ruler_base_y_mm)
+
+    canvas.draw_text_mm(
+        f"{int(round(ruler_len_mm))} mm 校验尺",
+        ruler_x0 - 4.0,
+        ruler_base_y_mm - 0.5,
+        7.4 if compact else 8.4,
+        align="right",
+        bold_ascii=True,
+    )
+
+
+def _assemble_multipage_pdf_bytes(pages: list[_PdfCanvasMm]) -> tuple[bytes, list[str]]:
+    """Serialize one or more ``_PdfCanvasMm`` pages into a single PDF 1.4 with shared embedded CJK fonts."""
+    if not pages:
+        raise ValueError("PDF must contain at least one page.")
+
+    used_chars: dict[str, set[str]] = {"F1": set(), "F2": set()}
+    for page in pages:
+        used_chars["F1"].update(page.used_chars["F1"])
+        used_chars["F2"].update(page.used_chars["F2"])
+
+    embedded_fonts: dict[str, EmbeddedPdfFont] = {}
+    for font_key, is_bold in (("F1", False), ("F2", True)):
+        if used_chars[font_key]:
+            embedded_fonts[font_key] = build_embedded_cjk_subset(used_chars[font_key], bold=is_bold)
+    if not embedded_fonts:
+        embedded_fonts["F1"] = build_embedded_cjk_subset({" "}, bold=False)
+
+    embedded_font_names = [ef.subset_ps_name for ef in embedded_fonts.values()]
+
+    # Object layout:
+    # 1 = Catalog, 2 = Pages, 3.. = shared embedded fonts, then (Page, Contents) pairs.
+    next_obj_id = 3
+    font_res_entries: list[str] = []
+    font_objs: list[bytes] = []
+    for font_key, ef in embedded_fonts.items():
+        type0_id, f_objs, next_obj_id = build_pdf_font_objects(ef, next_obj_id)
+        font_res_entries.append(f"/{font_key} {type0_id} 0 R")
+        font_objs.extend(f_objs)
+
+    font_dict = f"/Font << {' '.join(font_res_entries)} >>"
+
+    page_obj_ids: list[int] = []
+    page_and_content_objs: list[bytes] = []
+    for page in pages:
+        page_w_pt = _mm_to_pt(page.page_width_mm)
+        page_h_pt = _mm_to_pt(page.page_height_mm)
+        commands: list[str] = []
+        for op in page.ops:
+            if isinstance(op, str):
+                commands.append(op)
+            else:
+                _, font_key, text, x_pt, y_pt, font_size_pt = op
+                ef = embedded_fonts[font_key]
+                hex_gids = ef.encode_text_hex(text)
+                commands.append(
+                    f"BT\n1 0 0 1 {x_pt:.4f} {y_pt:.4f} Tm\n"
+                    f"/{font_key} {font_size_pt:.2f} Tf <{hex_gids}> Tj\nET"
+                )
+        stream_bytes = ("\n".join(commands) + "\n").encode("ascii")
+
+        page_id = next_obj_id
+        content_id = next_obj_id + 1
+        next_obj_id += 2
+        page_obj_ids.append(page_id)
+
+        page_and_content_objs.append(
+            (
+                f"{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R "
+                f"/MediaBox [0 0 {page_w_pt:.4f} {page_h_pt:.4f}] "
+                f"/Resources << {font_dict} >> "
+                f"/Contents {content_id} 0 R >>\nendobj\n"
+            ).encode("ascii")
+        )
+        page_and_content_objs.append(
+            (
+                f"{content_id} 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+                + stream_bytes
+                + b"endstream\nendobj\n"
+            )
+        )
+
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_ids)
+    objs: list[bytes] = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        f"2 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {len(page_obj_ids)} >>\nendobj\n".encode("ascii"),
+        *font_objs,
+        *page_and_content_objs,
+    ]
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+
+    xref_offset = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        (
+            f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(out), embedded_font_names
+
+
+def _draw_standalone_marker_pad_card(
+    canvas: _PdfCanvasMm,
+    dictionary: Any,
+    marker_id: int,
+    card_x_mm: float,
+    card_y_mm: float,
+    card_w_mm: float,
+    card_h_mm: float,
+    marker_size_mm: float,
+) -> dict[str, Any]:
+    """Draw one cut-out standalone ArUco marker pad card with orientation arrow, ID, and center ticks."""
+    corner_cn = ARUCO_CORNER_LABELS[marker_id]
+    corner_en = ARUCO_CORNER_EN[marker_id]
+    is_large = marker_size_mm >= 60.0
+
+    # Card white interior & dashed cut guide
+    canvas.set_fill_gray(1.0)
+    canvas.fill_rect_mm(card_x_mm, card_y_mm, card_w_mm, card_h_mm)
+    canvas.set_stroke_gray(0.55)
+    canvas.set_line_width_mm(0.25)
+    canvas.set_dash_mm(2.2, 1.6)
+    canvas.stroke_rect_mm(card_x_mm, card_y_mm, card_w_mm, card_h_mm)
+    canvas.set_dash_mm(None, None)
+
+    mid_x = card_x_mm + card_w_mm * 0.5
+    marker_cy = card_y_mm + (73.0 if is_large else 50.0)
+
+    # Upward orientation arrow (▲ TOP / 朝上) strictly outside the marker white quiet zone
+    arrow_tip_y = card_y_mm + (4.8 if is_large else 4.2)
+    arrow_base_y = card_y_mm + (10.6 if is_large else 9.6)
+    arrow_half_w = 3.8 if is_large else 3.1
+    canvas.set_fill_gray(0.12)
+    canvas.fill_polygon_mm(
+        [
+            (mid_x, arrow_tip_y),
+            (mid_x - arrow_half_w, arrow_base_y),
+            (mid_x + arrow_half_w, arrow_base_y),
+        ]
+    )
+
+    # Header text: orientation + marker ID + corner position
+    canvas.set_fill_gray(0.08)
+    canvas.draw_text_mm(
+        f"朝上 TOP · 编号 ID {marker_id}（{corner_cn} {corner_en}）",
+        mid_x,
+        card_y_mm + (16.4 if is_large else 14.8),
+        9.4 if is_large else 8.4,
+        align="center",
+        bold_ascii=True,
+    )
+
+    # Exact-mm ArUco marker (pure vector black cells)
+    _draw_aruco_marker_vector(
+        canvas,
+        dictionary=dictionary,
+        marker_id=marker_id,
+        center_x_mm=mid_x,
+        center_y_top_mm=marker_cy,
+        marker_size_mm=marker_size_mm,
+    )
+
+    # Edge center alignment ticks aligned with (mid_x, marker_cy) for accurate steel-ruler measurement
+    canvas.set_stroke_gray(0.42)
+    canvas.set_line_width_mm(0.28)
+    tick_side = 6.0 if is_large else 5.0
+    tick_tb = 3.2 if is_large else 2.8
+    # Top & bottom center ticks
+    canvas.stroke_line_mm(mid_x, card_y_mm, mid_x, card_y_mm + tick_tb)
+    canvas.stroke_line_mm(mid_x, card_y_mm + card_h_mm - tick_tb, mid_x, card_y_mm + card_h_mm)
+    # Left & right center ticks
+    canvas.stroke_line_mm(card_x_mm, marker_cy, card_x_mm + tick_side, marker_cy)
+    canvas.stroke_line_mm(
+        card_x_mm + card_w_mm - tick_side, marker_cy, card_x_mm + card_w_mm, marker_cy
+    )
+    canvas.set_fill_gray(0.45)
+    canvas.draw_text_mm(
+        "中心",
+        card_x_mm + tick_side + 1.2,
+        marker_cy + 0.9,
+        5.8 if is_large else 5.2,
+        align="left",
+    )
+    canvas.draw_text_mm(
+        "中心",
+        card_x_mm + card_w_mm - tick_side - 1.2,
+        marker_cy + 0.9,
+        5.8 if is_large else 5.2,
+        align="right",
+    )
+
+    # Footer text inside card (below white quiet zone)
+    canvas.set_fill_gray(0.15)
+    canvas.draw_text_mm(
+        f"标记黑框：{marker_size_mm:.0f} × {marker_size_mm:.0f} mm · 摆放：{corner_cn}角外侧",
+        mid_x,
+        card_y_mm + (128.5 if is_large else 84.5),
+        7.8 if is_large else 7.2,
+        align="center",
+        bold_ascii=True,
+    )
+    canvas.set_fill_gray(0.40)
+    canvas.draw_text_mm(
+        "沿虚线裁切 · 保留四周白边 · 测中心距对齐两侧「中心」刻度",
+        mid_x,
+        card_y_mm + (134.0 if is_large else 90.2),
+        6.5 if is_large else 5.8,
+        align="center",
+    )
+
+    return {
+        "id": int(marker_id),
+        "corner_label": corner_cn,
+        "corner_code": corner_en,
+        "marker_size_mm": float(marker_size_mm),
+        "card_width_mm": float(card_w_mm),
+        "card_height_mm": float(card_h_mm),
+        "center_x_mm": round(mid_x, 3),
+        "center_y_mm": round(marker_cy, 3),
+    }
+
+
+def generate_marker_pads_pdf(
+    output_path: str,
+    marker_size_mm: float = 40.0,
+) -> dict[str, Any]:
+    """Generate printable standalone 4-marker-pad PDF (40 mm or 80 mm spec, exact mm, embedded CJK).
+
+    - 40 mm spec: 1 A4 portrait page (210 x 297 mm) containing all 4 pads (ID 0/1/2/3) + 100 mm ruler.
+    - 80 mm spec: 2 A4 landscape pages (297 x 210 mm), 2 pads per page (Page 1: ID 0 & 1; Page 2: ID 3 & 2),
+      each page with a 100 mm verification ruler and 100% print instructions.
+    """
+    size_val = float(marker_size_mm)
+    if abs(size_val - 40.0) < 1e-6:
+        size_mm = 40.0
+    elif abs(size_val - 80.0) < 1e-6:
+        size_mm = 80.0
+    else:
+        raise ValueError(
+            f"Unsupported marker_size_mm {marker_size_mm!r}; expected 40 or 80 mm."
+        )
+
+    out_path = _normalize_pdf_output_path(output_path)
+    dictionary = cv2.aruco.getPredefinedDictionary(ARUCO_DICT_ID)
+    pages: list[_PdfCanvasMm] = []
+    pads_meta: list[dict[str, Any]] = []
+
+    if size_mm == 40.0:
+        page_w_mm, page_h_mm = 210.0, 297.0
+        canvas = _PdfCanvasMm(page_w_mm, page_h_mm)
+        canvas.set_fill_gray(1.0)
+        canvas.fill_rect_mm(0.0, 0.0, page_w_mm, page_h_mm)
+
+        mid_x = page_w_mm * 0.5
+        canvas.set_fill_gray(0.08)
+        canvas.draw_text_mm(
+            f"PackStudio 独立 ArUco 标记板（40 mm 小号 · 4 块）· {ARUCO_DICT_NAME}",
+            mid_x,
+            14.2,
+            10.5,
+            align="center",
+            bold_ascii=True,
+        )
+        canvas.set_fill_gray(0.28)
+        canvas.draw_text_mm(
+            "摆放说明：裁切后置于器物四角外侧（ID 0 左上 · ID 1 右上 · ID 2 右下 · ID 3 左下），四块箭头统一朝同一上方（TOP）。",
+            mid_x,
+            21.0,
+            7.2,
+            align="center",
+        )
+        canvas.draw_text_mm(
+            "中心距实测：使用背景垫预设档位，或用钢尺实测「ID 0 ↔ ID 1 水平中心距」与「ID 0 ↔ ID 3 垂直中心距」（mm）。",
+            mid_x,
+            26.8,
+            7.0,
+            align="center",
+        )
+
+        card_w, card_h = 86.0, 96.0
+        layout = [
+            (0, 14.0, 36.0),
+            (1, 110.0, 36.0),
+            (3, 14.0, 138.0),
+            (2, 110.0, 138.0),
+        ]
+        for mid, cx0, cy0 in layout:
+            meta = _draw_standalone_marker_pad_card(
+                canvas, dictionary, mid, cx0, cy0, card_w, card_h, size_mm
+            )
+            meta["page"] = 1
+            pads_meta.append(meta)
+
+        _draw_verification_ruler_mm(canvas, mid_x, 264.0, ruler_len_mm=100.0, compact=True)
+
+        canvas.set_fill_gray(0.15)
+        canvas.draw_text_mm(
+            "打印说明：请务必按 100% 实际大小（关闭缩放/适配页面）打印；打完用钢尺实测上方 100 mm 校验尺及 40.0 mm 标记黑框。",
+            mid_x,
+            279.0,
+            7.2,
+            align="center",
+        )
+        canvas.set_fill_gray(0.35)
+        canvas.draw_text_mm(
+            "建议粘贴于哑光硬质背板（避光防卷曲），拍摄时四块标记与器物底面保持同一基准平面。",
+            mid_x,
+            285.0,
+            6.8,
+            align="center",
+        )
+        pages.append(canvas)
+        spec_label = "40mm 小号独立标记板（4块/A4单页）"
+    else:
+        page_w_mm, page_h_mm = 297.0, 210.0
+        page_pairs: list[tuple[int, tuple[int, int]]] = [
+            (1, (0, 1)),
+            (2, (3, 2)),
+        ]
+        card_w, card_h = 130.0, 138.0
+        for page_no, (left_id, right_id) in page_pairs:
+            canvas = _PdfCanvasMm(page_w_mm, page_h_mm)
+            canvas.set_fill_gray(1.0)
+            canvas.fill_rect_mm(0.0, 0.0, page_w_mm, page_h_mm)
+
+            mid_x = page_w_mm * 0.5
+            canvas.set_fill_gray(0.08)
+            canvas.draw_text_mm(
+                f"PackStudio 独立 ArUco 标记板（80 mm 大号 · 第 {page_no}/2 页）· {ARUCO_DICT_NAME}",
+                mid_x,
+                12.5,
+                10.8,
+                align="center",
+                bold_ascii=True,
+            )
+            canvas.set_fill_gray(0.28)
+            left_desc = f"ID {left_id}（{ARUCO_CORNER_LABELS[left_id]} {ARUCO_CORNER_EN[left_id]}）"
+            right_desc = f"ID {right_id}（{ARUCO_CORNER_LABELS[right_id]} {ARUCO_CORNER_EN[right_id]}）"
+            canvas.draw_text_mm(
+                f"本页包含：{left_desc} 与 {right_desc} · 摆于器物四角外侧，四块标记箭头统一朝同一上方（TOP），实测中心距单位 mm。",
+                mid_x,
+                19.0,
+                7.6,
+                align="center",
+            )
+
+            for mid, cx0 in ((left_id, 14.0), (right_id, 153.0)):
+                meta = _draw_standalone_marker_pad_card(
+                    canvas, dictionary, mid, cx0, 25.0, card_w, card_h, size_mm
+                )
+                meta["page"] = page_no
+                pads_meta.append(meta)
+
+            _draw_verification_ruler_mm(canvas, mid_x, 183.5, ruler_len_mm=100.0, compact=False)
+
+            canvas.set_fill_gray(0.15)
+            canvas.draw_text_mm(
+                "打印说明：请务必按 100% 实际大小（关闭缩放/适配页面）打印；打完用钢尺实测上方 100 mm 校验尺及 80.0 mm 标记黑框，确认无缩放误差后再使用。",
+                mid_x,
+                197.8,
+                7.6,
+                align="center",
+            )
+            pages.append(canvas)
+        spec_label = "80mm 大号独立标记板（4块/A4两页）"
+
+    pdf_bytes, embedded_font_names = _assemble_multipage_pdf_bytes(pages)
+    out_path.write_bytes(pdf_bytes)
+
+    return {
+        "file_path": str(out_path.resolve()),
+        "unit": "mm",
+        "file_size_bytes": len(pdf_bytes),
+        "embedded_fonts": embedded_font_names,
+        "marker_size_mm": size_mm,
+        "spec_label": spec_label,
+        "page_count": len(pages),
+        "page_width_mm": page_w_mm,
+        "page_height_mm": page_h_mm,
+        "verification_ruler_mm": 100.0,
+        "aruco_dict": ARUCO_DICT_NAME,
+        "marker_ids": list(ARUCO_REQUIRED_IDS),
+        "pads": pads_meta,
+    }
+
+
 # ---------------------------------------------------------------------------
 # ArUco Detection, Photo Quality Check & Perspective Rectification
 # ---------------------------------------------------------------------------
@@ -654,7 +1256,7 @@ def _build_aruco_detector() -> cv2.aruco.ArucoDetector:
     params.adaptiveThreshWinSizeMin = 3
     params.adaptiveThreshWinSizeMax = 53
     params.adaptiveThreshWinSizeStep = 10
-    params.minMarkerPerimeterRate = 0.015
+    params.minMarkerPerimeterRate = 0.01
     return cv2.aruco.ArucoDetector(dictionary, params)
 
 
@@ -761,6 +1363,19 @@ def evaluate_photo_quality(
     missing_ids = [mid for mid in ARUCO_REQUIRED_IDS if mid not in detected_markers]
     markers_passed = len(missing_ids) == 0
 
+    marker_guidance: list[dict[str, Any]] = []
+    for mid in missing_ids:
+        corner = ARUCO_CORNER_LABELS[mid]
+        marker_guidance.append(
+            {
+                "marker_id": int(mid),
+                "corner_label": corner,
+                "corner_code": ARUCO_CORNER_EN[mid],
+                "message": f"{corner}标记（ID {mid}）未检出，检查遮挡/反光或是否移出画面",
+            }
+        )
+
+    retake_tips: list[str] = []
     issues: list[dict[str, str]] = []
     if not markers_passed:
         if not detected_ids:
@@ -769,50 +1384,56 @@ def evaluate_photo_quality(
                     "code": "missing_markers",
                     "label": "标记缺角",
                     "message": (
-                        f"未识别到 ArUco 标记（0/{QUALITY_REQUIRED_MARKER_COUNT}），"
-                        "请确认四角标记完整入镜后重拍，或切回手动两点标定。"
+                        f"未识别到 ArUco 标记（0/{QUALITY_REQUIRED_MARKER_COUNT}）："
+                        "左上（ID 0）/右上（ID 1）/右下（ID 2）/左下（ID 3）均未检出，"
+                        "请检查标记板是否完整入镜、有无遮挡/反光后重拍，或切回手动两点标定。"
                     ),
                 }
             )
+            retake_tips.append("确认四块 ArUco 标记板（ID 0/1/2/3）均完整入镜、平放于器物四角外且朝向一致。")
         else:
-            missing_desc = "、".join(
-                f"ID {mid}（{ARUCO_CORNER_LABELS[mid]}）" for mid in missing_ids
-            )
+            per_marker_str = "；".join(item["message"] for item in marker_guidance)
             issues.append(
                 {
                     "code": "missing_markers",
                     "label": "标记缺角",
                     "message": (
-                        f"标记缺角：仅检测到 {len(detected_ids)}/{QUALITY_REQUIRED_MARKER_COUNT} 个标记，"
-                        f"缺失 {missing_desc}，请消除遮挡后重拍或切回手动两点标定。"
+                        f"标记缺角（仅检出 {len(detected_ids)}/{QUALITY_REQUIRED_MARKER_COUNT}）："
+                        f"{per_marker_str}；请调整后重拍或切回手动两点标定。"
                     ),
                 }
             )
+            for item in marker_guidance:
+                retake_tips.append(item["message"])
 
     if not blur_passed:
+        blur_msg = (
+            f"画面模糊：拉普拉斯方差 {laplacian_var:.1f} 低于阈值 {QUALITY_MIN_LAPLACIAN_VAR:.1f}，"
+            "建议稳固机位并重新对焦后重拍。"
+        )
         issues.append(
             {
                 "code": "blur",
                 "label": "画面模糊",
-                "message": (
-                    f"画面模糊：拉普拉斯方差 {laplacian_var:.1f} 低于阈值 {QUALITY_MIN_LAPLACIAN_VAR:.1f}，"
-                    "建议重新对焦拍摄。"
-                ),
+                "message": blur_msg,
             }
         )
+        retake_tips.append("使用三脚架或稳定支架并手动点击器物/标记板重新对焦后再拍摄。")
 
     if not glare_passed:
+        glare_msg = (
+            f"强反光/过曝：高亮过曝像素占比 {overexposed_ratio * 100:.1f}% "
+            f"高于阈值 {QUALITY_MAX_OVEREXPOSED_RATIO * 100:.1f}%（灰度 ≥ {QUALITY_OVEREXPOSED_GRAY_THRESHOLD}），"
+            "建议调整灯光角度、避开镜面反光或降低曝光后重拍。"
+        )
         issues.append(
             {
                 "code": "glare",
                 "label": "强反光/过曝",
-                "message": (
-                    f"强反光/过曝：高亮过曝像素占比 {overexposed_ratio * 100:.1f}% "
-                    f"高于阈值 {QUALITY_MAX_OVEREXPOSED_RATIO * 100:.1f}%（灰度 ≥ {QUALITY_OVEREXPOSED_GRAY_THRESHOLD}），"
-                    "建议调整灯光角度或降低曝光后重拍。"
-                ),
+                "message": glare_msg,
             }
         )
+        retake_tips.append("调整侧向柔光角度或降低相机曝光，避免标记板表面出现反光高光。")
 
     return {
         "passed": bool(blur_passed and glare_passed and markers_passed),
@@ -834,7 +1455,9 @@ def evaluate_photo_quality(
             "required_count": QUALITY_REQUIRED_MARKER_COUNT,
             "detected_ids": detected_ids,
             "missing_ids": missing_ids,
+            "guidance": marker_guidance,
         },
+        "retake_tips": retake_tips,
         "issues": issues,
     }
 
@@ -869,20 +1492,71 @@ def _validate_quad_geometry(src_pts: np.ndarray) -> str | None:
     return None
 
 
+def _measure_rectified_marker_size_mm(
+    detected_map: dict[int, dict[str, Any]],
+    homography: np.ndarray,
+    px_per_mm: float,
+) -> float | None:
+    """Project detected marker corners through homography to cross-check physical marker side length (mm)."""
+    if px_per_mm <= 0.0:
+        return None
+    edge_lengths_mm: list[float] = []
+    for mid in ARUCO_REQUIRED_IDS:
+        info = detected_map.get(mid)
+        if not info:
+            continue
+        corners = np.asarray(info["corners_px"], dtype=np.float64).reshape(4, 2)
+        corners_h = np.hstack([corners, np.ones((4, 1), dtype=np.float64)])
+        proj = (homography @ corners_h.T).T
+        if np.any(np.abs(proj[:, 2]) < 1e-9):
+            continue
+        xy_mm = (proj[:, :2] / proj[:, 2:3]) / px_per_mm
+        for idx in range(4):
+            nxt = (idx + 1) % 4
+            edge_lengths_mm.append(
+                float(np.hypot(xy_mm[nxt, 0] - xy_mm[idx, 0], xy_mm[nxt, 1] - xy_mm[idx, 1]))
+            )
+    if not edge_lengths_mm:
+        return None
+    return float(np.median(edge_lengths_mm))
+
+
 def auto_calibrate_aruco(
     image_path: str,
     output_image_path: str,
     marker_center_dx_mm: float = 240.0,
     marker_center_dy_mm: float = 150.0,
     board_preset: str = "A4",
+    calibration_mode: str = "auto",
+    marker_size_mm: float | None = None,
+    preset_name: str | None = None,
+    mat_spec: str | None = None,
 ) -> dict[str, Any]:
-    """Detect 4 corner ArUco markers, run quality checks, and rectify photo into an mm orthophoto."""
+    """Detect 4 corner ArUco markers, run quality checks, and rectify photo into an mm orthophoto.
+
+    Supports both full calibration board mode (``calibration_mode="auto"``) and
+    standalone 4-marker-pad mode (``calibration_mode="marker_pads"`` with 40 mm or 80 mm pads).
+    """
     dx_mm = float(marker_center_dx_mm)
     dy_mm = float(marker_center_dy_mm)
     if not math.isfinite(dx_mm) or dx_mm <= 0.0:
         raise ValueError("marker_center_dx_mm must be a positive number.")
     if not math.isfinite(dy_mm) or dy_mm <= 0.0:
         raise ValueError("marker_center_dy_mm must be a positive number.")
+
+    norm_mode = "marker_pads" if str(calibration_mode).strip() == "marker_pads" else "auto"
+    resolved_marker_size_mm: float | None = None
+    if marker_size_mm is not None:
+        ms = float(marker_size_mm)
+        if not math.isfinite(ms) or ms <= 0.0:
+            raise ValueError("marker_size_mm must be a positive number when provided.")
+        resolved_marker_size_mm = round(ms, 2)
+    elif norm_mode == "auto":
+        board_key = str(board_preset).strip().upper()
+        if board_key in CALIBRATION_BOARD_PRESETS:
+            resolved_marker_size_mm = CALIBRATION_BOARD_PRESETS[board_key].marker_size_mm
+    else:
+        resolved_marker_size_mm = 40.0
 
     out_path = Path(str(output_image_path)).expanduser()
     if not out_path.parent.exists():
@@ -896,17 +1570,29 @@ def auto_calibrate_aruco(
     detected_list = [detected_map[mid] for mid in ARUCO_REQUIRED_IDS if mid in detected_map]
     detected_ids = quality["markers"]["detected_ids"]
     missing_ids = quality["markers"]["missing_ids"]
+    shooting_guidance = {
+        "has_issues": len(quality["issues"]) > 0,
+        "missing_markers": quality["markers"]["guidance"],
+        "retake_tips": quality["retake_tips"],
+    }
 
     base_payload: dict[str, Any] = {
         "unit": "mm",
+        "calibration_mode": norm_mode,
+        "calibration_mode_label": CALIBRATION_MODE_LABELS[norm_mode],
         "aruco_dict": ARUCO_DICT_NAME,
         "board_preset": str(board_preset),
+        "marker_size_mm": resolved_marker_size_mm,
+        "preset_name": str(preset_name).strip() if preset_name else None,
+        "mat_spec": str(mat_spec).strip() if mat_spec else None,
         "marker_center_dx_mm": round(dx_mm, 4),
         "marker_center_dy_mm": round(dy_mm, 4),
         "detected_marker_ids": detected_ids,
         "missing_marker_ids": missing_ids,
         "detected_markers": detected_list,
         "quality": quality,
+        "shooting_guidance": shooting_guidance,
+        "scale_check": None,
         "rectified_image_path": None,
         "rectified_width_px": None,
         "rectified_height_px": None,
@@ -981,6 +1667,26 @@ def auto_calibrate_aruco(
     proj_xy = proj[:, :2] / proj[:, 2:3]
     reproj_err_px = float(np.max(np.hypot(proj_xy[:, 0] - dst_pts[:, 0], proj_xy[:, 1] - dst_pts[:, 1])))
 
+    # Cross-check rectified physical marker side length against nominal marker_size_mm (catches unit/spacing typos).
+    scale_check: dict[str, Any] | None = None
+    observed_marker_mm = _measure_rectified_marker_size_mm(detected_map, homography, px_per_mm)
+    if observed_marker_mm is not None and resolved_marker_size_mm is not None and resolved_marker_size_mm > 0:
+        deviation_pct = abs(observed_marker_mm - resolved_marker_size_mm) / resolved_marker_size_mm * 100.0
+        scale_warning = deviation_pct > 15.0
+        scale_check = {
+            "expected_marker_size_mm": round(resolved_marker_size_mm, 2),
+            "observed_marker_size_mm": round(observed_marker_mm, 2),
+            "deviation_pct": round(deviation_pct, 2),
+            "warning": bool(scale_warning),
+            "message": (
+                f"按当前中心距推算标记黑框边长约 {observed_marker_mm:.1f} mm，"
+                f"与所选 {resolved_marker_size_mm:.0f} mm 偏差 {deviation_pct:.1f}%，"
+                "请核对实测中心距（单位 mm）及标记板是否按 100% 实际大小打印。"
+                if scale_warning
+                else None
+            ),
+        }
+
     rectified = cv2.warpPerspective(
         image_bgr,
         homography,
@@ -1000,6 +1706,7 @@ def auto_calibrate_aruco(
         **base_payload,
         "success": True,
         "failure_reason": None,
+        "scale_check": scale_check,
         "rectified_image_path": str(out_path.resolve()),
         "rectified_width_px": int(out_w),
         "rectified_height_px": int(out_h),

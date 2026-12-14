@@ -316,6 +316,7 @@ impl SidecarManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn extract_contour(
         &self,
         image_path: &str,
@@ -326,20 +327,56 @@ impl SidecarManager {
         tolerance_mm: f64,
         preview_max_dim: Option<i64>,
     ) -> Result<Value, String> {
-        self.call(
-            "extract_contour",
-            Some(json!({
-                "image_path": image_path,
-                "px_per_mm": px_per_mm,
-                "threshold": threshold,
-                "foreground_mode": foreground_mode,
-                "offset_mm": offset_mm,
-                "tolerance_mm": tolerance_mm,
-                "preview_max_dim": preview_max_dim,
-            })),
+        self.extract_contour_with_compensation(
+            image_path,
+            px_per_mm,
+            threshold,
+            foreground_mode,
+            offset_mm,
+            tolerance_mm,
+            preview_max_dim,
+            false,
+            None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_contour_with_compensation(
+        &self,
+        image_path: &str,
+        px_per_mm: f64,
+        threshold: i64,
+        foreground_mode: &str,
+        offset_mm: f64,
+        tolerance_mm: f64,
+        preview_max_dim: Option<i64>,
+        height_compensation_enabled: bool,
+        artifact_height_mm: Option<f64>,
+        shooting_distance_mm: Option<f64>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "image_path": image_path,
+            "px_per_mm": px_per_mm,
+            "threshold": threshold,
+            "foreground_mode": foreground_mode,
+            "offset_mm": offset_mm,
+            "tolerance_mm": tolerance_mm,
+            "preview_max_dim": preview_max_dim,
+            "height_compensation_enabled": height_compensation_enabled,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(h) = artifact_height_mm {
+                obj.insert("artifact_height_mm".to_string(), json!(h));
+            }
+            if let Some(d) = shooting_distance_mm {
+                obj.insert("shooting_distance_mm".to_string(), json!(d));
+            }
+        }
+        self.call("extract_contour", Some(payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn refit_manual_contour(
         &self,
         control_points_mm: &[[f64; 2]],
@@ -352,20 +389,59 @@ impl SidecarManager {
         offset_mm: f64,
         tolerance_mm: f64,
     ) -> Result<Value, String> {
-        self.call(
-            "refit_manual_contour",
-            Some(json!({
-                "control_points_mm": control_points_mm,
-                "px_per_mm": px_per_mm,
-                "image_width_px": image_width_px,
-                "image_height_px": image_height_px,
-                "threshold": threshold,
-                "foreground_mode": foreground_mode,
-                "resolved_foreground_mode": resolved_foreground_mode,
-                "offset_mm": offset_mm,
-                "tolerance_mm": tolerance_mm,
-            })),
+        self.refit_manual_contour_with_compensation(
+            control_points_mm,
+            px_per_mm,
+            image_width_px,
+            image_height_px,
+            threshold,
+            foreground_mode,
+            resolved_foreground_mode,
+            offset_mm,
+            tolerance_mm,
+            false,
+            None,
+            None,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn refit_manual_contour_with_compensation(
+        &self,
+        control_points_mm: &[[f64; 2]],
+        px_per_mm: f64,
+        image_width_px: i64,
+        image_height_px: i64,
+        threshold: i64,
+        foreground_mode: &str,
+        resolved_foreground_mode: &str,
+        offset_mm: f64,
+        tolerance_mm: f64,
+        height_compensation_enabled: bool,
+        artifact_height_mm: Option<f64>,
+        shooting_distance_mm: Option<f64>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "control_points_mm": control_points_mm,
+            "px_per_mm": px_per_mm,
+            "image_width_px": image_width_px,
+            "image_height_px": image_height_px,
+            "threshold": threshold,
+            "foreground_mode": foreground_mode,
+            "resolved_foreground_mode": resolved_foreground_mode,
+            "offset_mm": offset_mm,
+            "tolerance_mm": tolerance_mm,
+            "height_compensation_enabled": height_compensation_enabled,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(h) = artifact_height_mm {
+                obj.insert("artifact_height_mm".to_string(), json!(h));
+            }
+            if let Some(d) = shooting_distance_mm {
+                obj.insert("shooting_distance_mm".to_string(), json!(d));
+            }
+        }
+        self.call("refit_manual_contour", Some(payload))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -509,6 +585,21 @@ impl SidecarManager {
         )
     }
 
+    pub fn generate_marker_pads_pdf(
+        &self,
+        output_path: &str,
+        marker_size_mm: f64,
+    ) -> Result<Value, String> {
+        self.call(
+            "generate_marker_pads_pdf",
+            Some(json!({
+                "output_path": output_path,
+                "marker_size_mm": marker_size_mm,
+            })),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn auto_calibrate_aruco(
         &self,
         image_path: &str,
@@ -516,17 +607,31 @@ impl SidecarManager {
         marker_center_dx_mm: f64,
         marker_center_dy_mm: f64,
         board_preset: &str,
+        calibration_mode: &str,
+        marker_size_mm: Option<f64>,
+        preset_name: Option<&str>,
+        mat_spec: Option<&str>,
     ) -> Result<Value, String> {
-        self.call(
-            "auto_calibrate_aruco",
-            Some(json!({
-                "image_path": image_path,
-                "output_image_path": output_image_path,
-                "marker_center_dx_mm": marker_center_dx_mm,
-                "marker_center_dy_mm": marker_center_dy_mm,
-                "board_preset": board_preset,
-            })),
-        )
+        let mut payload = json!({
+            "image_path": image_path,
+            "output_image_path": output_image_path,
+            "marker_center_dx_mm": marker_center_dx_mm,
+            "marker_center_dy_mm": marker_center_dy_mm,
+            "board_preset": board_preset,
+            "calibration_mode": calibration_mode,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ms) = marker_size_mm {
+                obj.insert("marker_size_mm".to_string(), json!(ms));
+            }
+            if let Some(pn) = preset_name {
+                obj.insert("preset_name".to_string(), json!(pn));
+            }
+            if let Some(mspec) = mat_spec {
+                obj.insert("mat_spec".to_string(), json!(mspec));
+            }
+        }
+        self.call("auto_calibrate_aruco", Some(payload))
     }
 
     #[allow(clippy::too_many_arguments)]
