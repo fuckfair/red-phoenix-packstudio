@@ -56,6 +56,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0009_app_settings",
         sql: include_str!("../migrations/0009_app_settings.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_box_calculation",
+        sql: include_str!("../migrations/0010_box_calculation.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -570,6 +575,18 @@ impl DatabaseState {
             .lock()
             .map_err(|_| "database mutex poisoned".to_string())?;
         crate::tasks_db::update_task_conn(&mut conn, id, input)
+    }
+
+    pub fn save_task_box_design(
+        &self,
+        task_id: i64,
+        input: &crate::tasks_db::SaveTaskBoxDesignPayload,
+    ) -> Result<crate::tasks_db::TaskDetail, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::save_task_box_design_conn(&mut conn, task_id, input)
     }
 
     pub fn delete_task(&self, id: i64) -> Result<crate::tasks_db::DeletedTaskFiles, String> {
@@ -1818,14 +1835,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 9);
+        assert_eq!(v1, 10);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 9);
+        assert_eq!(v2, 10);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 9);
-        assert_eq!(status.applied_migrations, 9);
+        assert_eq!(status.schema_version, 10);
+        assert_eq!(status.applied_migrations, 10);
         assert!(!status.sqlite_version.is_empty());
 
         // Built-in placeholder EPE-DEFAULT must exist with draft status and 10/20/30/50mm specs.
@@ -2031,8 +2048,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v9 should succeed");
-        assert_eq!(ver, 9);
+        let ver = run_migrations(&mut conn).expect("upgrade to v10 should succeed");
+        assert_eq!(ver, 10);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
@@ -2419,5 +2436,156 @@ mod tests {
         assert!(v2_finalized.task.is_locked);
         assert!(!v2_finalized.task.finalize_forced);
         assert_eq!(v2_finalized.task.finalized_material_name, "无酸缓冲EVA-定版");
+    }
+
+    #[test]
+    fn box_design_persists_locks_on_finalize_and_inherits_on_new_version() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
+        run_migrations(&mut conn).expect("migrations should succeed");
+
+        let active_mat = create_material_conn(
+            &conn,
+            &MaterialInput {
+                name: "无酸EPE-定版".to_string(),
+                material_type: "cushion".to_string(),
+                grade: "EPE-30".to_string(),
+                supplier: "馆方库".to_string(),
+                density_kg_m3: Some(30.0),
+                thickness_specs_mm: vec![20.0, 30.0],
+                ph_value: Some(7.0),
+                test_report_no: "RP-LAB-100".to_string(),
+                test_report_valid_until: "2028-12-31".to_string(),
+                status: "active".to_string(),
+            },
+        )
+        .expect("create active material");
+
+        let created = crate::tasks_db::create_task_conn(
+            &mut conn,
+            &crate::tasks_db::TaskInput {
+                artifact_name: "明代青花梅瓶".to_string(),
+                task_code: "RP-BOX-001".to_string(),
+                artifact_type: "陶瓷器".to_string(),
+                length_mm: Some(260.0),
+                width_mm: Some(260.0),
+                height_mm: Some(380.0),
+                weight_g: Some(8500.0),
+                packaging_level: "grade_1".to_string(),
+                status: "designing".to_string(),
+                assignee: "李工".to_string(),
+                notes: "".to_string(),
+                material_id: Some(active_mat.id),
+                equipment_id: None,
+            },
+        )
+        .expect("create task");
+        assert!(!created.task.has_box_design);
+
+        // Save box design (liner 300x200x120 + buffer 20 + wall 10 => inner 340x240x160, outer 360x260x180)
+        let saved = crate::tasks_db::save_task_box_design_conn(
+            &mut conn,
+            created.task.id,
+            &crate::tasks_db::SaveTaskBoxDesignPayload {
+                box_design_json: r#"{"unit":"mm","outer_mm":{"length_mm":360,"width_mm":260,"height_mm":180}}"#
+                    .to_string(),
+                unit_outer_length_mm: 360.0,
+                unit_outer_width_mm: 260.0,
+                unit_outer_height_mm: 180.0,
+                unit_inner_length_mm: 340.0,
+                unit_inner_width_mm: 240.0,
+                unit_inner_height_mm: 160.0,
+                box_type: "clamshell_case".to_string(),
+                label_orientation: "keep_flat".to_string(),
+                label_fragile: true,
+                actor: "李工".to_string(),
+            },
+        )
+        .expect("save box design should succeed");
+
+        assert!(saved.task.has_box_design);
+        assert_eq!(saved.task.unit_outer_length_mm, Some(360.0));
+        assert_eq!(saved.task.unit_outer_width_mm, Some(260.0));
+        assert_eq!(saved.task.unit_outer_height_mm, Some(180.0));
+        assert_eq!(saved.task.unit_inner_length_mm, Some(340.0));
+        assert_eq!(saved.task.box_type, "clamshell_case");
+        assert_eq!(saved.task.label_orientation, "keep_flat");
+        assert!(saved.task.label_fragile);
+        assert!(saved
+            .audit_logs
+            .iter()
+            .any(|l| l.action == "box_design_saved"));
+
+        // Finalize & lock v1
+        let locked = crate::tasks_db::finalize_task_conn(
+            &mut conn,
+            &crate::tasks_db::FinalizeTaskInput {
+                task_id: saved.task.id,
+                actor: "李工".to_string(),
+                force_unfinalized: false,
+                override_reason: "".to_string(),
+            },
+        )
+        .expect("finalize v1");
+        assert!(locked.task.is_locked);
+
+        // Attempting to change box calculation on locked task MUST fail
+        let lock_err = crate::tasks_db::save_task_box_design_conn(
+            &mut conn,
+            locked.task.id,
+            &crate::tasks_db::SaveTaskBoxDesignPayload {
+                box_design_json: "{}".to_string(),
+                unit_outer_length_mm: 390.0,
+                unit_outer_width_mm: 290.0,
+                unit_outer_height_mm: 200.0,
+                unit_inner_length_mm: 370.0,
+                unit_inner_width_mm: 270.0,
+                unit_inner_height_mm: 180.0,
+                box_type: "clamshell_case".to_string(),
+                label_orientation: "this_way_up".to_string(),
+                label_fragile: true,
+                actor: "李工".to_string(),
+            },
+        )
+        .expect_err("locked task must reject box design edits");
+        assert!(lock_err.contains("已定稿锁定"));
+
+        // Create v2: inherits box design & label settings, unlocked for further edits
+        let v2 = crate::tasks_db::create_task_version_conn(
+            &mut conn,
+            locked.task.id,
+            "李工",
+            "调整缓冲余量",
+            None,
+            None,
+        )
+        .expect("create v2");
+        assert!(!v2.task.is_locked);
+        assert_eq!(v2.task.version_no, 2);
+        assert_eq!(v2.task.unit_outer_length_mm, Some(360.0));
+        assert_eq!(v2.task.box_type, "clamshell_case");
+        assert_eq!(v2.task.label_orientation, "keep_flat");
+
+        let v2_saved = crate::tasks_db::save_task_box_design_conn(
+            &mut conn,
+            v2.task.id,
+            &crate::tasks_db::SaveTaskBoxDesignPayload {
+                box_design_json: r#"{"unit":"mm","outer_mm":{"length_mm":390,"width_mm":290,"height_mm":210}}"#
+                    .to_string(),
+                unit_outer_length_mm: 390.0,
+                unit_outer_width_mm: 290.0,
+                unit_outer_height_mm: 210.0,
+                unit_inner_length_mm: 370.0,
+                unit_inner_width_mm: 270.0,
+                unit_inner_height_mm: 190.0,
+                box_type: "wooden_crate".to_string(),
+                label_orientation: "this_way_up".to_string(),
+                label_fragile: false,
+                actor: "李工".to_string(),
+            },
+        )
+        .expect("v2 box design update should succeed");
+        assert_eq!(v2_saved.task.unit_outer_length_mm, Some(390.0));
+        assert_eq!(v2_saved.task.box_type, "wooden_crate");
+        assert!(!v2_saved.task.label_fragile);
     }
 }

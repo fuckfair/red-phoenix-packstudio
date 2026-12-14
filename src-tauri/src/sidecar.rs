@@ -567,6 +567,7 @@ impl SidecarManager {
         equipment: Option<&Value>,
         layer_plan: Option<&Value>,
         nesting_result: Option<&Value>,
+        box_design: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -584,6 +585,7 @@ impl SidecarManager {
             "equipment": equipment,
             "layer_plan": layer_plan,
             "nesting_result": nesting_result,
+            "box_design": box_design,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -608,6 +610,7 @@ impl SidecarManager {
         equipment: Option<&Value>,
         layer_plan: Option<&Value>,
         nesting_result: Option<&Value>,
+        box_design: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -625,6 +628,7 @@ impl SidecarManager {
             "equipment": equipment,
             "layer_plan": layer_plan,
             "nesting_result": nesting_result,
+            "box_design": box_design,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -634,6 +638,60 @@ impl SidecarManager {
             obj.insert("chord_tolerance_mm".to_string(), json!(ct));
         }
         self.call("export_outsource_package", Some(payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn calculate_box_dimensions(
+        &self,
+        liner_length_mm: f64,
+        liner_width_mm: f64,
+        liner_height_mm: f64,
+        side_buffer_mm: f64,
+        vertical_buffer_mm: Option<f64>,
+        wall_thickness_mm: f64,
+        lid_height_ratio: f64,
+        weight_g: Option<f64>,
+        selected_box_type: Option<&str>,
+        liner_source: &str,
+    ) -> Result<Value, String> {
+        let payload = json!({
+            "liner_length_mm": liner_length_mm,
+            "liner_width_mm": liner_width_mm,
+            "liner_height_mm": liner_height_mm,
+            "side_buffer_mm": side_buffer_mm,
+            "vertical_buffer_mm": vertical_buffer_mm,
+            "wall_thickness_mm": wall_thickness_mm,
+            "lid_height_ratio": lid_height_ratio,
+            "weight_g": weight_g,
+            "selected_box_type": selected_box_type,
+            "liner_source": liner_source,
+        });
+        self.call("calculate_box_dimensions", Some(payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_labels_pdf(
+        &self,
+        output_path: &str,
+        items: &Value,
+        layout_mode: &str,
+        a4_preset: &str,
+        thermal_width_mm: f64,
+        thermal_height_mm: f64,
+        copies_per_task: i64,
+        show_cut_guides: bool,
+    ) -> Result<Value, String> {
+        let payload = json!({
+            "output_path": output_path,
+            "items": items,
+            "layout_mode": layout_mode,
+            "a4_preset": a4_preset,
+            "thermal_width_mm": thermal_width_mm,
+            "thermal_height_mm": thermal_height_mm,
+            "copies_per_task": copies_per_task,
+            "show_cut_guides": show_cut_guides,
+        });
+        self.call("generate_labels_pdf", Some(payload))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1112,6 +1170,7 @@ mod tests {
                 Some(&eq_val),
                 Some(&layer_plan),
                 Some(&nested),
+                None,
                 5.0,
                 0.5,
                 Some(0.1),
@@ -1140,6 +1199,7 @@ mod tests {
                 Some(&eq_val),
                 Some(&layer_plan),
                 Some(&nested),
+                None,
                 5.0,
                 0.5,
                 Some(0.1),
@@ -1152,6 +1212,63 @@ mod tests {
         assert!(zip_res["pdf_file"].as_str().unwrap().ends_with(".pdf"));
         assert!(!zip_res["bom_files"].as_array().unwrap().is_empty());
         let _ = std::fs::remove_file(&zip_path);
+
+        // Verify box calculation & label PDF over stdio RPC
+        let box_calc = manager
+            .calculate_box_dimensions(
+                300.0,
+                200.0,
+                120.0,
+                20.0,
+                Some(20.0),
+                10.0,
+                0.25,
+                Some(12500.0),
+                None,
+                "manual",
+            )
+            .expect("calculate_box_dimensions should succeed");
+        assert_eq!(box_calc["outer_mm"]["length_mm"].as_f64(), Some(360.0));
+        assert_eq!(box_calc["outer_mm"]["width_mm"].as_f64(), Some(260.0));
+        assert_eq!(box_calc["outer_mm"]["height_mm"].as_f64(), Some(180.0));
+        assert_eq!(
+            box_calc["recommended_box_type"].as_str(),
+            Some("clamshell_case")
+        );
+
+        let label_pdf_path = std::env::temp_dir().join(format!(
+            "packstudio_test_labels_{}.pdf",
+            std::process::id()
+        ));
+        let label_items = json!([
+            {
+                "task_code": "PS-0001",
+                "artifact_name": "西周青铜鼎",
+                "weight_g": 12500.0,
+                "unit_outer_length_mm": 360.0,
+                "unit_outer_width_mm": 260.0,
+                "unit_outer_height_mm": 180.0,
+                "box_type": "clamshell_case",
+                "label_orientation": "this_way_up",
+                "label_fragile": true
+            }
+        ]);
+        let label_res = manager
+            .generate_labels_pdf(
+                &label_pdf_path.display().to_string(),
+                &label_items,
+                "a4_grid",
+                "a4_2x4",
+                100.0,
+                70.0,
+                1,
+                true,
+            )
+            .expect("generate_labels_pdf should succeed");
+        assert!(label_pdf_path.is_file(), "label PDF should exist");
+        assert_eq!(label_res["page_count"].as_u64(), Some(1));
+        assert_eq!(label_res["overflow_detected"].as_bool(), Some(false));
+        let _ = std::fs::remove_file(&label_pdf_path);
 
         manager.shutdown();
     }

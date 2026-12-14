@@ -4,27 +4,45 @@ import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
+  BOX_TYPE_META,
+  computeBoxCalculationPreview,
+  deriveLinerDimsFromTaskDetail,
+  evaluateGbt23862TierLocal,
+} from "../lib/boxCalc";
+import {
   applyTrialGapAdjustment,
   createTask,
   createTaskVersion,
   createTrialFitting,
   deleteTask,
   deleteTrialFitting,
+  exportTaskJobSheetPdf,
   exportTaskRppack,
   finalizeTask,
+  generateTaskLabelsPdf,
   getTaskDetail,
   importTaskRppack,
   listEquipment,
   listMaterials,
   listTasks,
   markTaskPacked,
+  pickJobSheetPdfPath,
+  pickLabelPdfPath,
   pickRppackOpenPath,
   pickRppackSavePath,
   readTrialFittingPhotoObjectUrl,
+  saveTaskBoxDesign,
   saveTaskDraft,
   updateTask,
   uploadTrialFittingPhoto,
+  type BoxCalculationResult,
+  type BoxTypeCode,
   type EquipmentProfile,
+  type JobSheetPdfResult,
+  type LabelA4Preset,
+  type LabelLayoutMode,
+  type LabelOrientation,
+  type LabelsPdfResult,
   type MaterialProfile,
   type MaterialStatus,
   type PackagingLevel,
@@ -85,9 +103,42 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   finalized: "设计定稿锁定",
   finalized_forced_unfinalized_material: "未定版材料强制通过定稿",
   version_created: "新建设计版本",
+  box_design_saved: "保存箱体/囊匣计算",
   rppack_exported: "导出 .rppack",
   rppack_imported: "导入 .rppack",
 };
+
+const ORIENTATION_LABELS: Record<LabelOrientation, string> = {
+  this_way_up: "此面朝上（向上）",
+  keep_flat: "平放（禁侧放）",
+  no_invert: "严禁倒置",
+};
+
+const BOX_TYPE_SHORT_LABELS: Record<string, string> = {
+  clamshell_case: "囊匣",
+  wooden_crate: "木箱",
+  skid_wooden_crate: "滑木箱",
+  over_limit: "超档(>500kg)",
+};
+
+const A4_PRESET_OPTIONS: Array<{
+  code: LabelA4Preset;
+  label: string;
+  perPage: number;
+  labelW: number;
+  labelH: number;
+}> = [
+  { code: "a4_2x4", label: "A4 2×4（8枚/页 · 95×66 mm，推荐）", perPage: 8, labelW: 95, labelH: 66 },
+  { code: "a4_2x3", label: "A4 2×3（6枚/页 · 95×87 mm，大尺寸）", perPage: 6, labelW: 95, labelH: 87 },
+  { code: "a4_2x5", label: "A4 2×5（10枚/页 · 95×53 mm，紧凑）", perPage: 10, labelW: 95, labelH: 53 },
+];
+
+const THERMAL_QUICK_PRESETS: Array<{ label: string; widthMm: number; heightMm: number }> = [
+  { label: "100×70 mm（标准）", widthMm: 100, heightMm: 70 },
+  { label: "100×150 mm（竖版面单）", widthMm: 100, heightMm: 150 },
+  { label: "80×60 mm（中型）", widthMm: 80, heightMm: 60 },
+  { label: "70×50 mm（小型囊匣）", widthMm: 70, heightMm: 50 },
+];
 
 const ARTIFACT_TYPE_SUGGESTIONS = [
   "陶瓷器",
@@ -120,8 +171,38 @@ const filterLevel = ref<"all" | PackagingLevel>("all");
 
 // Right pane mode & sub-tab
 const isCreatingNew = ref<boolean>(false);
-const detailSubTab = ref<"info" | "trials" | "audit">("info");
+const detailSubTab = ref<"info" | "box" | "trials" | "audit">("info");
 const confirmDeleteId = ref<number | null>(null);
+
+// Box / Clamshell calculation form state (all dimensions strictly in mm)
+const boxLinerLengthMm = ref<number>(200);
+const boxLinerWidthMm = ref<number>(150);
+const boxLinerHeightMm = ref<number>(100);
+const boxLinerSource = ref<string>("manual");
+const boxLinerSourceNote = ref<string>("");
+const boxUniformBuffer = ref<boolean>(true);
+const boxSideBufferMm = ref<number>(15);
+const boxVerticalBufferMm = ref<number>(15);
+const boxWallThicknessMm = ref<number>(8);
+const boxLidHeightPct = ref<number>(25);
+const boxSelectedType = ref<BoxTypeCode>("clamshell_case");
+const boxLabelOrientation = ref<LabelOrientation>("this_way_up");
+const boxLabelFragile = ref<boolean>(true);
+const boxDirty = ref<boolean>(false);
+const lastJobSheetExport = ref<JobSheetPdfResult | null>(null);
+const lastLabelExport = ref<LabelsPdfResult | null>(null);
+
+// Batch label printing selection & modal state
+const batchSelectedIds = ref<number[]>([]);
+const showLabelModal = ref<boolean>(false);
+const labelModalTaskIds = ref<number[]>([]);
+const labelLayoutMode = ref<LabelLayoutMode>("a4_grid");
+const labelA4Preset = ref<LabelA4Preset>("a4_2x4");
+const labelThermalWidthMm = ref<number>(100);
+const labelThermalHeightMm = ref<number>(70);
+const labelCopiesPerTask = ref<number>(1);
+const labelShowCutGuides = ref<boolean>(true);
+const labelModalError = ref<string | null>(null);
 
 // Task form state
 const formArtifactName = ref<string>("");
@@ -241,6 +322,391 @@ const maxVersionInGroup = computed<number>(() => {
     selectedDetail.value.task.version_no
   );
 });
+
+const savedBoxDesign = computed<BoxCalculationResult | null>(() => {
+  const raw = selectedDetail.value?.task.box_design_json;
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as BoxCalculationResult;
+  } catch {
+    return null;
+  }
+});
+
+const derivedLinerHint = computed(() => {
+  if (!selectedDetail.value) return null;
+  return deriveLinerDimsFromTaskDetail(selectedDetail.value);
+});
+
+const liveBoxTier = computed(() => {
+  return evaluateGbt23862TierLocal(selectedDetail.value?.task.weight_g ?? null);
+});
+
+const liveBoxCalc = computed<BoxCalculationResult | null>(() => {
+  if (!selectedDetail.value) return null;
+  const effVert = boxUniformBuffer.value
+    ? Number(boxSideBufferMm.value)
+    : Number(boxVerticalBufferMm.value);
+  return computeBoxCalculationPreview({
+    linerLengthMm: Number(boxLinerLengthMm.value),
+    linerWidthMm: Number(boxLinerWidthMm.value),
+    linerHeightMm: Number(boxLinerHeightMm.value),
+    sideBufferMm: Number(boxSideBufferMm.value),
+    verticalBufferMm: effVert,
+    wallThicknessMm: Number(boxWallThicknessMm.value),
+    lidHeightRatio: Number(boxLidHeightPct.value) / 100,
+    weightG: selectedDetail.value.task.weight_g,
+    selectedBoxType: boxSelectedType.value,
+    linerSource: boxLinerSource.value,
+  });
+});
+
+const allFilteredChecked = computed<boolean>(() => {
+  if (filteredTasks.value.length === 0) return false;
+  const set = new Set(batchSelectedIds.value);
+  return filteredTasks.value.every((t) => set.has(t.id));
+});
+
+const labelModalTasks = computed<PackagingTask[]>(() => {
+  const idSet = new Set(labelModalTaskIds.value);
+  return tasks.value.filter((t) => idSet.has(t.id));
+});
+
+const labelPrintSummary = computed(() => {
+  const taskCnt = labelModalTasks.value.length;
+  const copies = Math.max(1, Math.min(20, Math.floor(Number(labelCopiesPerTask.value) || 1)));
+  const totalLabels = taskCnt * copies;
+  if (labelLayoutMode.value === "a4_grid") {
+    const preset =
+      A4_PRESET_OPTIONS.find((p) => p.code === labelA4Preset.value) ?? A4_PRESET_OPTIONS[0];
+    const pages = totalLabels > 0 ? Math.ceil(totalLabels / preset.perPage) : 0;
+    return {
+      totalLabels,
+      pages,
+      labelW: preset.labelW,
+      labelH: preset.labelH,
+      pageDesc: `A4 210×297 mm（${preset.perPage}枚/页）`,
+    };
+  }
+  const tw = Number(labelThermalWidthMm.value) || 100;
+  const th = Number(labelThermalHeightMm.value) || 70;
+  return {
+    totalLabels,
+    pages: totalLabels,
+    labelW: tw,
+    labelH: th,
+    pageDesc: `热敏单页 ${tw}×${th} mm`,
+  };
+});
+
+function formatBoxOuterDims(task: PackagingTask): string {
+  if (
+    task.unit_outer_length_mm !== null &&
+    task.unit_outer_width_mm !== null &&
+    task.unit_outer_height_mm !== null
+  ) {
+    return `${Number(task.unit_outer_length_mm.toFixed(1))}×${Number(
+      task.unit_outer_width_mm.toFixed(1)
+    )}×${Number(task.unit_outer_height_mm.toFixed(1))} mm`;
+  }
+  return "未计算";
+}
+
+function populateBoxFormFromDetail(detail: TaskDetail): void {
+  const t = detail.task;
+  boxLabelOrientation.value = t.label_orientation || "this_way_up";
+  boxLabelFragile.value = t.label_fragile ?? true;
+
+  if (t.box_design_json) {
+    try {
+      const saved = JSON.parse(t.box_design_json) as BoxCalculationResult;
+      if (saved?.inputs) {
+        boxLinerLengthMm.value = saved.inputs.liner_length_mm;
+        boxLinerWidthMm.value = saved.inputs.liner_width_mm;
+        boxLinerHeightMm.value = saved.inputs.liner_height_mm;
+        boxSideBufferMm.value = saved.inputs.side_buffer_mm;
+        boxVerticalBufferMm.value = saved.inputs.vertical_buffer_mm;
+        boxUniformBuffer.value =
+          Math.abs(saved.inputs.side_buffer_mm - saved.inputs.vertical_buffer_mm) < 1e-6;
+        boxWallThicknessMm.value = saved.inputs.wall_thickness_mm;
+        boxLidHeightPct.value =
+          saved.inputs.lid_height_pct ?? Math.round((saved.inputs.lid_height_ratio ?? 0.25) * 1000) / 10;
+        boxSelectedType.value = (saved.selected_box_type ||
+          saved.recommended_box_type ||
+          "clamshell_case") as BoxTypeCode;
+        boxLinerSource.value = saved.liner_source || "manual";
+        boxLinerSourceNote.value =
+          saved.liner_source === "layer_plan"
+            ? "已保存（来自当前分层方案）"
+            : saved.liner_source === "contour"
+              ? "已保存（来自提取轮廓与高度）"
+              : saved.liner_source === "task_dims"
+                ? "已保存（来自任务器物尺寸）"
+                : "已保存（手动输入内衬外尺寸）";
+        boxDirty.value = false;
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
+  // No saved box calculation yet: initialize from derived liner dims + GB/T 23862 recommended defaults
+  const derived = deriveLinerDimsFromTaskDetail(detail);
+  if (derived) {
+    boxLinerLengthMm.value = derived.length_mm;
+    boxLinerWidthMm.value = derived.width_mm;
+    boxLinerHeightMm.value = derived.height_mm;
+    boxLinerSource.value = derived.source;
+    boxLinerSourceNote.value = derived.sourceLabel;
+  } else {
+    boxLinerLengthMm.value = 200;
+    boxLinerWidthMm.value = 150;
+    boxLinerHeightMm.value = 100;
+    boxLinerSource.value = "manual";
+    boxLinerSourceNote.value = "默认示例内衬尺寸（可按实测直接修改）";
+  }
+
+  const tier = evaluateGbt23862TierLocal(t.weight_g);
+  const meta = BOX_TYPE_META[tier.recommendedBoxType];
+  boxSideBufferMm.value = meta.defaultSideBufferMm;
+  boxVerticalBufferMm.value = meta.defaultVerticalBufferMm;
+  boxUniformBuffer.value = true;
+  boxWallThicknessMm.value = meta.defaultWallThicknessMm;
+  boxLidHeightPct.value = Math.round(meta.defaultLidHeightRatio * 100);
+  boxSelectedType.value = tier.recommendedBoxType;
+  boxDirty.value = false;
+}
+
+function handleSyncLinerDimsFromTask(): void {
+  if (!selectedDetail.value || isSelectedLocked.value) return;
+  const derived = deriveLinerDimsFromTaskDetail(selectedDetail.value);
+  if (!derived) {
+    errorMessage.value = "当前任务暂无分层方案、轮廓或器物长宽高，请手动输入内衬外尺寸（mm）。";
+    return;
+  }
+  boxLinerLengthMm.value = derived.length_mm;
+  boxLinerWidthMm.value = derived.width_mm;
+  boxLinerHeightMm.value = derived.height_mm;
+  boxLinerSource.value = derived.source;
+  boxLinerSourceNote.value = derived.sourceLabel;
+  boxDirty.value = true;
+  noticeMessage.value = `已同步内衬外尺寸：${derived.length_mm} × ${derived.width_mm} × ${derived.height_mm} mm（${derived.sourceLabel}）。`;
+}
+
+function handleApplyRecommendedBoxDefaults(): void {
+  if (!selectedDetail.value || isSelectedLocked.value) return;
+  const tier = liveBoxTier.value;
+  const meta = BOX_TYPE_META[tier.recommendedBoxType];
+  boxSideBufferMm.value = meta.defaultSideBufferMm;
+  boxVerticalBufferMm.value = meta.defaultVerticalBufferMm;
+  boxUniformBuffer.value = true;
+  boxWallThicknessMm.value = meta.defaultWallThicknessMm;
+  boxLidHeightPct.value = Math.round(meta.defaultLidHeightRatio * 100);
+  boxSelectedType.value = tier.recommendedBoxType;
+  boxDirty.value = true;
+  noticeMessage.value = `已应用 GB/T 23862「${meta.label}」推荐参数（缓冲余量 ${meta.defaultSideBufferMm} mm、壁厚 ${meta.defaultWallThicknessMm} mm、盖高占比 ${Math.round(
+    meta.defaultLidHeightRatio * 100
+  )}%）。`;
+}
+
+async function handleSaveBoxDesign(): Promise<void> {
+  if (!selectedDetail.value || busyAction.value || isSelectedLocked.value) return;
+  if (!liveBoxCalc.value) {
+    errorMessage.value = "请填写有效的内衬外尺寸（大于 0 mm）、缓冲余量（≥ 0）、壁厚（≥ 0）与盖高占比（5%–90%）。";
+    return;
+  }
+  busyAction.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const taskId = selectedDetail.value.task.id;
+    const effVert = boxUniformBuffer.value
+      ? Number(boxSideBufferMm.value)
+      : Number(boxVerticalBufferMm.value);
+    const updated = await saveTaskBoxDesign({
+      task_id: taskId,
+      liner_length_mm: Number(boxLinerLengthMm.value),
+      liner_width_mm: Number(boxLinerWidthMm.value),
+      liner_height_mm: Number(boxLinerHeightMm.value),
+      side_buffer_mm: Number(boxSideBufferMm.value),
+      vertical_buffer_mm: effVert,
+      wall_thickness_mm: Number(boxWallThicknessMm.value),
+      lid_height_ratio: Number(boxLidHeightPct.value) / 100,
+      selected_box_type: boxSelectedType.value,
+      liner_source: boxLinerSource.value,
+      label_orientation: boxLabelOrientation.value,
+      label_fragile: boxLabelFragile.value,
+      actor: selectedDetail.value.task.assignee,
+    });
+    await loadAll(updated.task.id);
+    boxDirty.value = false;
+    noticeMessage.value = `已保存箱体计算结果：包装单元外尺寸 ${formatBoxOuterDims(
+      updated.task
+    )}（已同步写入任务与后续作业单 PDF）。`;
+    emit("db-updated");
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    busyAction.value = false;
+  }
+}
+
+async function handleExportTaskJobSheet(): Promise<void> {
+  if (!selectedDetail.value || busyAction.value || isTaskRunning("tasks:jobsheet")) return;
+  const t = selectedDetail.value.task;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  lastJobSheetExport.value = null;
+  busyAction.value = true;
+  try {
+    const defaultName = `${t.task_code}_${t.artifact_name}_v${t.version_no}_作业单.pdf`;
+    const savePath = await pickJobSheetPdfPath(defaultName);
+    if (!savePath) return;
+
+    await runAsyncTask(
+      {
+        key: "tasks:jobsheet",
+        label: "正在生成单页 A4 作业单 PDF（含箱体尺寸与二维码）…",
+        errorTitle: "作业单 PDF 生成失败",
+        successToast: (res) => `已导出作业单 PDF（${formatFileSize(res.file_size_bytes)}）。`,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async () => {
+        const res = await exportTaskJobSheetPdf(t.id, savePath);
+        lastJobSheetExport.value = res;
+        noticeMessage.value = `已导出作业单 PDF：${res.file_path}（${
+          res.has_box_design ? "已含箱体/囊匣尺寸计算" : "未保存箱体计算"
+        }）。`;
+        return res;
+      }
+    );
+  } finally {
+    busyAction.value = false;
+  }
+}
+
+function toggleBatchSelectTask(taskId: number): void {
+  const idx = batchSelectedIds.value.indexOf(taskId);
+  if (idx >= 0) {
+    batchSelectedIds.value = batchSelectedIds.value.filter((id) => id !== taskId);
+  } else {
+    batchSelectedIds.value = [...batchSelectedIds.value, taskId];
+  }
+}
+
+function toggleBatchSelectAll(): void {
+  if (allFilteredChecked.value) {
+    const filteredSet = new Set(filteredTasks.value.map((t) => t.id));
+    batchSelectedIds.value = batchSelectedIds.value.filter((id) => !filteredSet.has(id));
+  } else {
+    const merged = new Set(batchSelectedIds.value);
+    for (const t of filteredTasks.value) merged.add(t.id);
+    batchSelectedIds.value = Array.from(merged);
+  }
+}
+
+function openLabelPrintModal(explicitTaskIds?: number[]): void {
+  labelModalError.value = null;
+  lastLabelExport.value = null;
+  if (explicitTaskIds && explicitTaskIds.length > 0) {
+    labelModalTaskIds.value = [...explicitTaskIds];
+  } else if (batchSelectedIds.value.length > 0) {
+    labelModalTaskIds.value = [...batchSelectedIds.value];
+  } else if (selectedDetail.value) {
+    labelModalTaskIds.value = [selectedDetail.value.task.id];
+  } else if (filteredTasks.value.length > 0) {
+    labelModalTaskIds.value = [filteredTasks.value[0].id];
+  } else {
+    labelModalTaskIds.value = [];
+  }
+  showLabelModal.value = true;
+}
+
+function toggleModalTaskId(taskId: number): void {
+  if (labelModalTaskIds.value.includes(taskId)) {
+    labelModalTaskIds.value = labelModalTaskIds.value.filter((id) => id !== taskId);
+  } else {
+    labelModalTaskIds.value = [...labelModalTaskIds.value, taskId];
+  }
+}
+
+function applyThermalPreset(widthMm: number, heightMm: number): void {
+  labelThermalWidthMm.value = widthMm;
+  labelThermalHeightMm.value = heightMm;
+}
+
+async function handleExportLabelsPdf(): Promise<void> {
+  if (busyAction.value || isTaskRunning("tasks:labels-pdf")) return;
+  labelModalError.value = null;
+
+  if (labelModalTaskIds.value.length === 0) {
+    labelModalError.value = "请至少勾选一个任务。";
+    return;
+  }
+  const copies = Math.floor(Number(labelCopiesPerTask.value) || 0);
+  if (copies < 1 || copies > 20) {
+    labelModalError.value = "每项打印份数必须在 1–20 之间。";
+    return;
+  }
+  if (labelLayoutMode.value === "thermal_single") {
+    const tw = Number(labelThermalWidthMm.value);
+    const th = Number(labelThermalHeightMm.value);
+    if (!Number.isFinite(tw) || tw < 50 || tw > 210) {
+      labelModalError.value = "热敏标签宽度必须在 50–210 mm 之间。";
+      return;
+    }
+    if (!Number.isFinite(th) || th < 35 || th > 297) {
+      labelModalError.value = "热敏标签高度必须在 35–297 mm 之间。";
+      return;
+    }
+  }
+
+  busyAction.value = true;
+  try {
+    const firstTask = labelModalTasks.value[0];
+    const defaultName =
+      labelModalTasks.value.length === 1 && firstTask
+        ? `${firstTask.task_code}_${firstTask.artifact_name}_标签.pdf`
+        : `PackStudio_批量包装单元标签_${labelModalTasks.value.length}项.pdf`;
+    const savePath = await pickLabelPdfPath(defaultName);
+    if (!savePath) return;
+
+    await runAsyncTask(
+      {
+        key: "tasks:labels-pdf",
+        label: `正在生成包装单元标签 PDF（共 ${labelPrintSummary.value.totalLabels} 枚）…`,
+        errorTitle: "包装单元标签 PDF 生成失败",
+        successToast: (res) =>
+          `已导出标签 PDF（${res.label_count} 枚 · ${res.page_count} 页 · ${formatFileSize(
+            res.file_size_bytes
+          )}）。`,
+        onError: (msg) => {
+          labelModalError.value = msg;
+        },
+      },
+      async () => {
+        const res = await generateTaskLabelsPdf({
+          outputPath: savePath,
+          taskIds: labelModalTaskIds.value,
+          layoutMode: labelLayoutMode.value,
+          a4Preset: labelA4Preset.value,
+          thermalWidthMm: Number(labelThermalWidthMm.value),
+          thermalHeightMm: Number(labelThermalHeightMm.value),
+          copiesPerTask: copies,
+          showCutGuides: labelShowCutGuides.value,
+        });
+        lastLabelExport.value = res;
+        noticeMessage.value = `已导出包装单元标签 PDF（${res.label_count} 枚，${res.page_count} 页，单枚 ${res.label_width_mm}×${res.label_height_mm} mm）：${res.file_path}`;
+        return res;
+      }
+    );
+  } finally {
+    busyAction.value = false;
+  }
+}
 
 function formatDims(task: PackagingTask): string {
   const parts = [task.length_mm, task.width_mm, task.height_mm];
@@ -444,6 +910,7 @@ function populateFormFromDetail(detail: TaskDetail): void {
   formMaterialId.value = t.material_id;
   formEquipmentId.value = t.equipment_id;
   trialOperator.value = t.assignee;
+  populateBoxFormFromDetail(detail);
   suppressDraftWatch = false;
 }
 
@@ -524,6 +991,7 @@ async function selectTaskById(taskId: number): Promise<void> {
   }
   errorMessage.value = null;
   lastRppackExport.value = null;
+  lastJobSheetExport.value = null;
   try {
     const detail = await getTaskDetail(taskId);
     selectedDetail.value = detail;
@@ -547,6 +1015,8 @@ async function loadAll(preferredTaskId?: number | null): Promise<void> {
     tasks.value = taskList;
     materials.value = matList;
     equipmentList.value = eqList;
+    const validIds = new Set(taskList.map((t) => t.id));
+    batchSelectedIds.value = batchSelectedIds.value.filter((id) => validIds.has(id));
 
     const targetId =
       preferredTaskId ?? props.selectedTaskId ?? selectedDetail.value?.task.id ?? null;
@@ -964,6 +1434,38 @@ watch(
   }
 );
 
+watch(boxUniformBuffer, (isUniform) => {
+  if (isUniform) {
+    boxVerticalBufferMm.value = boxSideBufferMm.value;
+  }
+});
+
+watch(boxSideBufferMm, (val) => {
+  if (boxUniformBuffer.value) {
+    boxVerticalBufferMm.value = val;
+  }
+});
+
+watch(
+  [
+    boxLinerLengthMm,
+    boxLinerWidthMm,
+    boxLinerHeightMm,
+    boxSideBufferMm,
+    boxVerticalBufferMm,
+    boxWallThicknessMm,
+    boxLidHeightPct,
+    boxSelectedType,
+    boxLabelOrientation,
+    boxLabelFragile,
+  ],
+  () => {
+    if (!suppressDraftWatch) {
+      boxDirty.value = true;
+    }
+  }
+);
+
 onMounted(() => {
   void loadAll(props.selectedTaskId ?? null);
 });
@@ -987,6 +1489,18 @@ onBeforeUnmount(() => {
           </p>
         </div>
         <div class="header-actions">
+          <button
+            type="button"
+            class="btn-secondary"
+            :disabled="busyAction || tasks.length === 0"
+            @click="openLabelPrintModal()"
+          >
+            {{
+              batchSelectedIds.length > 0
+                ? `批量打印标签 (${batchSelectedIds.length})`
+                : "打印标签 PDF"
+            }}
+          </button>
           <ActionButton
             type="button"
             class="btn-secondary"
@@ -1048,9 +1562,19 @@ onBeforeUnmount(() => {
         <table v-else class="data-table">
           <thead>
             <tr>
+              <th class="col-check">
+                <input
+                  type="checkbox"
+                  :checked="allFilteredChecked"
+                  aria-label="全选当前任务用于批量标签打印"
+                  title="全选/取消全选用于批量打印标签"
+                  @change="toggleBatchSelectAll"
+                />
+              </th>
               <th>编号 / 版本</th>
               <th>文物名称 / 类型</th>
-              <th>尺寸 (mm) / 重量</th>
+              <th>器物尺寸 / 重量</th>
+              <th>箱体 / 单元外尺寸</th>
               <th>包装等级</th>
               <th>状态</th>
               <th>设计进度</th>
@@ -1069,6 +1593,14 @@ onBeforeUnmount(() => {
               ]"
               @click="selectTaskById(task.id)"
             >
+              <td class="col-check" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="batchSelectedIds.includes(task.id)"
+                  :aria-label="`选择任务 ${task.task_code} 打印标签`"
+                  @change="toggleBatchSelectTask(task.id)"
+                />
+              </td>
               <td class="cell-code">
                 <div class="code-line">
                   <span class="mono-code">{{ task.task_code }}</span>
@@ -1083,6 +1615,17 @@ onBeforeUnmount(() => {
               <td>
                 <div class="mono-dim">{{ formatDims(task) }}</div>
                 <div class="sub-text">{{ formatWeight(task.weight_g) }}</div>
+              </td>
+              <td>
+                <template v-if="task.has_box_design">
+                  <div class="mono-dim">{{ formatBoxOuterDims(task) }}</div>
+                  <div class="sub-text">
+                    <span :class="['box-type-mini', { 'box-over': task.box_type === 'over_limit' || (task.weight_g ?? 0) > 500000 }]">
+                      {{ BOX_TYPE_SHORT_LABELS[task.box_type] || "已算箱" }}
+                    </span>
+                  </div>
+                </template>
+                <span v-else class="sub-text">未计算</span>
               </td>
               <td>
                 <span :class="['level-pill', `level-${task.packaging_level}`]">
@@ -1101,6 +1644,7 @@ onBeforeUnmount(() => {
                   <span :class="['dot', { on: task.has_contour }]" title="轮廓提取">廓</span>
                   <span :class="['dot', { on: task.has_layer_plan }]" title="分层内衬">层</span>
                   <span :class="['dot', { on: task.has_nesting }]" title="整板排版">排</span>
+                  <span :class="['dot', { on: task.has_box_design }]" title="箱体/囊匣尺寸">箱</span>
                   <span v-if="task.trial_count > 0" class="trial-count-chip">
                     试装 {{ task.trial_count }}
                   </span>
@@ -1183,6 +1727,24 @@ onBeforeUnmount(() => {
             >
               导出 .rppack
             </ActionButton>
+            <button
+              type="button"
+              class="btn-secondary"
+              :disabled="busyAction"
+              @click="openLabelPrintModal([selectedDetail.task.id])"
+            >
+              打印标签 PDF
+            </button>
+            <ActionButton
+              type="button"
+              class="btn-secondary"
+              task-key="tasks:jobsheet"
+              :disabled="busyAction"
+              loading-text="生成中…"
+              @click="handleExportTaskJobSheet"
+            >
+              导出作业单 PDF
+            </ActionButton>
 
             <button
               v-if="!isSelectedLocked"
@@ -1252,21 +1814,28 @@ onBeforeUnmount(() => {
               :class="['subtab-btn', { active: detailSubTab === 'info' }]"
               @click="detailSubTab = 'info'"
             >
-              基本信息与绑定
+              基本信息
+            </button>
+            <button
+              type="button"
+              :class="['subtab-btn', { active: detailSubTab === 'box' }]"
+              @click="detailSubTab = 'box'"
+            >
+              箱体 / 囊匣{{ selectedDetail.task.has_box_design ? " ✓" : "" }}
             </button>
             <button
               type="button"
               :class="['subtab-btn', { active: detailSubTab === 'trials' }]"
               @click="detailSubTab = 'trials'"
             >
-              试装记录 ({{ selectedDetail.trial_fittings.length }})
+              试装 ({{ selectedDetail.trial_fittings.length }})
             </button>
             <button
               type="button"
               :class="['subtab-btn', { active: detailSubTab === 'audit' }]"
               @click="detailSubTab = 'audit'"
             >
-              定稿与留痕 ({{ selectedDetail.audit_logs.length }})
+              留痕 ({{ selectedDetail.audit_logs.length }})
             </button>
           </div>
         </div>
@@ -1480,6 +2049,57 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <!-- Saved Box / Clamshell Result Summary inside Info Tab -->
+          <div v-if="!isCreatingNew && selectedDetail" class="design-summary-card box-summary-card">
+            <div class="box-summary-head">
+              <div class="card-section-title" style="margin: 0;">箱体 / 囊匣计算结果（GB/T 23862 · mm）</div>
+              <button type="button" class="btn-link" @click="detailSubTab = 'box'">
+                {{ isSelectedLocked ? "查看计算公式 →" : "配置 / 编辑箱体 →" }}
+              </button>
+            </div>
+            <template v-if="savedBoxDesign">
+              <div class="kv-grid" style="margin-top: 8px;">
+                <div class="kv-item">
+                  <span class="kv-label">包装单元外尺寸（供外箱装载）</span>
+                  <span class="kv-val mono-val">
+                    {{ savedBoxDesign.outer_mm.length_mm.toFixed(1) }} ×
+                    {{ savedBoxDesign.outer_mm.width_mm.toFixed(1) }} ×
+                    {{ savedBoxDesign.outer_mm.height_mm.toFixed(1) }} mm
+                  </span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">箱体内尺寸</span>
+                  <span class="kv-val mono-val">
+                    {{ savedBoxDesign.inner_mm.length_mm.toFixed(1) }} ×
+                    {{ savedBoxDesign.inner_mm.width_mm.toFixed(1) }} ×
+                    {{ savedBoxDesign.inner_mm.height_mm.toFixed(1) }} mm
+                  </span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">箱型 / 分档</span>
+                  <span class="kv-val">
+                    {{ savedBoxDesign.selected_box_label }}（{{ savedBoxDesign.tier_range_label }}）
+                  </span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">箱盖 / 箱身外高</span>
+                  <span class="kv-val mono-val">
+                    {{ savedBoxDesign.lid_split_mm.lid_outer_height_mm.toFixed(1) }} /
+                    {{ savedBoxDesign.lid_split_mm.base_outer_height_mm.toFixed(1) }} mm（{{
+                      savedBoxDesign.lid_split_mm.lid_height_pct.toFixed(1)
+                    }}%）
+                  </span>
+                </div>
+              </div>
+              <div v-if="savedBoxDesign.over_limit" class="box-alert-danger" style="margin-top: 8px;">
+                ⚠️ 超档警告：任务重量超过 GB/T 23862 滑木箱上限（500 kg），请采用专项重型结构箱并校核吊装承重。
+              </div>
+            </template>
+            <div v-else class="sub-text" style="margin-top: 6px;">
+              尚未保存箱体/囊匣计算结果。点击右上角「配置 / 编辑箱体」计算内外尺寸并写入任务与作业单 PDF。
+            </div>
+          </div>
+
           <div class="form-actions">
             <template v-if="isCreatingNew">
               <button type="submit" class="btn-secondary" :disabled="saving">
@@ -1536,7 +2156,293 @@ onBeforeUnmount(() => {
           </div>
         </form>
 
-        <!-- SUB-TAB 2: Trial Fitting Records -->
+        <!-- SUB-TAB 2: Box / Clamshell Dimension Calculator (mm, GB/T 23862) -->
+        <div v-else-if="selectedDetail && detailSubTab === 'box'" class="box-section">
+          <!-- GB/T 23862 Weight Tier Banner -->
+          <div class="gbt-card">
+            <div class="gbt-head">
+              <div>
+                <div class="card-section-title" style="margin: 0;">GB/T 23862 按重分档箱型建议</div>
+                <div class="sub-text">
+                  任务重量：<strong>{{ formatWeight(selectedDetail.task.weight_g) }}</strong>
+                  · 建议箱型：<strong>{{ liveBoxTier.recommendedBoxLabel }}</strong>（{{ liveBoxTier.tierRangeLabel }}）
+                </div>
+              </div>
+              <button
+                v-if="!isSelectedLocked"
+                type="button"
+                class="btn-secondary btn-sm"
+                @click="handleApplyRecommendedBoxDefaults"
+              >
+                应用推荐默认参数
+              </button>
+            </div>
+
+            <div class="tier-strip">
+              <div :class="['tier-cell', { active: liveBoxTier.tierCode === 'tier_1_clamshell' || liveBoxTier.tierCode === 'unspecified' }]">
+                <span class="tier-range">≤ 30 kg</span>
+                <span class="tier-name">囊匣</span>
+              </div>
+              <div :class="['tier-cell', { active: liveBoxTier.tierCode === 'tier_2_wooden_crate' }]">
+                <span class="tier-range">30–200 kg</span>
+                <span class="tier-name">木箱</span>
+              </div>
+              <div :class="['tier-cell', { active: liveBoxTier.tierCode === 'tier_3_skid_crate' }]">
+                <span class="tier-range">200–500 kg</span>
+                <span class="tier-name">滑木箱</span>
+              </div>
+              <div :class="['tier-cell tier-cell-danger', { active: liveBoxTier.overLimit }]">
+                <span class="tier-range">&gt; 500 kg</span>
+                <span class="tier-name">超档警告</span>
+              </div>
+            </div>
+
+            <div
+              v-for="warn in liveBoxCalc?.warnings ?? liveBoxTier.warnings"
+              :key="warn.code"
+              :class="warn.level === 'danger' ? 'box-alert-danger' : 'box-alert-warn'"
+            >
+              <strong>{{ warn.level === "danger" ? "⚠️" : "提示：" }} {{ warn.title }}</strong>
+              <div>{{ warn.message }}</div>
+            </div>
+          </div>
+
+          <fieldset :disabled="isSelectedLocked || busyAction" class="form-fieldset">
+            <!-- Liner Outer Dimensions -->
+            <div class="box-param-card">
+              <div class="box-summary-head">
+                <span class="card-section-title" style="margin: 0;">1. 内衬外尺寸（mm）</span>
+                <button
+                  v-if="!isSelectedLocked"
+                  type="button"
+                  class="btn-link"
+                  :disabled="!derivedLinerHint"
+                  @click="handleSyncLinerDimsFromTask"
+                >
+                  从当前任务内衬/轮廓同步
+                </button>
+              </div>
+              <div v-if="boxLinerSourceNote" class="sub-text" style="margin-bottom: 6px;">
+                数据来源：{{ boxLinerSourceNote }}
+              </div>
+              <div class="form-row-3">
+                <label class="field">
+                  <span class="field-label">内衬长 (mm)</span>
+                  <input
+                    v-model.number="boxLinerLengthMm"
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    class="input"
+                    @input="boxLinerSource = 'manual'"
+                  />
+                </label>
+                <label class="field">
+                  <span class="field-label">内衬宽 (mm)</span>
+                  <input
+                    v-model.number="boxLinerWidthMm"
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    class="input"
+                    @input="boxLinerSource = 'manual'"
+                  />
+                </label>
+                <label class="field">
+                  <span class="field-label">内衬高 (mm)</span>
+                  <input
+                    v-model.number="boxLinerHeightMm"
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    class="input"
+                    @input="boxLinerSource = 'manual'"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <!-- Adjustable Box Parameters -->
+            <div class="box-param-card">
+              <div class="card-section-title">2. 缓冲余量、壁厚与盖高占比（可调 · 单位 mm）</div>
+
+              <label class="inline-check-row">
+                <input v-model="boxUniformBuffer" type="checkbox" />
+                <span>六面统一缓冲余量（上下与四周余量相同）</span>
+              </label>
+
+              <div class="form-row-2" style="margin-top: 6px;">
+                <label class="field">
+                  <span class="field-label">
+                    {{ boxUniformBuffer ? "四周缓冲余量 (单侧, mm)" : "四周侧向余量 (单侧, mm)" }}
+                  </span>
+                  <input
+                    v-model.number="boxSideBufferMm"
+                    type="number"
+                    step="1"
+                    min="0"
+                    class="input"
+                  />
+                </label>
+                <label v-if="!boxUniformBuffer" class="field">
+                  <span class="field-label">上下缓冲余量 (单侧, mm)</span>
+                  <input
+                    v-model.number="boxVerticalBufferMm"
+                    type="number"
+                    step="1"
+                    min="0"
+                    class="input"
+                  />
+                </label>
+                <label class="field">
+                  <span class="field-label">箱壁厚度 (单壁, mm)</span>
+                  <input
+                    v-model.number="boxWallThicknessMm"
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    class="input"
+                  />
+                </label>
+                <label class="field">
+                  <span class="field-label">盖高占比 ({{ boxLidHeightPct }}%)</span>
+                  <div class="ratio-input-row">
+                    <input
+                      v-model.number="boxLidHeightPct"
+                      type="range"
+                      min="10"
+                      max="50"
+                      step="1"
+                      class="range-slider"
+                    />
+                    <input
+                      v-model.number="boxLidHeightPct"
+                      type="number"
+                      min="5"
+                      max="90"
+                      step="1"
+                      class="input ratio-num-input"
+                    />
+                  </div>
+                </label>
+              </div>
+
+              <div class="form-row-2" style="margin-top: 8px;">
+                <label class="field">
+                  <span class="field-label">选定箱型</span>
+                  <select v-model="boxSelectedType" class="input">
+                    <option value="clamshell_case">囊匣（≤ 30 kg）</option>
+                    <option value="wooden_crate">木箱（30–200 kg）</option>
+                    <option value="skid_wooden_crate">滑木箱（200–500 kg）</option>
+                    <option value="over_limit">超档专项重型箱（&gt; 500 kg）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">标签朝向标记</span>
+                  <select v-model="boxLabelOrientation" class="input">
+                    <option value="this_way_up">此面朝上（向上）</option>
+                    <option value="keep_flat">平放（禁侧放）</option>
+                    <option value="no_invert">严禁倒置</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="inline-check-row" style="margin-top: 8px;">
+                <input v-model="boxLabelFragile" type="checkbox" />
+                <span>标签印制「易碎轻放」破损玻璃杯标记（文物包装默认开启）</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <!-- Real-Time Transparent Results & Formula Breakdown -->
+          <div v-if="liveBoxCalc" class="box-result-card">
+            <div class="box-summary-head">
+              <span class="card-section-title" style="margin: 0;">3. 实时计算结果与透明公式（单位：mm）</span>
+              <span v-if="boxDirty && !isSelectedLocked" class="unsaved-pill">未保存修改</span>
+              <span v-else-if="selectedDetail.task.has_box_design" class="saved-pill">已写入任务</span>
+            </div>
+
+            <div class="box-kpi-grid">
+              <div class="box-kpi">
+                <span class="box-kpi-label">箱体内尺寸 (L×W×H)</span>
+                <span class="box-kpi-val">
+                  {{ liveBoxCalc.inner_mm.length_mm.toFixed(1) }} ×
+                  {{ liveBoxCalc.inner_mm.width_mm.toFixed(1) }} ×
+                  {{ liveBoxCalc.inner_mm.height_mm.toFixed(1) }} mm
+                </span>
+              </div>
+              <div class="box-kpi box-kpi-accent">
+                <span class="box-kpi-label">包装单元外尺寸（供外箱装载）</span>
+                <span class="box-kpi-val">
+                  {{ liveBoxCalc.outer_mm.length_mm.toFixed(1) }} ×
+                  {{ liveBoxCalc.outer_mm.width_mm.toFixed(1) }} ×
+                  {{ liveBoxCalc.outer_mm.height_mm.toFixed(1) }} mm
+                </span>
+              </div>
+              <div class="box-kpi">
+                <span class="box-kpi-label">箱盖 / 箱身外高</span>
+                <span class="box-kpi-val">
+                  盖 {{ liveBoxCalc.lid_split_mm.lid_outer_height_mm.toFixed(1) }} / 身
+                  {{ liveBoxCalc.lid_split_mm.base_outer_height_mm.toFixed(1) }} mm
+                </span>
+              </div>
+            </div>
+
+            <div class="formula-box">
+              <div class="formula-title">逐项计算公式明示（内衬 + 余量 + 壁厚）</div>
+              <div
+                v-for="item in liveBoxCalc.formulas"
+                :key="item.key"
+                class="formula-row"
+              >
+                <span class="formula-label">{{ item.label }}</span>
+                <span class="formula-expr">{{ item.expression }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="box-actions-bar">
+            <button
+              v-if="!isSelectedLocked"
+              type="button"
+              class="btn-primary"
+              :disabled="busyAction || !liveBoxCalc"
+              @click="handleSaveBoxDesign"
+            >
+              {{ busyAction ? "保存中…" : "保存箱体计算结果到任务" }}
+            </button>
+            <button
+              type="button"
+              class="btn-secondary"
+              :disabled="busyAction"
+              @click="openLabelPrintModal([selectedDetail.task.id])"
+            >
+              打印本任务标签 PDF
+            </button>
+            <ActionButton
+              type="button"
+              class="btn-secondary"
+              task-key="tasks:jobsheet"
+              :disabled="busyAction"
+              loading-text="导出中…"
+              @click="handleExportTaskJobSheet"
+            >
+              导出作业单 PDF
+            </ActionButton>
+          </div>
+
+          <div v-if="lastJobSheetExport" class="export-summary-box">
+            <div class="export-summary-title">已导出单页作业单 PDF</div>
+            <div class="export-summary-path">{{ lastJobSheetExport.file_path }}</div>
+            <div class="export-summary-meta">
+              {{ formatFileSize(lastJobSheetExport.file_size_bytes) }} ·
+              {{ lastJobSheetExport.has_box_design ? "已包含箱体/囊匣计算" : "无箱体计算" }} ·
+              二维码 {{ lastJobSheetExport.qr_content }}
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 3: Trial Fitting Records -->
         <div v-else-if="selectedDetail && detailSubTab === 'trials'" class="trials-section">
           <div v-if="!isSelectedLocked" class="trial-form-card">
             <div class="card-section-title">登记试装记录</div>
@@ -1880,6 +2786,191 @@ onBeforeUnmount(() => {
             @click="handleConfirmNewVersion"
           >
             创建 v{{ maxVersionInGroup + 1 }}
+          </ActionButton>
+        </div>
+      </div>
+    </div>
+
+    <!-- Batch Packaging Unit Label PDF Modal -->
+    <div v-if="showLabelModal" class="modal-backdrop" @click.self="showLabelModal = false">
+      <div class="modal-card modal-card-wide">
+        <h3 class="modal-title">打印包装单元标签 PDF（单位 mm）</h3>
+        <p class="modal-desc">
+          导出标准矢量 PDF（内嵌中文字体与任务编号二维码、朝向与易碎标记、重量及包装单元外尺寸），不直接连接打印机驱动。
+        </p>
+
+        <!-- Task Batch Selector -->
+        <div class="label-modal-section">
+          <div class="box-summary-head">
+            <span class="field-label">已选待打印任务（{{ labelModalTasks.length }} / {{ tasks.length }}）</span>
+            <div class="mini-btn-row">
+              <button
+                type="button"
+                class="btn-link"
+                @click="labelModalTaskIds = tasks.map((t) => t.id)"
+              >
+                全选全部
+              </button>
+              <button
+                type="button"
+                class="btn-link"
+                @click="labelModalTaskIds = selectedDetail ? [selectedDetail.task.id] : []"
+              >
+                仅当前任务
+              </button>
+            </div>
+          </div>
+          <div class="label-task-checklist">
+            <label
+              v-for="t in tasks"
+              :key="t.id"
+              class="label-task-row"
+            >
+              <input
+                type="checkbox"
+                :checked="labelModalTaskIds.includes(t.id)"
+                @change="toggleModalTaskId(t.id)"
+              />
+              <span class="mono-code">{{ t.task_code }}</span>
+              <span class="label-task-name">{{ t.artifact_name }}</span>
+              <span class="label-task-dims">{{ formatBoxOuterDims(t) }}</span>
+              <span class="sub-text">
+                {{ formatWeight(t.weight_g) }} · {{ ORIENTATION_LABELS[t.label_orientation || "this_way_up"].slice(0, 4)
+                }}{{ t.label_fragile ? " · 易碎" : "" }}
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Paper Layout Selector -->
+        <div class="label-modal-section">
+          <span class="field-label">标签纸版式</span>
+          <div class="layout-mode-tabs">
+            <button
+              type="button"
+              :class="['mode-pill-btn', { active: labelLayoutMode === 'a4_grid' }]"
+              @click="labelLayoutMode = 'a4_grid'"
+            >
+              A4 多枚拼版（210×297 mm）
+            </button>
+            <button
+              type="button"
+              :class="['mode-pill-btn', { active: labelLayoutMode === 'thermal_single' }]"
+              @click="labelLayoutMode = 'thermal_single'"
+            >
+              单枚热敏标签（尺寸可配）
+            </button>
+          </div>
+
+          <div v-if="labelLayoutMode === 'a4_grid'" class="layout-config-box">
+            <label class="field">
+              <span class="field-label">A4 拼版规格</span>
+              <select v-model="labelA4Preset" class="input">
+                <option v-for="opt in A4_PRESET_OPTIONS" :key="opt.code" :value="opt.code">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
+            <label class="inline-check-row" style="margin-top: 8px;">
+              <input v-model="labelShowCutGuides" type="checkbox" />
+              <span>显示虚线裁切辅助框</span>
+            </label>
+          </div>
+
+          <div v-else class="layout-config-box">
+            <div class="thermal-presets-row">
+              <button
+                v-for="tp in THERMAL_QUICK_PRESETS"
+                :key="tp.label"
+                type="button"
+                :class="[
+                  'thermal-preset-btn',
+                  {
+                    active:
+                      Number(labelThermalWidthMm) === tp.widthMm &&
+                      Number(labelThermalHeightMm) === tp.heightMm,
+                  },
+                ]"
+                @click="applyThermalPreset(tp.widthMm, tp.heightMm)"
+              >
+                {{ tp.label }}
+              </button>
+            </div>
+            <div class="form-row-2" style="margin-top: 8px;">
+              <label class="field">
+                <span class="field-label">热敏纸宽 (mm, 50–210)</span>
+                <input
+                  v-model.number="labelThermalWidthMm"
+                  type="number"
+                  min="50"
+                  max="210"
+                  step="1"
+                  class="input"
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">热敏纸高 (mm, 35–297)</span>
+                <input
+                  v-model.number="labelThermalHeightMm"
+                  type="number"
+                  min="35"
+                  max="297"
+                  step="1"
+                  class="input"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Copies & Preview Summary -->
+        <div class="form-row-2" style="align-items: end;">
+          <label class="field">
+            <span class="field-label">每个任务打印份数（1–20）</span>
+            <input
+              v-model.number="labelCopiesPerTask"
+              type="number"
+              min="1"
+              max="20"
+              step="1"
+              class="input"
+            />
+          </label>
+          <div class="label-summary-pill">
+            共 <strong>{{ labelPrintSummary.totalLabels }}</strong> 枚标签 ·
+            预计 <strong>{{ labelPrintSummary.pages }}</strong> 页 PDF ·
+            单枚 {{ labelPrintSummary.labelW }}×{{ labelPrintSummary.labelH }} mm
+          </div>
+        </div>
+
+        <div v-if="labelModalError" class="banner banner-err" style="margin-top: 8px;">
+          {{ labelModalError }}
+        </div>
+
+        <div v-if="lastLabelExport" class="export-summary-box" style="margin-top: 8px;">
+          <div class="export-summary-title">已导出包装单元标签 PDF</div>
+          <div class="export-summary-path">{{ lastLabelExport.file_path }}</div>
+          <div class="export-summary-meta">
+            {{ formatFileSize(lastLabelExport.file_size_bytes) }} ·
+            {{ lastLabelExport.label_count }} 枚标签 / {{ lastLabelExport.page_count }} 页 ·
+            单枚 {{ lastLabelExport.label_width_mm }}×{{ lastLabelExport.label_height_mm }} mm ·
+            {{ lastLabelExport.overflow_detected ? "存在溢出提示" : "版式校验无溢出" }}
+          </div>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" @click="showLabelModal = false">
+            关闭
+          </button>
+          <ActionButton
+            type="button"
+            class="btn-primary"
+            task-key="tasks:labels-pdf"
+            :disabled="busyAction || labelModalTasks.length === 0"
+            loading-text="正在生成标签 PDF…"
+            @click="handleExportLabelsPdf"
+          >
+            选择保存路径并导出标签 PDF
           </ActionButton>
         </div>
       </div>
@@ -2896,5 +3987,365 @@ button:disabled {
   justify-content: space-between;
   gap: 12px;
   font-size: 12.5px;
+}
+
+.col-check {
+  width: 30px;
+  text-align: center;
+}
+
+.box-type-mini {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e0f2fe;
+  color: #075985;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.box-type-mini.box-over {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.box-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gbt-card,
+.box-param-card,
+.box-result-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.box-summary-head,
+.gbt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tier-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tier-cell {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.tier-cell.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.tier-cell-danger.active {
+  border-color: #dc2626;
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.tier-range {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+}
+
+.tier-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.box-alert-danger {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.box-alert-warn {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.inline-check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.ratio-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.range-slider {
+  flex: 1;
+  min-width: 0;
+}
+
+.ratio-num-input {
+  width: 66px;
+  flex-shrink: 0;
+}
+
+.box-kpi-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.box-kpi {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.box-kpi-accent {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.28);
+}
+
+.box-kpi-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.box-kpi-val,
+.mono-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.formula-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.formula-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-bottom: 2px;
+}
+
+.formula-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 2px 0;
+  border-bottom: 1px dashed #e2e8f0;
+}
+
+.formula-row:last-child {
+  border-bottom: 0;
+}
+
+.formula-label {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.formula-expr {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: #334155;
+  text-align: right;
+  word-break: break-word;
+}
+
+.unsaved-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.saved-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.box-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.modal-card-wide {
+  width: 620px;
+  max-width: 94vw;
+}
+
+.label-modal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mini-btn-row {
+  display: flex;
+  gap: 10px;
+}
+
+.label-task-checklist {
+  max-height: 170px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+
+.label-task-row {
+  display: grid;
+  grid-template-columns: 20px auto 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.label-task-row:last-child {
+  border-bottom: 0;
+}
+
+.label-task-row:hover {
+  background: #f8fafc;
+}
+
+.label-task-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.label-task-dims {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.layout-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.mode-pill-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-pill-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.layout-config-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.thermal-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.thermal-preset-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  padding: 4px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.thermal-preset-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.label-summary-pill {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
 }
 </style>

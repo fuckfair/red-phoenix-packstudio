@@ -79,14 +79,15 @@ red-phoenix-packstudio/
 │   │   ├── ActionButton.vue          # 统一带加载动画与防重复点击按钮组件
 │   │   ├── GlobalFeedbackOverlay.vue # 全局非阻塞耗时进度提示（超过约 1s 自动浮现，支持百分比/不定进度）与中文错误/成功 Toast
 │   │   ├── ResizableRightPane.vue    # 统一右侧可调宽（320–720px）/可收起持久化侧栏容器（双击恢复默认宽度）
-│   │   ├── TasksWorkspace.vue        # 任务页签：任务增删改查、未保存草稿自动恢复、设计绑定、试装记录、未定版材料定稿校验与留痕、版本管理与 .rppack 导出导入
+│   │   ├── TasksWorkspace.vue        # 任务页签：任务增删改查、未保存草稿自动恢复、设计绑定、箱体/囊匣尺寸计算（GB/T 23862）、包装单元标签批量 PDF、试装记录、未定版材料定稿校验与留痕、版本管理与 .rppack 导出导入
 │   │   ├── CaptureWorkspace.vue      # 取型工作区：绑定任务上下文与锁定只读态、ArUco 标定、轮廓提取、分层内衬、整板排版与导出
 │   │   ├── MaterialsWorkspace.vue    # 材料库页签：材料档案增删改、板厚规格（mm）、检测报告及定版状态管理
 │   │   ├── EquipmentWorkspace.vue    # 设备库页签：振动刀/数控铣/激光/外协设备档案增删改（台面/切厚/刀宽 mm、输出格式与工艺约束）
 │   │   └── SettingsWorkspace.vue     # 设置与关于页签：一键备份/二次确认安全恢复（含恢复前自动留底）、每日定时自动备份（保留 7 份，支持 NAS 路径）、版本号与运行环境详情
 │   └── lib/
 │       ├── asyncTask.ts              # 统一异步加载状态管理、防连点去重、超 1s 进度反馈与中文错误格式化工具
-│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 任务/试装/留痕/项目/材料/设备、标定、轮廓、分层、排版与 .rppack 接口）
+│       ├── boxCalc.ts                # 箱体/囊匣透明尺寸计算与 GB/T 23862 重量分档本地实时预览工具（单位 mm）
+│       └── tauri.ts                  # Tauri 命令调用封装（侧车、SQLite 任务/箱体计算/标签 PDF/试装/留痕/项目/材料/设备、标定、轮廓、分层、排版与 .rppack 接口）
 ├── src-tauri/                        # Tauri 2 Rust 桌面壳
 │   ├── Cargo.toml                    # Rust 精确锁定依赖
 │   ├── Cargo.lock                    # Cargo 锁文件
@@ -106,7 +107,8 @@ red-phoenix-packstudio/
 │   │   ├── 0006_materials_and_layers.sql # 材料库表（内置 EPE-DEFAULT 未定版占位档案）与分层方案持久化字段
 │   │   ├── 0007_equipment_and_nesting.sql # 设备档案表（内置振动刀-默认、外协-默认）与排版持久化字段
 │   │   ├── 0008_tasks_and_trial_fittings.sql # 包装任务表、试装记录表、版本链与定稿审计留痕表
-│   │   └── 0009_app_settings.sql     # 系统设置、备份配置与崩溃恢复工作区会话表
+│   │   ├── 0009_app_settings.sql     # 系统设置、备份配置与崩溃恢复工作区会话表
+│   │   └── 0010_box_calculation.sql  # 箱体/囊匣内外尺寸计算结果（mm）、箱型与标签朝向/易碎标记字段
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
 │       ├── lib.rs                    # Tauri 初始化、应用信息/会话/备份/恢复/任务/取型/材料/设备/DXF 命令注册与集成/崩溃恢复测试
@@ -126,8 +128,10 @@ red-phoenix-packstudio/
     │   ├── layers.py                 # 分层内衬自动算层与逐层独立缩放/外扩间隙几何计算（mm）
     │   ├── nesting.py                # 矩形包围盒整板排版、自动分板、精确轮廓碰撞校验、工艺警示与排版 DXF 导出（mm）
     │   ├── qrcode_gen.py             # 纯 Python ISO/IEC 18004 任务二维码生成器（Byte 模式，ECC-M）
-    │   ├── pdf_fonts.py              # TrueType 中文字体子集嵌入与 /ToUnicode CMap 生成（作业单与标定板 PDF 共用）
-    │   ├── job_sheet.py              # 一页一任务 A4 作业单 PDF 生成（含样品照片、矢量轮廓、材料表、分层表、验收勾选与二维码）
+    │   ├── pdf_fonts.py              # TrueType 中文字体子集嵌入与 /ToUnicode CMap 生成（作业单、标签与标定板 PDF 共用）
+    │   ├── box_calc.py               # 箱体/囊匣内外尺寸透明公式计算与 GB/T 23862 按重分档箱型建议（mm）
+    │   ├── label_pdf.py              # 多页包装单元标签 PDF 生成（A4 多枚拼版 / 单枚热敏尺寸可配、矢量二维码与朝向/易碎图标）
+    │   ├── job_sheet.py              # 一页一任务 A4 作业单 PDF 生成（含样品照片、矢量轮廓、材料表、分层表、箱体尺寸、验收勾选与二维码）
     │   ├── outsource_pack.py         # 外协包 ZIP 打包（分层/排版 DXF + 作业单 PDF + 材料表 CSV/JSON + 清单说明）
     │   ├── project_package.py        # 本地单文件项目包 .rppack（ZIP 容器，含 manifest.json、照片、轮廓参数、图纸、作业单与 SHA-256 校验）
     │   ├── dxf_export.py             # ezdxf 毫米 DXF 导出（0.1mm 弦高抽稀、单层/一层一文件/一文件多图层、层号与材料未定版标记）
@@ -139,6 +143,7 @@ red-phoenix-packstudio/
         ├── test_dxf_export.py        # DXF 图层、毫米单位、方向一致性与尺寸精度单元测试
         ├── test_layers.py            # 分层算层、逐层改间隙/缩放、两种分层 DXF 导出、材料未定版标记与 0.1mm 抽稀单元测试
         ├── test_workshop.py          # 整板排版不重叠/自动分板、激光+EPE警告、QR解码、作业单 PDF 信息完整度与外协包 ZIP 单元测试
+        ├── test_box_label.py         # 箱体/囊匣手算公式核对、GB/T 23862 分档与超档告警、作业单联动及 A4/热敏标签 PDF 单元测试
         └── test_project_package.py   # .rppack 打包/解包无损恢复、SHA-256 防篡改、路径穿越防护与 RPC 单元测试
 ```
 
@@ -193,7 +198,7 @@ npm run tauri dev
      - 导出分层/单层 DXF（**一文件多图层** `L1_CUT/L1_MARK/L1_DIM…` 或 **一层一个文件** `*_L1.dxf…`，弦高误差 `≤ 0.1 mm`）；
      - 导出 **作业单 PDF（一页一任务 A4）**：含样品照片、矢量轮廓图与关键尺寸、材料表、分层表、间隙参数、设备档案名、试装验收勾选栏与任务二维码（内容为任务编号文本）；
      - 导出 **外协包 ZIP**：将分层/排版 DXF + 作业单 PDF + 材料表（CSV / JSON）及清单说明打包为 `.zip`。
-- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v9`，启用 `WAL` + `synchronous=FULL` 耐久模式），标定、轮廓、分层方案、排版、材料/设备档案、任务与工作区会话上下文均持久化至本地 SQLite，异常强杀重启后自动恢复。
+- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v10`，启用 `WAL` + `synchronous=FULL` 耐久模式），标定、轮廓、分层方案、排版、箱体/囊匣计算、材料/设备档案、任务与工作区会话上下文均持久化至本地 SQLite，异常强杀重启后自动恢复。
 - 在 **设置与关于** 页签中可完成：
   1. 配置备份目录（支持本地目录或 NAS 共享目录，如 `\\NAS\packstudio` / `/Volumes/NAS/packstudio`）及每日定时自动备份（默认保留最近 `7` 份，仅清理过期自动备份、不删手动备份）。
   2. 一键备份 SQLite（`VACUUM INTO` 一致性快照）与所有照片目录到带时间戳的文件夹并附带 SHA-256 校验清单。

@@ -15,6 +15,7 @@ import sys
 from typing import Any, TextIO
 
 from . import PROTOCOL_VERSION, SERVICE_NAME, __version__
+from .box_calc import calculate_box_dimensions
 from .calibration import (
     auto_calibrate_aruco,
     generate_calibration_board_pdf,
@@ -32,6 +33,7 @@ from .dxf_export import (
     export_layered_dxf,
 )
 from .job_sheet import generate_job_sheet_pdf
+from .label_pdf import generate_labels_pdf
 from .layers import generate_layer_plan
 from .nesting import (
     DEFAULT_MARGIN_MM,
@@ -286,6 +288,7 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 equipment=params.get("equipment"),
                 layer_plan=params.get("layer_plan"),
                 nesting_result=params.get("nesting_result"),
+                box_design=params.get("box_design"),
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
                 chord_tolerance_mm=float(
@@ -312,6 +315,7 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 equipment=params.get("equipment"),
                 layer_plan=params.get("layer_plan"),
                 nesting_result=params.get("nesting_result"),
+                box_design=params.get("box_design"),
                 photo_path=params.get("photo_path"),
                 photo_filename=params.get("photo_filename"),
                 offset_mm=float(params.get("offset_mm", 0.0)),
@@ -343,6 +347,42 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                     params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
                 ),
                 exported_at=exp_at,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "calculate_box_dimensions":
+            params = _require_params(request)
+            raw_vbuf = params.get("vertical_buffer_mm")
+            raw_wg = params.get("weight_g")
+            raw_sel = params.get("selected_box_type")
+            result = calculate_box_dimensions(
+                liner_length_mm=float(params["liner_length_mm"]),
+                liner_width_mm=float(params["liner_width_mm"]),
+                liner_height_mm=float(params["liner_height_mm"]),
+                side_buffer_mm=float(params.get("side_buffer_mm", 15.0)),
+                vertical_buffer_mm=float(raw_vbuf) if raw_vbuf is not None else None,
+                wall_thickness_mm=float(params.get("wall_thickness_mm", 8.0)),
+                lid_height_ratio=float(params.get("lid_height_ratio", 0.25)),
+                weight_g=float(raw_wg) if raw_wg is not None else None,
+                selected_box_type=str(raw_sel) if raw_sel is not None else None,
+                liner_source=str(params.get("liner_source", "manual")),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "generate_labels_pdf":
+            params = _require_params(request)
+            raw_gen_at = params.get("generated_at")
+            gen_at = str(raw_gen_at) if raw_gen_at is not None else None
+            result = generate_labels_pdf(
+                output_path=str(params["output_path"]),
+                items=params.get("items") or [],
+                layout_mode=str(params.get("layout_mode", "a4_grid")),
+                a4_preset=str(params.get("a4_preset", "a4_2x4")),
+                thermal_width_mm=float(params.get("thermal_width_mm", 100.0)),
+                thermal_height_mm=float(params.get("thermal_height_mm", 70.0)),
+                copies_per_task=int(params.get("copies_per_task", 1)),
+                show_cut_guides=bool(params.get("show_cut_guides", True)),
+                generated_at=gen_at,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

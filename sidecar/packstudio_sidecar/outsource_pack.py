@@ -55,6 +55,7 @@ def _build_bom_csv(
     tolerance_mm: float,
     warnings: list[dict[str, str]],
     exported_at: str,
+    box_design: Mapping[str, Any] | None = None,
 ) -> str:
     """Build UTF-8-with-BOM CSV string containing Material BOM, Sheet usage, and Layer schedule."""
     buf = io.StringIO()
@@ -165,9 +166,36 @@ def _build_bom_csv(
             str(pl.get("rotation_deg", 0)) if pl else "",
         ])
 
+    if isinstance(box_design, Mapping) and isinstance(box_design.get("outer_mm"), Mapping):
+        b_in = box_design.get("inputs") or {}
+        b_inner = box_design.get("inner_mm") or {}
+        b_outer = box_design.get("outer_mm") or {}
+        b_lid = box_design.get("lid_split_mm") or {}
+        writer.writerow([])
+        writer.writerow(["【四、箱体 / 囊匣尺寸计算（GB/T 23862 · mm）】"])
+        writer.writerow([
+            "建议箱型", "选定箱型", "重量分档",
+            "内衬外尺寸 (L×W×H mm)", "四周余量 (mm)", "上下余量 (mm)", "箱壁厚度 (mm)", "盖高占比 (%)",
+            "箱体内尺寸 (L×W×H mm)", "包装单元外尺寸 (L×W×H mm)", "箱盖外高 (mm)", "箱身外高 (mm)",
+        ])
+        writer.writerow([
+            str(box_design.get("recommended_box_label") or ""),
+            str(box_design.get("selected_box_label") or ""),
+            str(box_design.get("tier_range_label") or ""),
+            f"{float(b_in.get('liner_length_mm', 0)):.2f}×{float(b_in.get('liner_width_mm', 0)):.2f}×{float(b_in.get('liner_height_mm', 0)):.2f}",
+            f"{float(b_in.get('side_buffer_mm', 0)):.2f}",
+            f"{float(b_in.get('vertical_buffer_mm', 0)):.2f}",
+            f"{float(b_in.get('wall_thickness_mm', 0)):.2f}",
+            f"{float(b_in.get('lid_height_pct', 25.0)):.1f}",
+            f"{float(b_inner.get('length_mm', 0)):.2f}×{float(b_inner.get('width_mm', 0)):.2f}×{float(b_inner.get('height_mm', 0)):.2f}",
+            f"{float(b_outer.get('length_mm', 0)):.2f}×{float(b_outer.get('width_mm', 0)):.2f}×{float(b_outer.get('height_mm', 0)):.2f}",
+            f"{float(b_lid.get('lid_outer_height_mm', 0)):.2f}",
+            f"{float(b_lid.get('base_outer_height_mm', 0)):.2f}",
+        ])
+
     if warnings:
         writer.writerow([])
-        writer.writerow(["【四、工艺与材料提示】"])
+        writer.writerow(["【五、工艺与材料提示】"])
         writer.writerow(["级别", "标题", "说明"])
         for w in warnings:
             writer.writerow([w.get("level", ""), w.get("title", ""), w.get("message", "")])
@@ -184,6 +212,7 @@ def export_outsource_package(
     equipment: Mapping[str, Any] | None = None,
     layer_plan: Mapping[str, Any] | None = None,
     nesting_result: Mapping[str, Any] | None = None,
+    box_design: Mapping[str, Any] | None = None,
     photo_path: str | None = None,
     photo_filename: str | None = None,
     offset_mm: float = 0.0,
@@ -304,6 +333,7 @@ def export_outsource_package(
             equipment=eq,
             layer_plan=layer_plan,
             nesting_result=nesting_result,
+            box_design=box_design,
             offset_mm=float(offset_mm),
             tolerance_mm=float(tolerance_mm),
             chord_tolerance_mm=float(chord_tolerance_mm),
@@ -326,6 +356,7 @@ def export_outsource_package(
             tolerance_mm=float(tolerance_mm),
             warnings=warnings,
             exported_at=safe_time,
+            box_design=box_design,
         )
         bom_csv_path.write_text(bom_csv_text, encoding="utf-8")
 
@@ -376,6 +407,7 @@ def export_outsource_package(
                 if nesting_result
                 else None
             ),
+            "box_design": dict(box_design) if isinstance(box_design, Mapping) else None,
             "warnings": warnings,
         }
         bom_json_path.write_text(

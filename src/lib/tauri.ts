@@ -178,7 +178,103 @@ export interface JobSheetPdfResult {
   material_unfinalized: boolean;
   layer_count: number;
   sheet_count: number;
+  has_box_design?: boolean;
   warnings: ProcessWarning[];
+  generated_at: string;
+}
+
+export type BoxTypeCode = "clamshell_case" | "wooden_crate" | "skid_wooden_crate" | "over_limit";
+export type LabelOrientation = "this_way_up" | "keep_flat" | "no_invert";
+export type LabelLayoutMode = "a4_grid" | "thermal_single";
+export type LabelA4Preset = "a4_2x4" | "a4_2x3" | "a4_2x5";
+
+export interface BoxFormulaItem {
+  key: string;
+  label: string;
+  expression: string;
+  result_mm: number;
+}
+
+export interface BoxCalculationResult {
+  unit: "mm";
+  standard: string;
+  liner_source: string;
+  inputs: {
+    liner_length_mm: number;
+    liner_width_mm: number;
+    liner_height_mm: number;
+    side_buffer_mm: number;
+    vertical_buffer_mm: number;
+    uniform_buffer: boolean;
+    wall_thickness_mm: number;
+    lid_height_ratio: number;
+    lid_height_pct: number;
+  };
+  inner_mm: {
+    length_mm: number;
+    width_mm: number;
+    height_mm: number;
+  };
+  outer_mm: {
+    length_mm: number;
+    width_mm: number;
+    height_mm: number;
+  };
+  lid_split_mm: {
+    lid_height_ratio: number;
+    lid_height_pct: number;
+    lid_outer_height_mm: number;
+    base_outer_height_mm: number;
+    lid_inner_height_mm: number;
+    base_inner_height_mm: number;
+  };
+  weight_g: number | null;
+  weight_kg: number | null;
+  tier_code: string;
+  tier_range_label: string;
+  recommended_box_type: BoxTypeCode;
+  recommended_box_label: string;
+  selected_box_type: BoxTypeCode;
+  selected_box_label: string;
+  over_limit: boolean;
+  warnings: ProcessWarning[];
+  formulas: BoxFormulaItem[];
+}
+
+export interface SaveTaskBoxDesignInput {
+  task_id: number;
+  liner_length_mm: number;
+  liner_width_mm: number;
+  liner_height_mm: number;
+  side_buffer_mm: number;
+  vertical_buffer_mm: number | null;
+  wall_thickness_mm: number;
+  lid_height_ratio: number;
+  selected_box_type: BoxTypeCode | null;
+  liner_source: string;
+  label_orientation: LabelOrientation;
+  label_fragile: boolean;
+  actor: string;
+}
+
+export interface LabelsPdfResult {
+  file_path: string;
+  unit: "mm";
+  layout_mode: LabelLayoutMode;
+  a4_preset: LabelA4Preset | null;
+  page_width_mm: number;
+  page_height_mm: number;
+  label_width_mm: number;
+  label_height_mm: number;
+  page_count: number;
+  task_count: number;
+  copies_per_task: number;
+  label_count: number;
+  file_size_bytes: number;
+  max_overflow_mm: number;
+  overflow_detected: boolean;
+  qr_payloads: string[];
+  embedded_fonts: string[];
   generated_at: string;
 }
 
@@ -853,6 +949,7 @@ export async function generateJobSheetPdf(params: {
   equipment: EquipmentProfile | null;
   layerPlan: LayerPlanResult | null;
   nestingResult: NestingResult | null;
+  boxDesign?: BoxCalculationResult | null;
   offsetMm: number;
   toleranceMm: number;
   chordToleranceMm?: number | null;
@@ -869,6 +966,7 @@ export async function generateJobSheetPdf(params: {
     equipment: params.equipment,
     layerPlan: params.layerPlan,
     nestingResult: params.nestingResult,
+    boxDesign: params.boxDesign ?? null,
     offsetMm: params.offsetMm,
     toleranceMm: params.toleranceMm,
     chordToleranceMm: params.chordToleranceMm ?? null,
@@ -887,6 +985,7 @@ export async function exportOutsourcePackage(params: {
   equipment: EquipmentProfile | null;
   layerPlan: LayerPlanResult | null;
   nestingResult: NestingResult | null;
+  boxDesign?: BoxCalculationResult | null;
   offsetMm: number;
   toleranceMm: number;
   chordToleranceMm?: number | null;
@@ -903,6 +1002,7 @@ export async function exportOutsourcePackage(params: {
     equipment: params.equipment,
     layerPlan: params.layerPlan,
     nestingResult: params.nestingResult,
+    boxDesign: params.boxDesign ?? null,
     offsetMm: params.offsetMm,
     toleranceMm: params.toleranceMm,
     chordToleranceMm: params.chordToleranceMm ?? null,
@@ -999,12 +1099,23 @@ export interface PackagingTask {
   finalized_material_status: string;
   finalize_forced: boolean;
   finalize_override_reason: string;
+  box_design_json: string | null;
+  unit_outer_length_mm: number | null;
+  unit_outer_width_mm: number | null;
+  unit_outer_height_mm: number | null;
+  unit_inner_length_mm: number | null;
+  unit_inner_width_mm: number | null;
+  unit_inner_height_mm: number | null;
+  box_type: string;
+  label_orientation: LabelOrientation;
+  label_fragile: boolean;
   created_at: string;
   updated_at: string;
   has_photo: boolean;
   has_contour: boolean;
   has_layer_plan: boolean;
   has_nesting: boolean;
+  has_box_design: boolean;
   trial_count: number;
   material_name: string | null;
   material_status: MaterialStatus | null;
@@ -1213,6 +1324,69 @@ export async function exportTaskRppack(
 
 export async function importTaskRppack(rppackPath: string): Promise<RppackImportResult> {
   return invoke<RppackImportResult>("import_task_rppack", { rppackPath });
+}
+
+export async function calculateBoxDimensions(params: {
+  linerLengthMm: number;
+  linerWidthMm: number;
+  linerHeightMm: number;
+  sideBufferMm: number;
+  verticalBufferMm?: number | null;
+  wallThicknessMm: number;
+  lidHeightRatio: number;
+  weightG?: number | null;
+  selectedBoxType?: BoxTypeCode | null;
+  linerSource?: string;
+}): Promise<BoxCalculationResult> {
+  return invoke<BoxCalculationResult>("calculate_box_dimensions", {
+    linerLengthMm: params.linerLengthMm,
+    linerWidthMm: params.linerWidthMm,
+    linerHeightMm: params.linerHeightMm,
+    sideBufferMm: params.sideBufferMm,
+    verticalBufferMm: params.verticalBufferMm ?? null,
+    wallThicknessMm: params.wallThicknessMm,
+    lidHeightRatio: params.lidHeightRatio,
+    weightG: params.weightG ?? null,
+    selectedBoxType: params.selectedBoxType ?? null,
+    linerSource: params.linerSource ?? "manual",
+  });
+}
+
+export async function saveTaskBoxDesign(input: SaveTaskBoxDesignInput): Promise<TaskDetail> {
+  return invoke<TaskDetail>("save_task_box_design", { input });
+}
+
+export async function pickLabelPdfPath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_label_pdf_path", { defaultFilename });
+}
+
+export async function generateTaskLabelsPdf(params: {
+  outputPath: string;
+  taskIds: number[];
+  layoutMode: LabelLayoutMode;
+  a4Preset: LabelA4Preset;
+  thermalWidthMm: number;
+  thermalHeightMm: number;
+  copiesPerTask: number;
+  showCutGuides: boolean;
+}): Promise<LabelsPdfResult> {
+  return invoke<LabelsPdfResult>("generate_task_labels_pdf", {
+    outputPath: params.outputPath,
+    taskIds: params.taskIds,
+    layoutMode: params.layoutMode,
+    a4Preset: params.a4Preset,
+    thermalWidthMm: params.thermalWidthMm,
+    thermalHeightMm: params.thermalHeightMm,
+    copiesPerTask: params.copiesPerTask,
+    showCutGuides: params.showCutGuides,
+  });
+}
+
+export async function exportTaskJobSheetPdf(
+  taskId: number,
+  outputPath: string
+): Promise<JobSheetPdfResult> {
+  return invoke<JobSheetPdfResult>("export_task_job_sheet_pdf", { taskId, outputPath });
 }
 
 export interface AppRuntimeInfo {
