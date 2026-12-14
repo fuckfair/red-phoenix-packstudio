@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from "vue";
 import ActionButton from "./components/ActionButton.vue";
+import BatchNestingWorkspace from "./components/BatchNestingWorkspace.vue";
 import CaptureWorkspace from "./components/CaptureWorkspace.vue";
+import CostReportWorkspace from "./components/CostReportWorkspace.vue";
 import EquipmentWorkspace from "./components/EquipmentWorkspace.vue";
 import GlobalFeedbackOverlay from "./components/GlobalFeedbackOverlay.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
@@ -19,7 +21,14 @@ import {
   type SidecarVersionInfo,
 } from "./lib/tauri";
 
-type TabKey = "tasks" | "capture" | "materials" | "equipment" | "settings";
+type TabKey =
+  | "tasks"
+  | "capture"
+  | "batch_nesting"
+  | "reports"
+  | "materials"
+  | "equipment"
+  | "settings";
 
 interface TabItem {
   key: TabKey;
@@ -29,6 +38,8 @@ interface TabItem {
 const tabs: TabItem[] = [
   { key: "tasks", label: "任务" },
   { key: "capture", label: "取型" },
+  { key: "batch_nesting", label: "拼板批次" },
+  { key: "reports", label: "成本报表" },
   { key: "materials", label: "材料库" },
   { key: "equipment", label: "设备库" },
   { key: "settings", label: "设置与关于" },
@@ -38,6 +49,9 @@ const activeTab = ref<TabKey>("tasks");
 const selectedTaskId = ref<number | null>(null);
 const activeCaptureProjectId = ref<number | null>(null);
 const recoveredTaskDraftJson = ref<string | null>(null);
+const pendingBatchTaskIds = ref<number[]>([]);
+const activeBatchRecallId = ref<number | null>(null);
+const activeReportMonth = ref<string | null>(null);
 const sessionReady = ref<boolean>(false);
 const restoreEpoch = ref<number>(0);
 
@@ -72,6 +86,22 @@ function handleBackToTask(taskId: number): void {
   activeTab.value = "tasks";
 }
 
+function handleOpenBatchNesting(taskIds: number[]): void {
+  activeBatchRecallId.value = null;
+  pendingBatchTaskIds.value = [...taskIds];
+  activeTab.value = "batch_nesting";
+}
+
+function handleOpenBatchRecord(batchId: number): void {
+  activeBatchRecallId.value = batchId;
+  activeTab.value = "batch_nesting";
+}
+
+function handleOpenReports(month: string): void {
+  activeReportMonth.value = month;
+  activeTab.value = "reports";
+}
+
 function handleTaskVersionCreated(newTask: PackagingTask): void {
   selectedTaskId.value = newTask.id;
   activeCaptureProjectId.value = newTask.capture_project_id;
@@ -89,6 +119,9 @@ function handleDataRestored(): void {
   selectedTaskId.value = null;
   activeCaptureProjectId.value = null;
   recoveredTaskDraftJson.value = null;
+  pendingBatchTaskIds.value = [];
+  activeBatchRecallId.value = null;
+  activeReportMonth.value = null;
   restoreEpoch.value += 1;
   void loadDatabaseStatus();
   void loadAppInfo();
@@ -224,6 +257,8 @@ onMounted(() => {
           :initial-draft-json="recoveredTaskDraftJson"
           @select-task="(id) => (selectedTaskId = id)"
           @open-task-design="handleOpenTaskDesign"
+          @open-batch-nesting="handleOpenBatchNesting"
+          @open-batch-record="handleOpenBatchRecord"
           @draft-changed="handleTaskDraftChanged"
           @db-updated="loadDatabaseStatus"
         />
@@ -235,6 +270,22 @@ onMounted(() => {
           @back-to-task="handleBackToTask"
           @task-version-created="handleTaskVersionCreated"
           @db-updated="loadDatabaseStatus"
+        />
+        <BatchNestingWorkspace
+          v-else-if="activeTab === 'batch_nesting'"
+          :key="`batch-${restoreEpoch}`"
+          :initial-task-ids="pendingBatchTaskIds"
+          :initial-batch-id="activeBatchRecallId"
+          @open-task="handleBackToTask"
+          @open-reports="handleOpenReports"
+          @db-updated="loadDatabaseStatus"
+        />
+        <CostReportWorkspace
+          v-else-if="activeTab === 'reports'"
+          :key="`reports-${restoreEpoch}`"
+          :initial-month="activeReportMonth"
+          @open-task="handleBackToTask"
+          @open-batch="handleOpenBatchRecord"
         />
         <MaterialsWorkspace
           v-else-if="activeTab === 'materials'"
@@ -362,10 +413,11 @@ onMounted(() => {
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  padding: 6px 15px;
+  padding: 6px 12px;
   border-radius: 7px;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease;
 }

@@ -308,6 +308,7 @@ export interface MaterialProfile {
   test_report_no: string;
   test_report_valid_until: string;
   status: MaterialStatus;
+  unit_price_cny_m2: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -323,6 +324,7 @@ export interface MaterialInput {
   test_report_no: string;
   test_report_valid_until: string;
   status: MaterialStatus;
+  unit_price_cny_m2: number | null;
 }
 
 export interface LayerOverrideInput {
@@ -1109,6 +1111,14 @@ export interface PackagingTask {
   box_type: string;
   label_orientation: LabelOrientation;
   label_fragile: boolean;
+  material_area_mm2: number | null;
+  material_cost_cny: number | null;
+  material_unit_price_cny_m2: number | null;
+  cost_material_name: string;
+  cost_sheet_thickness_mm: number | null;
+  cost_source_batch_id: number | null;
+  cost_source_batch_code: string;
+  cost_updated_at: string | null;
   created_at: string;
   updated_at: string;
   has_photo: boolean;
@@ -1406,7 +1416,14 @@ export interface AppRuntimeInfo {
 }
 
 export interface WorkspaceSessionState {
-  active_tab: "tasks" | "capture" | "materials" | "equipment" | "settings";
+  active_tab:
+    | "tasks"
+    | "capture"
+    | "batch_nesting"
+    | "reports"
+    | "materials"
+    | "equipment"
+    | "settings";
   selected_task_id: number | null;
   active_capture_project_id: number | null;
   task_draft_json: string | null;
@@ -1529,4 +1546,475 @@ export async function restoreFromBackup(
   confirmed: boolean
 ): Promise<RestoreResult> {
   return invoke<RestoreResult>("restore_from_backup", { backupPath, confirmed });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Task Nesting, Production Batches & Monthly Cost Reports (mm / 元)
+// ---------------------------------------------------------------------------
+
+export interface MultiNestedPartMm {
+  part_code: string;
+  task_id: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  task_status: TaskStatus | string;
+  is_unfinalized: boolean;
+  layer_index: number;
+  layer_code: string;
+  sheet_index: number;
+  x_mm: number;
+  y_mm: number;
+  placed_width_mm: number;
+  placed_height_mm: number;
+  rotation_deg: number;
+  thickness_mm: number;
+  offset_mm: number;
+  scale_ratio: number;
+  z_start_mm: number;
+  z_end_mm: number;
+  area_mm2: number;
+  perimeter_mm: number;
+  bbox_area_mm2: number;
+  bbox_share_ratio: number;
+  bbox_share_pct: number;
+  allocated_area_mm2: number;
+  allocated_area_m2: number;
+  allocated_cost_cny: number | null;
+  bbox_mm: BoundingBoxMm;
+  placed_polyline_mm: [number, number][];
+}
+
+export interface SheetTaskOwnershipSummary {
+  task_id: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  task_status: string;
+  is_unfinalized: boolean;
+  layer_codes: string[];
+  allocated_area_mm2: number;
+  allocated_area_m2: number;
+}
+
+export interface MultiNestedSheetMm {
+  sheet_index: number;
+  sheet_code: string;
+  sheet_length_mm: number;
+  sheet_width_mm: number;
+  sheet_area_mm2: number;
+  sheet_area_m2: number;
+  sheet_cost_cny: number | null;
+  part_count: number;
+  task_count: number;
+  tasks_on_sheet: SheetTaskOwnershipSummary[];
+  used_contour_area_mm2: number;
+  used_bbox_area_mm2: number;
+  utilization_pct: number;
+  bbox_utilization_pct: number;
+  collision_check: NestedSheetCollisionReport;
+  parts: MultiNestedPartMm[];
+}
+
+export interface MultiNestingUnplacedPart {
+  part_code: string;
+  task_id: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  layer_index: number;
+  layer_code: string;
+  width_mm: number;
+  height_mm: number;
+  usable_length_mm: number;
+  usable_width_mm: number;
+  reason: string;
+}
+
+export interface MultiNestingGroupResult {
+  group_index: number;
+  group_key: string;
+  group_label: string;
+  material_id: number | null;
+  material_name: string;
+  material_grade: string;
+  material_status: MaterialStatus | string;
+  material_unfinalized: boolean;
+  unit_price_cny_m2: number | null;
+  sheet_thickness_mm: number;
+  task_ids: number[];
+  task_count: number;
+  total_parts: number;
+  placed_count: number;
+  unplaced_count: number;
+  unplaced_parts: MultiNestingUnplacedPart[];
+  sheet_count: number;
+  total_sheet_area_mm2: number;
+  total_sheet_area_m2: number;
+  total_contour_area_mm2: number;
+  total_bbox_area_mm2: number;
+  total_material_cost_cny: number | null;
+  overall_utilization_pct: number;
+  overall_bbox_utilization_pct: number;
+  single_task_sheet_count: number;
+  sheets_saved: number;
+  single_task_utilization_pct: number;
+  single_task_bbox_utilization_pct: number;
+  utilization_gain_pct: number;
+  bbox_utilization_gain_pct: number;
+  collision_check: NestedSheetCollisionReport;
+  sheets: MultiNestedSheetMm[];
+}
+
+export interface MultiNestingTaskAllocation {
+  task_id: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  task_status: TaskStatus | string;
+  task_status_label: string;
+  is_unfinalized: boolean;
+  material_id: number | null;
+  material_name: string;
+  material_grade: string;
+  material_status: string;
+  sheet_thickness_mm: number;
+  layer_count: number;
+  total_layer_count: number;
+  bbox_area_mm2: number;
+  contour_area_mm2: number;
+  allocated_area_mm2: number;
+  allocated_area_m2: number;
+  unit_price_cny_m2: number | null;
+  material_cost_cny: number | null;
+  single_task_sheet_count: number;
+  single_task_sheet_area_mm2: number;
+  single_task_sheet_area_m2: number;
+  single_task_utilization_pct: number;
+  single_task_bbox_utilization_pct: number;
+  single_task_material_cost_cny: number | null;
+}
+
+export interface MultiNestingComparison {
+  batch_total_sheets: number;
+  single_task_total_sheets: number;
+  sheets_saved: number;
+  batch_overall_utilization_pct: number;
+  single_task_overall_utilization_pct: number;
+  utilization_gain_pct: number;
+  batch_overall_bbox_utilization_pct: number;
+  single_task_overall_bbox_utilization_pct: number;
+  bbox_utilization_gain_pct: number;
+  single_task_total_area_mm2: number;
+  single_task_total_area_m2: number;
+  sheet_area_saved_mm2: number;
+  sheet_area_saved_m2: number;
+  single_task_total_material_cost_cny: number;
+  material_cost_saved_cny: number;
+}
+
+export interface UnfinalizedTaskNotice {
+  task_id: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  status: string;
+  status_label: string;
+}
+
+export interface MultiTaskNestingResult {
+  unit: "mm";
+  cost_scope: "material_only";
+  cost_scope_note: string;
+  sheet_length_mm: number;
+  sheet_width_mm: number;
+  margin_mm: number;
+  part_gap_mm: number;
+  kerf_mm: number;
+  effective_gap_mm: number;
+  allow_rotation: boolean;
+  task_count: number;
+  group_count: number;
+  total_sheet_count: number;
+  total_placed_count: number;
+  total_unplaced_count: number;
+  has_unplaced: boolean;
+  total_allocated_area_mm2: number;
+  total_allocated_area_m2: number;
+  total_contour_area_mm2: number;
+  total_bbox_area_mm2: number;
+  total_material_cost_cny: number;
+  overall_utilization_pct: number;
+  overall_bbox_utilization_pct: number;
+  comparison: MultiNestingComparison;
+  collision_check: NestedSheetCollisionReport;
+  has_unfinalized_tasks: boolean;
+  unfinalized_tasks: UnfinalizedTaskNotice[];
+  has_unpriced_materials: boolean;
+  warnings: ProcessWarning[];
+  messages: string[];
+  unplaced_parts: MultiNestingUnplacedPart[];
+  groups: MultiNestingGroupResult[];
+  task_allocations: MultiNestingTaskAllocation[];
+}
+
+export interface MultiNestedDxfSheetFile {
+  file_path: string;
+  file_name: string;
+  group_label: string;
+  material_name: string;
+  sheet_thickness_mm: number;
+  sheet_index: number;
+  part_count: number;
+  ownership_summary: string;
+}
+
+export interface MultiNestedDxfExportResult {
+  unit: "mm";
+  dxf_version: string;
+  batch_code: string;
+  sheet_count: number;
+  primary_path: string;
+  output_files: string[];
+  sheet_files: MultiNestedDxfSheetFile[];
+  total_raw_vertex_count: number;
+  total_decimated_vertex_count: number;
+  max_chord_error_mm: number;
+  has_unfinalized_tasks: boolean;
+}
+
+export interface NestingBatchSummary {
+  id: number;
+  batch_code: string;
+  batch_name: string;
+  batch_month: string;
+  equipment_id: number | null;
+  equipment_name: string;
+  sheet_length_mm: number;
+  sheet_width_mm: number;
+  margin_mm: number;
+  part_gap_mm: number;
+  kerf_mm: number;
+  allow_rotation: boolean;
+  task_count: number;
+  group_count: number;
+  total_sheet_count: number;
+  single_task_total_sheets: number;
+  sheets_saved: number;
+  overall_utilization_pct: number;
+  overall_bbox_utilization_pct: number;
+  single_task_utilization_pct: number;
+  single_task_bbox_utilization_pct: number;
+  total_allocated_area_mm2: number;
+  total_allocated_area_m2: number;
+  total_material_cost_cny: number;
+  has_unfinalized_tasks: boolean;
+  notes: string;
+  created_by: string;
+  created_at: string;
+  task_codes: string[];
+}
+
+export interface NestingBatchTaskRecord {
+  id: number;
+  batch_id: number;
+  task_id: number | null;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  task_status: string;
+  is_unfinalized: boolean;
+  material_id: number | null;
+  material_name: string;
+  material_status: string;
+  sheet_thickness_mm: number;
+  layer_count: number;
+  bbox_area_mm2: number;
+  contour_area_mm2: number;
+  allocated_area_mm2: number;
+  allocated_area_m2: number;
+  unit_price_cny_m2: number | null;
+  material_cost_cny: number | null;
+  single_task_sheet_count: number;
+  single_task_utilization_pct: number;
+  created_at: string;
+}
+
+export interface NestingBatchDetail {
+  batch: NestingBatchSummary;
+  tasks: NestingBatchTaskRecord[];
+  warnings_json: string | null;
+  result_json: string;
+}
+
+export interface SaveNestingBatchInput {
+  batch_name: string;
+  equipment_id: number | null;
+  equipment_name: string;
+  notes: string;
+  created_by: string;
+  result_json: string;
+}
+
+export interface CostReportMonthOption {
+  month: string;
+  is_current: boolean;
+  task_count: number;
+  batch_count: number;
+  total_area_m2: number;
+  total_cost_cny: number;
+}
+
+export interface MonthlyTaskCostItem {
+  task_id: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  status: TaskStatus | string;
+  material_id: number | null;
+  material_name: string;
+  material_grade: string;
+  material_status: string;
+  sheet_thickness_mm: number | null;
+  material_area_mm2: number;
+  material_area_m2: number;
+  unit_price_cny_m2: number | null;
+  material_cost_cny: number | null;
+  batch_id: number | null;
+  batch_code: string;
+  cost_updated_at: string;
+}
+
+export interface MonthlyMaterialCostRow {
+  material_key: string;
+  material_id: number | null;
+  material_name: string;
+  material_grade: string;
+  material_status: string;
+  unit_price_cny_m2: number | null;
+  task_count: number;
+  total_area_mm2: number;
+  total_area_m2: number;
+  total_cost_cny: number;
+  unpriced_task_count: number;
+  cost_share_pct: number;
+  tasks: MonthlyTaskCostItem[];
+}
+
+export interface MonthlyCostReport {
+  month: string;
+  is_current_month: boolean;
+  generated_at: string;
+  cost_scope_note: string;
+  total_task_count: number;
+  total_batch_count: number;
+  total_material_groups: number;
+  total_area_mm2: number;
+  total_area_m2: number;
+  total_cost_cny: number;
+  unpriced_task_count: number;
+  materials: MonthlyMaterialCostRow[];
+  tasks: MonthlyTaskCostItem[];
+}
+
+export interface CostReportCsvExportResult {
+  file_path: string;
+  month: string;
+  task_count: number;
+  material_group_count: number;
+  total_area_m2: number;
+  total_cost_cny: number;
+  file_size_bytes: number;
+}
+
+export async function runMultiTaskNesting(params: {
+  taskIds: number[];
+  equipmentId: number | null;
+  sheetLengthMm: number;
+  sheetWidthMm: number;
+  marginMm: number;
+  partGapMm: number;
+  allowRotation: boolean;
+}): Promise<MultiTaskNestingResult> {
+  return invoke<MultiTaskNestingResult>("run_multi_task_nesting", {
+    taskIds: params.taskIds,
+    equipmentId: params.equipmentId,
+    sheetLengthMm: params.sheetLengthMm,
+    sheetWidthMm: params.sheetWidthMm,
+    marginMm: params.marginMm,
+    partGapMm: params.partGapMm,
+    allowRotation: params.allowRotation,
+  });
+}
+
+export async function saveNestingBatch(
+  input: SaveNestingBatchInput
+): Promise<NestingBatchDetail> {
+  return invoke<NestingBatchDetail>("save_nesting_batch", { input });
+}
+
+export async function listNestingBatches(): Promise<NestingBatchSummary[]> {
+  return invoke<NestingBatchSummary[]>("list_nesting_batches");
+}
+
+export async function getNestingBatchDetail(batchId: number): Promise<NestingBatchDetail> {
+  return invoke<NestingBatchDetail>("get_nesting_batch_detail", { batchId });
+}
+
+export async function deleteNestingBatch(batchId: number): Promise<void> {
+  return invoke<void>("delete_nesting_batch", { batchId });
+}
+
+export async function pickMultiDxfExportDirectory(): Promise<string | null> {
+  return invoke<string | null>("pick_multi_dxf_export_directory");
+}
+
+export async function exportMultiTaskNestedDxf(params: {
+  outputDir: string;
+  multiNestingResult: MultiTaskNestingResult;
+  batchCode: string;
+  equipmentName: string;
+  chordToleranceMm?: number;
+}): Promise<MultiNestedDxfExportResult> {
+  return invoke<MultiNestedDxfExportResult>("export_multi_task_nested_dxf", {
+    outputDir: params.outputDir,
+    multiNestingResult: params.multiNestingResult,
+    batchCode: params.batchCode,
+    equipmentName: params.equipmentName,
+    chordToleranceMm: params.chordToleranceMm ?? 0.1,
+  });
+}
+
+export async function exportSavedBatchDxf(
+  batchId: number,
+  outputDir: string,
+  chordToleranceMm = 0.1
+): Promise<MultiNestedDxfExportResult> {
+  return invoke<MultiNestedDxfExportResult>("export_saved_batch_dxf", {
+    batchId,
+    outputDir,
+    chordToleranceMm,
+  });
+}
+
+export async function listCostReportMonths(): Promise<CostReportMonthOption[]> {
+  return invoke<CostReportMonthOption[]>("list_cost_report_months");
+}
+
+export async function getMonthlyCostReport(month: string): Promise<MonthlyCostReport> {
+  return invoke<MonthlyCostReport>("get_monthly_cost_report", { month });
+}
+
+export async function pickCostReportCsvPath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_cost_report_csv_path", { defaultFilename });
+}
+
+export async function exportMonthlyCostReportCsv(
+  month: string,
+  outputPath: string
+): Promise<CostReportCsvExportResult> {
+  return invoke<CostReportCsvExportResult>("export_monthly_cost_report_csv", {
+    month,
+    outputPath,
+  });
 }

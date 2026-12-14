@@ -1,4 +1,5 @@
 mod backup;
+mod batches_db;
 mod db;
 mod sidecar;
 mod tasks_db;
@@ -6,6 +7,10 @@ mod tasks_db;
 use backup::{
     BackupConfig, BackupEntrySummary, BackupPaths, BackupScheduler, CreateBackupResult,
     RestorePreview, RestoreResult, UpdateBackupConfigInput,
+};
+use batches_db::{
+    build_monthly_cost_report_csv, CostReportMonthOption, MonthlyCostReport, NestingBatchDetail,
+    NestingBatchSummary, SaveNestingBatchInput,
 };
 use db::{
     CaptureProject, DatabaseState, DatabaseStatus, EquipmentInput, EquipmentProfile,
@@ -786,6 +791,30 @@ fn resolve_optional_box_design_for_report(
     serde_json::from_str::<Value>(&raw).ok()
 }
 
+fn task_material_cost_value(task: &PackagingTask) -> Option<Value> {
+    if task.material_area_mm2.is_none()
+        && task.material_cost_cny.is_none()
+        && task.material_unit_price_cny_m2.is_none()
+    {
+        return None;
+    }
+    Some(json!({
+        "material_area_mm2": task.material_area_mm2,
+        "unit_price_cny_m2": task.material_unit_price_cny_m2,
+        "material_cost_cny": task.material_cost_cny,
+        "batch_code": task.cost_source_batch_code,
+    }))
+}
+
+fn resolve_optional_material_cost_for_report(
+    project_id: Option<i64>,
+    database: &DatabaseState,
+) -> Option<Value> {
+    let pid = project_id?;
+    let task = database.get_task_by_capture_project(pid).ok()??;
+    task_material_cost_value(&task)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn generate_job_sheet_pdf(
@@ -813,6 +842,7 @@ async fn generate_job_sheet_pdf(
         let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
         let resolved_box =
             resolve_optional_box_design_for_report(project_id, box_design, &database);
+        let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
         sidecar.generate_job_sheet_pdf(
             &output_path,
             &task_code,
@@ -825,6 +855,7 @@ async fn generate_job_sheet_pdf(
             layer_plan.as_ref(),
             nesting_result.as_ref(),
             resolved_box.as_ref(),
+            resolved_cost.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
@@ -862,6 +893,7 @@ async fn export_outsource_package(
         let (photo_path, photo_filename) = resolve_optional_photo_for_report(project_id, &database);
         let resolved_box =
             resolve_optional_box_design_for_report(project_id, box_design, &database);
+        let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
         sidecar.export_outsource_package(
             &output_path,
             &task_code,
@@ -874,6 +906,7 @@ async fn export_outsource_package(
             layer_plan.as_ref(),
             nesting_result.as_ref(),
             resolved_box.as_ref(),
+            resolved_cost.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
@@ -1197,6 +1230,7 @@ async fn export_task_job_sheet_pdf(
             .equipment
             .as_ref()
             .and_then(|e| serde_json::to_value(e).ok());
+        let cost_val = task_material_cost_value(&detail.task);
 
         sidecar.generate_job_sheet_pdf(
             &output_path,
@@ -1210,12 +1244,351 @@ async fn export_task_job_sheet_pdf(
             layer_plan.as_ref(),
             nesting_result.as_ref(),
             box_design.as_ref(),
+            cost_val.as_ref(),
             detail.project.offset_mm,
             detail.project.tolerance_mm,
             Some(0.1),
             &detail.project.calibration_mode,
             detail.project.px_per_mm,
         )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_multi_task_nesting(
+    task_ids: &[i64],
+    equipment_id: Option<i64>,
+    sheet_length_mm: f64,
+    sheet_width_mm: f64,
+    margin_mm: f64,
+    part_gap_mm: f64,
+    allow_rotation: bool,
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+) -> Result<Value, String> {
+    if task_ids.is_empty() {
+        return Err("请至少勾选 1 个任务再执行多任务拼板。".to_string());
+    }
+
+    let equipment_list = database.list_equipment()?;
+    let selected_eq = equipment_id
+        .and_then(|eid| equipment_list.iter().find(|e| e.id == eid).cloned());
+    let kerf_mm = selected_eq.as_ref().map(|e| e.kerf_mm).unwrap_or(0.0);
+    let eq_val = selected_eq
+        .as_ref()
+        .and_then(|e| serde_json::to_value(e).ok());
+
+    let mut task_payloads: Vec<Value> = Vec::with_capacity(task_ids.len());
+    for &tid in task_ids {
+        let detail = database.get_task_detail(tid)?;
+        let layer_design: Option<Value> = detail
+            .project
+            .layer_design_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let plan = layer_design
+            .as_ref()
+            .and_then(|v| v.get("plan"))
+            .filter(|v| !v.is_null());
+        let layers = plan
+            .and_then(|p| p.get("layers"))
+            .and_then(|v| v.as_array())
+            .filter(|arr| !arr.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "任务 {}（{}）尚未生成分层方案，请先在「取型」页生成分层后再参与拼板。",
+                    detail.task.task_code, detail.task.artifact_name
+                )
+            })?;
+        let sheet_thickness_mm = plan
+            .and_then(|p| p.get("sheet_thickness_mm"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                layer_design
+                    .as_ref()
+                    .and_then(|v| v.get("sheet_thickness_mm"))
+                    .and_then(|v| v.as_f64())
+            })
+            .or_else(|| {
+                layers
+                    .first()
+                    .and_then(|l| l.get("thickness_mm"))
+                    .and_then(|v| v.as_f64())
+            })
+            .unwrap_or(30.0);
+
+        let mat_val = match &detail.material {
+            Some(m) => serde_json::to_value(m).unwrap_or_else(|_| json!({})),
+            None => json!({
+                "id": Value::Null,
+                "name": "未指定材料",
+                "grade": "",
+                "status": "draft",
+                "unit_price_cny_m2": Value::Null,
+            }),
+        };
+
+        task_payloads.push(json!({
+            "task_id": detail.task.id,
+            "task_code": detail.task.task_code,
+            "artifact_name": detail.task.artifact_name,
+            "version_no": detail.task.version_no,
+            "status": detail.task.status,
+            "sheet_thickness_mm": sheet_thickness_mm,
+            "material": mat_val,
+            "layers": layers,
+        }));
+    }
+
+    let tasks_val = Value::Array(task_payloads);
+    sidecar.nest_multi_task_layers(
+        &tasks_val,
+        sheet_length_mm,
+        sheet_width_mm,
+        margin_mm,
+        part_gap_mm,
+        kerf_mm,
+        allow_rotation,
+        eq_val.as_ref(),
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn run_multi_task_nesting(
+    task_ids: Vec<i64>,
+    equipment_id: Option<i64>,
+    sheet_length_mm: f64,
+    sheet_width_mm: f64,
+    margin_mm: f64,
+    part_gap_mm: f64,
+    allow_rotation: bool,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        execute_multi_task_nesting(
+            &task_ids,
+            equipment_id,
+            sheet_length_mm,
+            sheet_width_mm,
+            margin_mm,
+            part_gap_mm,
+            allow_rotation,
+            &database,
+            &sidecar,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn save_nesting_batch(
+    input: SaveNestingBatchInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<NestingBatchDetail, String> {
+    database.save_nesting_batch(&input)
+}
+
+#[tauri::command]
+fn list_nesting_batches(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<NestingBatchSummary>, String> {
+    database.list_nesting_batches()
+}
+
+#[tauri::command]
+fn get_nesting_batch_detail(
+    batch_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<NestingBatchDetail, String> {
+    database.get_nesting_batch_detail(batch_id)
+}
+
+#[tauri::command]
+fn delete_nesting_batch(
+    batch_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    database.delete_nesting_batch(batch_id)
+}
+
+#[tauri::command]
+async fn pick_multi_dxf_export_directory(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("选择多任务拼板 DXF 导出目录（按板输出）")
+        .set_can_create_directories(true)
+        .blocking_pick_folder();
+
+    match selected {
+        None => Ok(None),
+        Some(dir_path) => {
+            let path = dir_path
+                .into_path()
+                .map_err(|err| format!("所选目录不是有效的本地路径: {err}"))?;
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+async fn export_multi_task_nested_dxf(
+    output_dir: String,
+    multi_nesting_result: Value,
+    batch_code: String,
+    equipment_name: String,
+    chord_tolerance_mm: Option<f64>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.export_multi_task_nested_dxf(
+            &output_dir,
+            &multi_nesting_result,
+            &batch_code,
+            &equipment_name,
+            chord_tolerance_mm,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_saved_batch_dxf(
+    batch_id: i64,
+    output_dir: String,
+    chord_tolerance_mm: Option<f64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_nesting_batch_detail(batch_id)?;
+        let parsed: Value = serde_json::from_str(&detail.result_json)
+            .map_err(|err| format!("历史批次拼板数据解析失败：{err}"))?;
+        sidecar.export_multi_task_nested_dxf(
+            &output_dir,
+            &parsed,
+            &detail.batch.batch_code,
+            &detail.batch.equipment_name,
+            chord_tolerance_mm,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn list_cost_report_months(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<CostReportMonthOption>, String> {
+    database.list_cost_report_months()
+}
+
+#[tauri::command]
+fn get_monthly_cost_report(
+    month: String,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<MonthlyCostReport, String> {
+    database.get_monthly_cost_report(&month)
+}
+
+#[tauri::command]
+async fn pick_cost_report_csv_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    let safe_name =
+        sanitize_default_filename_with_ext(&default_filename, "csv", "packstudio_cost_report.csv");
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导出月度耗材成本报表 (CSV)")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("CSV 表格文件", &["csv"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_csv_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("csv"))
+                .unwrap_or(false);
+            if !has_csv_ext {
+                path.set_extension("csv");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CostReportCsvExportResult {
+    file_path: String,
+    month: String,
+    task_count: i64,
+    material_group_count: i64,
+    total_area_m2: f64,
+    total_cost_cny: f64,
+    file_size_bytes: usize,
+}
+
+#[tauri::command]
+async fn export_monthly_cost_report_csv(
+    month: String,
+    output_path: String,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<CostReportCsvExportResult, String> {
+    let database = database.inner().clone();
+    run_blocking(move || {
+        let report = database.get_monthly_cost_report(&month)?;
+        let csv_content = build_monthly_cost_report_csv(&report);
+        let mut path = PathBuf::from(output_path.trim());
+        if path.as_os_str().is_empty() {
+            return Err("导出 CSV 路径不能为空".to_string());
+        }
+        let has_csv = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("csv"))
+            .unwrap_or(false);
+        if !has_csv {
+            path.set_extension("csv");
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                return Err(format!("导出目录不存在：{}", parent.display()));
+            }
+        }
+        let bytes = csv_content.as_bytes();
+        fs::write(&path, bytes).map_err(|err| format!("写入成本报表 CSV 失败：{err}"))?;
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        Ok(CostReportCsvExportResult {
+            file_path: canonical.display().to_string(),
+            month: report.month,
+            task_count: report.total_task_count,
+            material_group_count: report.total_material_groups,
+            total_area_m2: report.total_area_m2,
+            total_cost_cny: report.total_cost_cny,
+            file_size_bytes: bytes.len(),
+        })
     })
     .await
 }
@@ -1790,6 +2163,7 @@ fn parse_material_snapshot(val: &Value) -> Option<MaterialInput> {
             .and_then(|v| v.as_str())
             .unwrap_or("draft")
             .to_string(),
+        unit_price_cny_m2: obj.get("unit_price_cny_m2").and_then(|v| v.as_f64()),
     })
 }
 
@@ -2111,6 +2485,28 @@ fn import_rppack_into_database(
                 .get("label_fragile")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            material_area_mm2: task_obj.get("material_area_mm2").and_then(|v| v.as_f64()),
+            material_cost_cny: task_obj.get("material_cost_cny").and_then(|v| v.as_f64()),
+            material_unit_price_cny_m2: task_obj
+                .get("material_unit_price_cny_m2")
+                .and_then(|v| v.as_f64()),
+            cost_material_name: task_obj
+                .get("cost_material_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            cost_sheet_thickness_mm: task_obj
+                .get("cost_sheet_thickness_mm")
+                .and_then(|v| v.as_f64()),
+            cost_source_batch_code: task_obj
+                .get("cost_source_batch_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            cost_updated_at: task_obj
+                .get("cost_updated_at")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
             project_name,
             photo_path: orig_photo_dest,
             photo_filename: design_obj
@@ -2412,7 +2808,18 @@ fn get_workspace_session(
 ) -> Result<WorkspaceSessionState, String> {
     let active_tab = database
         .get_setting(SETTING_SESSION_ACTIVE_TAB)?
-        .filter(|s| matches!(s.as_str(), "tasks" | "capture" | "materials" | "equipment" | "settings"))
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "tasks"
+                    | "capture"
+                    | "batch_nesting"
+                    | "reports"
+                    | "materials"
+                    | "equipment"
+                    | "settings"
+            )
+        })
         .unwrap_or_else(|| "tasks".to_string());
     let selected_task_id = database
         .get_setting(SETTING_SESSION_SELECTED_TASK_ID)?
@@ -2438,7 +2845,13 @@ fn save_workspace_session(
     database: tauri::State<'_, DatabaseState>,
 ) -> Result<(), String> {
     let tab = match state.active_tab.as_str() {
-        "tasks" | "capture" | "materials" | "equipment" | "settings" => state.active_tab.as_str(),
+        "tasks"
+        | "capture"
+        | "batch_nesting"
+        | "reports"
+        | "materials"
+        | "equipment"
+        | "settings" => state.active_tab.as_str(),
         _ => "tasks",
     };
     database.set_setting(SETTING_SESSION_ACTIVE_TAB, tab)?;
@@ -2670,6 +3083,18 @@ pub fn run() {
             export_layered_dxf,
             nest_layers,
             export_nested_dxf,
+            run_multi_task_nesting,
+            save_nesting_batch,
+            list_nesting_batches,
+            get_nesting_batch_detail,
+            delete_nesting_batch,
+            pick_multi_dxf_export_directory,
+            export_multi_task_nested_dxf,
+            export_saved_batch_dxf,
+            list_cost_report_months,
+            get_monthly_cost_report,
+            pick_cost_report_csv_path,
+            export_monthly_cost_report_csv,
             pick_job_sheet_pdf_path,
             pick_outsource_zip_path,
             pick_label_pdf_path,
@@ -2825,6 +3250,7 @@ mod tests {
                 test_report_no: "ODD-2026-888".to_string(),
                 test_report_valid_until: "2029-12-31".to_string(),
                 status: "active".to_string(),
+                unit_price_cny_m2: Some(75.0),
             })
             .expect("create active material");
 
@@ -3296,6 +3722,330 @@ os._exit(137)
             bundled_mgr.shutdown();
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acceptance_multi_task_nesting_cost_allocation_batch_recall_and_monthly_report() {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "packstudio_acceptance_pack09_{}_{}",
+            std::process::id(),
+            epoch_ms
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("packstudio.db");
+        let database = DatabaseState::open_and_migrate(db_path).expect("open db");
+        let sidecar = SidecarManager::new(resolve_sidecar_dir());
+
+        // 1. Create two priced materials (CNY/m², material cost only)
+        let mat_epe = database
+            .create_material(&MaterialInput {
+                name: "馆藏EPE-30".to_string(),
+                material_type: "cushion".to_string(),
+                grade: "EPE-30A".to_string(),
+                supplier: "文保材料库".to_string(),
+                density_kg_m3: Some(30.0),
+                thickness_specs_mm: vec![20.0, 30.0, 50.0],
+                ph_value: Some(7.0),
+                test_report_no: "ODD-2026-30".to_string(),
+                test_report_valid_until: "2029-12-31".to_string(),
+                status: "active".to_string(),
+                unit_price_cny_m2: Some(60.0),
+            })
+            .expect("create EPE-30");
+
+        let mat_eva = database
+            .create_material(&MaterialInput {
+                name: "馆藏EVA-20".to_string(),
+                material_type: "cushion".to_string(),
+                grade: "EVA-20B".to_string(),
+                supplier: "文保材料库".to_string(),
+                density_kg_m3: Some(45.0),
+                thickness_specs_mm: vec![20.0, 30.0],
+                ph_value: Some(7.0),
+                test_report_no: "ODD-2026-20".to_string(),
+                test_report_valid_until: "2029-12-31".to_string(),
+                status: "active".to_string(),
+                unit_price_cny_m2: Some(100.0),
+            })
+            .expect("create EVA-20");
+
+        let eq = database.list_equipment().expect("list equipment")[0].clone();
+
+        let make_rect_layers_json = |mat_id: i64, w: f64, h: f64, count: usize, thick: f64| -> String {
+            let mut layers = Vec::new();
+            for i in 1..=count {
+                layers.push(json!({
+                    "layer_index": i,
+                    "layer_code": format!("L{i}"),
+                    "thickness_mm": thick,
+                    "offset_mm": 2.0,
+                    "scale_ratio": 1.0,
+                    "z_start_mm": (i - 1) as f64 * thick,
+                    "z_end_mm": i as f64 * thick,
+                    "bbox_mm": {
+                        "min_x_mm": 0.0, "min_y_mm": 0.0,
+                        "max_x_mm": w, "max_y_mm": h,
+                        "width_mm": w, "height_mm": h,
+                    },
+                    "area_mm2": w * h,
+                    "perimeter_mm": 2.0 * (w + h),
+                    "polyline_mm": [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
+                }));
+            }
+            json!({
+                "artifact_height_mm": count as f64 * thick,
+                "material_id": mat_id,
+                "sheet_thickness_mm": thick,
+                "export_mode": "multi_layer",
+                "plan": {
+                    "unit": "mm",
+                    "artifact_height_mm": count as f64 * thick,
+                    "sheet_thickness_mm": thick,
+                    "layer_count": count,
+                    "total_liner_height_mm": count as f64 * thick,
+                    "height_excess_mm": 0.0,
+                    "default_offset_mm": 2.0,
+                    "tolerance_mm": 0.5,
+                    "layers": layers,
+                }
+            })
+            .to_string()
+        };
+
+        let create_ready_task = |code: &str, name: &str, mat_id: i64, w: f64, h: f64, cnt: usize, thick: f64, finalize: bool| -> TaskDetail {
+            let created = database
+                .create_task(&TaskInput {
+                    artifact_name: name.to_string(),
+                    task_code: code.to_string(),
+                    artifact_type: "陶瓷器".to_string(),
+                    length_mm: Some(w),
+                    width_mm: Some(h),
+                    height_mm: Some(cnt as f64 * thick),
+                    weight_g: Some(1000.0),
+                    packaging_level: "grade_2".to_string(),
+                    status: "designing".to_string(),
+                    assignee: "张工".to_string(),
+                    notes: "".to_string(),
+                    material_id: Some(mat_id),
+                    equipment_id: Some(eq.id),
+                })
+                .expect("create task");
+            let ljson = make_rect_layers_json(mat_id, w, h, cnt, thick);
+            database
+                .save_capture_project(&SaveCaptureProjectInput {
+                    id: created.project.id,
+                    name: created.project.name.clone(),
+                    calibration_p1_x_px: None,
+                    calibration_p1_y_px: None,
+                    calibration_p2_x_px: None,
+                    calibration_p2_y_px: None,
+                    calibration_length_mm: None,
+                    px_per_mm: Some(2.0),
+                    threshold_value: 128,
+                    foreground_mode: "auto".to_string(),
+                    offset_mm: 2.0,
+                    tolerance_mm: 0.5,
+                    contour_result_json: None,
+                    manual_control_points_json: None,
+                    show_base_contour: true,
+                    show_offset_contour: true,
+                    show_bbox: true,
+                    edit_nodes_mode: true,
+                    calibration_mode: "auto".to_string(),
+                    board_preset: "A4".to_string(),
+                    marker_center_dx_mm: 240.0,
+                    marker_center_dy_mm: 150.0,
+                    calibration_params_json: None,
+                    layer_design_json: Some(ljson),
+                    nesting_design_json: None,
+                })
+                .expect("save layer design");
+            if finalize {
+                database
+                    .finalize_task(&FinalizeTaskInput {
+                        task_id: created.task.id,
+                        actor: "张工".to_string(),
+                        force_unfinalized: false,
+                        override_reason: "".to_string(),
+                    })
+                    .expect("finalize task")
+            } else {
+                database.get_task_detail(created.task.id).expect("reload task")
+            }
+        };
+
+        // 2. Create 3 tasks for same material & thickness (2 finalized/locked + 1 designing/unfinalized)
+        let t1 = create_ready_task("RP-N-001", "青铜爵", mat_epe.id, 300.0, 200.0, 2, 30.0, true);
+        let t2 = create_ready_task("RP-N-002", "白釉碗", mat_epe.id, 200.0, 200.0, 2, 30.0, true);
+        let t3 = create_ready_task("RP-N-003", "玉圭", mat_epe.id, 400.0, 150.0, 2, 30.0, false);
+
+        // 3. Run multi-task nesting on 1200x1000 mm sheet (1.2 m²)
+        let multi_res = execute_multi_task_nesting(
+            &[t1.task.id, t2.task.id, t3.task.id],
+            Some(eq.id),
+            1200.0,
+            1000.0,
+            10.0,
+            10.0,
+            true,
+            &database,
+            &sidecar,
+        )
+        .expect("multi-task nesting should succeed");
+
+        assert_eq!(multi_res["total_sheet_count"].as_i64(), Some(1));
+        assert_eq!(multi_res["comparison"]["single_task_total_sheets"].as_i64(), Some(3));
+        assert_eq!(multi_res["comparison"]["sheets_saved"].as_i64(), Some(2));
+        assert!(
+            multi_res["overall_utilization_pct"].as_f64().unwrap()
+                > multi_res["comparison"]["single_task_overall_utilization_pct"]
+                    .as_f64()
+                    .unwrap()
+                    * 2.5
+        );
+        assert_eq!(multi_res["collision_check"]["passed"].as_bool(), Some(true));
+        assert_eq!(multi_res["collision_check"]["overlap_pair_count"].as_i64(), Some(0));
+        assert_eq!(multi_res["has_unfinalized_tasks"].as_bool(), Some(true));
+
+        // 4. Save production batch -> writes area & material cost to ALL 3 tasks (including locked finalized ones!)
+        let saved_batch = database
+            .save_nesting_batch(&SaveNestingBatchInput {
+                batch_name: "三任务拼板验收批".to_string(),
+                equipment_id: Some(eq.id),
+                equipment_name: eq.name.clone(),
+                notes: "验收测试".to_string(),
+                created_by: "张工".to_string(),
+                result_json: multi_res.to_string(),
+                created_at_override: None,
+            })
+            .expect("save nesting batch should succeed");
+
+        assert_eq!(saved_batch.batch.task_count, 3);
+        assert_eq!(saved_batch.batch.total_sheet_count, 1);
+        assert!(saved_batch.batch.has_unfinalized_tasks);
+        assert!((saved_batch.batch.total_material_cost_cny - 72.0).abs() < 1e-6);
+
+        let t1_after = database.get_task_detail(t1.task.id).unwrap();
+        let t2_after = database.get_task_detail(t2.task.id).unwrap();
+        let t3_after = database.get_task_detail(t3.task.id).unwrap();
+        assert!((t1_after.task.material_area_mm2.unwrap() - 450000.0).abs() < 1e-2);
+        assert!((t1_after.task.material_cost_cny.unwrap() - 27.0).abs() < 1e-2);
+        assert!((t2_after.task.material_area_mm2.unwrap() - 300000.0).abs() < 1e-2);
+        assert!((t2_after.task.material_cost_cny.unwrap() - 18.0).abs() < 1e-2);
+        assert!((t3_after.task.material_area_mm2.unwrap() - 450000.0).abs() < 1e-2);
+        assert!((t3_after.task.material_cost_cny.unwrap() - 27.0).abs() < 1e-2);
+        assert_eq!(t1_after.task.cost_source_batch_code, saved_batch.batch.batch_code);
+
+        // 5. Recall saved batch & re-export DXF
+        let recalled = database
+            .get_nesting_batch_detail(saved_batch.batch.id)
+            .expect("recall batch");
+        let recalled_val: Value = serde_json::from_str(&recalled.result_json).unwrap();
+        let dxf_dir = root.join("dxf_out");
+        fs::create_dir_all(&dxf_dir).unwrap();
+        let dxf_exp = sidecar
+            .export_multi_task_nested_dxf(
+                &dxf_dir.display().to_string(),
+                &recalled_val,
+                &recalled.batch.batch_code,
+                &recalled.batch.equipment_name,
+                Some(0.1),
+            )
+            .expect("re-export DXF from recalled batch");
+        assert_eq!(dxf_exp["sheet_count"].as_i64(), Some(1));
+        assert!(Path::new(dxf_exp["primary_path"].as_str().unwrap()).is_file());
+
+        // 6. Export Job Sheet PDF for t1 & confirm material cost is embedded
+        let job_pdf = root.join("t1_jobsheet.pdf");
+        let cost_val = task_material_cost_value(&t1_after.task);
+        let mat_val = serde_json::to_value(t1_after.material.as_ref().unwrap()).unwrap();
+        let pdf_res = sidecar
+            .generate_job_sheet_pdf(
+                &job_pdf.display().to_string(),
+                &t1_after.task.task_code,
+                &t1_after.task.artifact_name,
+                None,
+                None,
+                None,
+                Some(&mat_val),
+                None,
+                None,
+                None,
+                None,
+                cost_val.as_ref(),
+                2.0,
+                0.5,
+                Some(0.1),
+                "auto",
+                Some(2.0),
+            )
+            .expect("generate job sheet with cost");
+        assert!(job_pdf.is_file());
+        assert_eq!(pdf_res["has_material_cost"].as_bool(), Some(true));
+
+        // 7. Create a 4th task in a historical month (2026-10) with EVA-20 (¥100/㎡) on 1000x1000 mm (1.0 m²)
+        let t4 = create_ready_task("RP-N-004", "历史青花罐", mat_eva.id, 250.0, 250.0, 2, 20.0, true);
+        let hist_res = execute_multi_task_nesting(
+            &[t4.task.id],
+            Some(eq.id),
+            1000.0,
+            1000.0,
+            10.0,
+            10.0,
+            true,
+            &database,
+            &sidecar,
+        )
+        .expect("historical nesting");
+        database
+            .save_nesting_batch(&SaveNestingBatchInput {
+                batch_name: "十月历史批次".to_string(),
+                equipment_id: Some(eq.id),
+                equipment_name: eq.name.clone(),
+                notes: "".to_string(),
+                created_by: "李工".to_string(),
+                result_json: hist_res.to_string(),
+                created_at_override: Some("2026-10-15 10:30:00".to_string()),
+            })
+            .expect("save historical batch");
+
+        // 8. Verify monthly cost reports (current month + historical month) and CSV export
+        let months = database.list_cost_report_months().expect("list months");
+        assert!(months.iter().any(|m| m.month == saved_batch.batch.batch_month));
+        assert!(months.iter().any(|m| m.month == "2026-10"));
+
+        let cur_report = database
+            .get_monthly_cost_report(&saved_batch.batch.batch_month)
+            .expect("current month report");
+        assert_eq!(cur_report.total_task_count, 3);
+        assert_eq!(cur_report.total_material_groups, 1);
+        assert!((cur_report.total_area_m2 - 1.2).abs() < 1e-6);
+        assert!((cur_report.total_cost_cny - 72.0).abs() < 1e-2);
+        assert_eq!(cur_report.materials[0].material_name, "馆藏EPE-30");
+        assert_eq!(cur_report.materials[0].task_count, 3);
+
+        let hist_report = database
+            .get_monthly_cost_report("2026-10")
+            .expect("historical month report");
+        assert_eq!(hist_report.total_task_count, 1);
+        assert!((hist_report.total_area_m2 - 1.0).abs() < 1e-6);
+        assert!((hist_report.total_cost_cny - 100.0).abs() < 1e-2);
+        assert_eq!(hist_report.materials[0].material_name, "馆藏EVA-20");
+
+        let csv_text = build_monthly_cost_report_csv(&cur_report);
+        assert!(csv_text.starts_with('\u{FEFF}'), "CSV must start with UTF-8 BOM for Excel");
+        assert!(csv_text.contains("馆藏EPE-30"));
+        assert!(csv_text.contains("RP-N-001"));
+        assert!(csv_text.contains("27.00"));
+        assert!(csv_text.contains("18.00"));
+        assert!(csv_text.contains("72.00"));
+
+        sidecar.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
 }

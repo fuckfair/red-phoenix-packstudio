@@ -56,6 +56,7 @@ const formPh = ref<string | number | null>("");
 const formReportNo = ref<string>("");
 const formReportValidUntil = ref<string>("");
 const formStatus = ref<MaterialStatus>("draft");
+const formUnitPrice = ref<string | number | null>("");
 
 function toTrimmedString(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -139,6 +140,7 @@ function populateFormFromMaterial(mat: MaterialProfile): void {
   formReportNo.value = mat.test_report_no ?? "";
   formReportValidUntil.value = mat.test_report_valid_until ?? "";
   formStatus.value = mat.status;
+  formUnitPrice.value = mat.unit_price_cny_m2 !== null ? mat.unit_price_cny_m2 : "";
   errorMessage.value = null;
   noticeMessage.value = null;
 }
@@ -157,6 +159,7 @@ function startCreateNew(): void {
   formReportNo.value = "";
   formReportValidUntil.value = "";
   formStatus.value = "draft";
+  formUnitPrice.value = "";
   errorMessage.value = null;
   noticeMessage.value = null;
 }
@@ -194,6 +197,16 @@ function buildPayload(): MaterialInput {
     ph = parsed;
   }
 
+  let unitPrice: number | null = null;
+  const priceRaw = toTrimmedString(formUnitPrice.value);
+  if (priceRaw !== "") {
+    const parsedPrice = Number(priceRaw);
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      throw new Error("材料单价必须为大于等于 0 的数值（元/㎡）。");
+    }
+    unitPrice = Math.round(parsedPrice * 100) / 100;
+  }
+
   return {
     name,
     material_type: formType.value,
@@ -205,6 +218,7 @@ function buildPayload(): MaterialInput {
     test_report_no: toTrimmedString(formReportNo.value),
     test_report_valid_until: toTrimmedString(formReportValidUntil.value),
     status: formStatus.value,
+    unit_price_cny_m2: unitPrice,
   };
 }
 
@@ -348,6 +362,7 @@ onMounted(() => {
               <th>类型</th>
               <th>供应商</th>
               <th>密度 (kg/m³)</th>
+              <th>单价 (元/㎡)</th>
               <th>板厚规格 (mm)</th>
               <th>pH</th>
               <th>检测报告与有效期</th>
@@ -377,6 +392,13 @@ onMounted(() => {
               <td>{{ item.supplier || "—" }}</td>
               <td class="num-cell">
                 {{ item.density_kg_m3 !== null ? item.density_kg_m3.toFixed(1) : "—" }}
+              </td>
+              <td class="num-cell">
+                {{
+                  item.unit_price_cny_m2 !== null
+                    ? `¥${item.unit_price_cny_m2.toFixed(2)}`
+                    : "未设置"
+                }}
               </td>
               <td>
                 <div class="spec-chips">
@@ -531,6 +553,19 @@ onMounted(() => {
               placeholder="例如 7.0"
             />
           </div>
+        </div>
+
+        <div class="form-field">
+          <label class="field-label" for="mat-unit-price">材料单价 (元/㎡)</label>
+          <input
+            id="mat-unit-price"
+            v-model="formUnitPrice"
+            type="number"
+            min="0"
+            step="0.01"
+            class="text-input"
+            placeholder="例如 45.00（用于多任务拼板耗材成本核算，仅计材料费）"
+          />
         </div>
 
         <div class="form-field">

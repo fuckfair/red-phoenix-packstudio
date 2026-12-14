@@ -299,6 +299,16 @@ def export_rppack(
         )
         job_sheet_archive_path: str | None = None
         pdf_path = job_sheet_dir / f"{prefix}_作业单{unfinalized_suffix}.pdf"
+        task_material_cost = (
+            {
+                "material_area_mm2": task.get("material_area_mm2"),
+                "unit_price_cny_m2": task.get("material_unit_price_cny_m2"),
+                "material_cost_cny": task.get("material_cost_cny"),
+                "batch_code": task.get("cost_source_batch_code") or "",
+            }
+            if task.get("material_area_mm2") is not None or task.get("material_cost_cny") is not None
+            else None
+        )
         generate_job_sheet_pdf(
             output_path=str(pdf_path),
             task_code=task_code,
@@ -311,6 +321,7 @@ def export_rppack(
             layer_plan=layer_plan if isinstance(layer_plan, dict) else None,
             nesting_result=nesting_result if isinstance(nesting_result, dict) else None,
             box_design=box_design if isinstance(box_design, dict) else None,
+            material_cost=task_material_cost,
             offset_mm=offset_mm,
             tolerance_mm=tolerance_mm,
             chord_tolerance_mm=float(chord_tolerance_mm),
@@ -354,6 +365,13 @@ def export_rppack(
             "box_type": str(task.get("box_type") or ""),
             "label_orientation": str(task.get("label_orientation") or "this_way_up"),
             "label_fragile": bool(task.get("label_fragile", True)),
+            "material_area_mm2": task.get("material_area_mm2"),
+            "material_cost_cny": task.get("material_cost_cny"),
+            "material_unit_price_cny_m2": task.get("material_unit_price_cny_m2"),
+            "cost_material_name": str(task.get("cost_material_name") or ""),
+            "cost_sheet_thickness_mm": task.get("cost_sheet_thickness_mm"),
+            "cost_source_batch_code": str(task.get("cost_source_batch_code") or ""),
+            "cost_updated_at": task.get("cost_updated_at"),
             "created_at": str(task.get("created_at") or ""),
             "updated_at": str(task.get("updated_at") or ""),
         }
