@@ -966,15 +966,23 @@ def process_photo_contour(
     offset_mm: float = 0.0,
     tolerance_mm: float = 0.5,
     preview_max_dim: int | None = None,
+    height_compensation_enabled: bool = False,
+    artifact_height_mm: float | None = None,
+    shooting_distance_mm: float | None = None,
 ) -> dict[str, Any]:
     """Full contour extraction pipeline in millimetres.
 
     When ``preview_max_dim`` is provided (e.g. ``1200``), segmentation runs on a cached
     downsampled grayscale image for fast interactive feedback while keeping all output
     coordinates in exact millimetres aligned with the original image.
+
+    When ``height_compensation_enabled`` is True with valid ``artifact_height_mm`` and
+    ``shooting_distance_mm``, applies explicit pinhole perspective magnification correction:
+    ``k = (D - H) / D`` so ``effective_px_per_mm = base_px_per_mm / k``, preserving exact
+    pixel overlay alignment while correcting top-down silhouette dimensions to true mm.
     """
-    scale = float(px_per_mm)
-    if not math.isfinite(scale) or scale <= 0.0:
+    base_scale = float(px_per_mm)
+    if not math.isfinite(base_scale) or base_scale <= 0.0:
         raise ValueError("px_per_mm must be a positive number. Please calibrate scale first.")
 
     tol = float(tolerance_mm)
@@ -984,6 +992,23 @@ def process_photo_contour(
     offset = float(offset_mm)
     if not math.isfinite(offset) or offset < 0.0:
         raise ValueError("offset_mm must be a non-negative number.")
+
+    comp_enabled = bool(height_compensation_enabled)
+    scale = base_scale
+    comp_factor = 1.0
+    if comp_enabled:
+        if artifact_height_mm is None or shooting_distance_mm is None:
+            raise ValueError("启用高度补偿时必须提供器物高度（artifact_height_mm）与拍摄距离（shooting_distance_mm）。")
+        from .calibration import compute_height_compensation
+
+        pre_comp = compute_height_compensation(
+            artifact_height_mm=float(artifact_height_mm),
+            shooting_distance_mm=float(shooting_distance_mm),
+            enabled=True,
+            base_px_per_mm=base_scale,
+        )
+        comp_factor = float(pre_comp["compensation_factor"])
+        scale = float(pre_comp["effective_px_per_mm"])
 
     cached = _get_cached_image(image_path)
     work_gray, ratio, is_preview = _get_working_gray(cached, preview_max_dim=preview_max_dim)
@@ -998,6 +1023,23 @@ def process_photo_contour(
     raw_mm = raw_px / effective_px_per_mm
 
     base_contour = simplify_and_fit_spline(raw_mm, tolerance_mm=tol)
+
+    height_comp_report: dict[str, Any] | None = None
+    if comp_enabled:
+        from .calibration import compute_height_compensation
+
+        comp_w = float(base_contour["bbox_mm"]["width_mm"])
+        comp_h = float(base_contour["bbox_mm"]["height_mm"])
+        raw_w = comp_w / comp_factor
+        raw_h = comp_h / comp_factor
+        height_comp_report = compute_height_compensation(
+            artifact_height_mm=float(artifact_height_mm),
+            shooting_distance_mm=float(shooting_distance_mm),
+            enabled=True,
+            base_px_per_mm=base_scale,
+            raw_width_mm=raw_w,
+            raw_height_mm=raw_h,
+        )
 
     offset_contour: dict[str, Any] | None = None
     if offset > 1e-6:
@@ -1017,7 +1059,9 @@ def process_photo_contour(
         "is_manual_edited": False,
         "image_width_mm": round(cached.width_px / scale, 4),
         "image_height_mm": round(cached.height_px / scale, 4),
+        "base_px_per_mm": round(base_scale, 6),
         "px_per_mm": round(scale, 6),
+        "height_compensation": height_comp_report,
         "threshold": int(max(0, min(255, round(float(threshold))))),
         "foreground_mode": foreground_mode,
         "resolved_foreground_mode": resolved_mode,
@@ -1039,10 +1083,13 @@ def refit_manual_contour(
     resolved_foreground_mode: str = "dark",
     offset_mm: float = 0.0,
     tolerance_mm: float = 0.5,
+    height_compensation_enabled: bool = False,
+    artifact_height_mm: float | None = None,
+    shooting_distance_mm: float | None = None,
 ) -> dict[str, Any]:
     """Rebuild spline, bounding boxes, and outward offset from manually dragged mm nodes."""
-    scale = float(px_per_mm)
-    if not math.isfinite(scale) or scale <= 0.0:
+    base_scale = float(px_per_mm)
+    if not math.isfinite(base_scale) or base_scale <= 0.0:
         raise ValueError("px_per_mm must be a positive number.")
 
     tol = float(tolerance_mm)
@@ -1060,6 +1107,21 @@ def refit_manual_contour(
     if len(knots) < 3:
         raise ValueError("手动修正轮廓至少需要 3 个不重合节点。")
 
+    comp_enabled = bool(height_compensation_enabled)
+    scale = base_scale
+    comp_factor = 1.0
+    if comp_enabled and artifact_height_mm is not None and shooting_distance_mm is not None:
+        from .calibration import compute_height_compensation
+
+        pre_comp = compute_height_compensation(
+            artifact_height_mm=float(artifact_height_mm),
+            shooting_distance_mm=float(shooting_distance_mm),
+            enabled=True,
+            base_px_per_mm=base_scale,
+        )
+        comp_factor = float(pre_comp["compensation_factor"])
+        scale = float(pre_comp["effective_px_per_mm"])
+
     segments = _fit_closed_catmull_rom_beziers(knots)
     polyline = _sample_bezier_segments(segments, tol)
 
@@ -1070,6 +1132,21 @@ def refit_manual_contour(
         raw_point_count=len(knots),
         max_error_mm=0.0,
     )
+
+    height_comp_report: dict[str, Any] | None = None
+    if comp_enabled and artifact_height_mm is not None and shooting_distance_mm is not None:
+        from .calibration import compute_height_compensation
+
+        comp_w = float(base_contour["bbox_mm"]["width_mm"])
+        comp_h = float(base_contour["bbox_mm"]["height_mm"])
+        height_comp_report = compute_height_compensation(
+            artifact_height_mm=float(artifact_height_mm),
+            shooting_distance_mm=float(shooting_distance_mm),
+            enabled=True,
+            base_px_per_mm=base_scale,
+            raw_width_mm=comp_w / comp_factor,
+            raw_height_mm=comp_h / comp_factor,
+        )
 
     offset_contour: dict[str, Any] | None = None
     if offset > 1e-6:
@@ -1088,7 +1165,9 @@ def refit_manual_contour(
         "is_manual_edited": True,
         "image_width_mm": round(w / scale, 4),
         "image_height_mm": round(h / scale, 4),
+        "base_px_per_mm": round(base_scale, 6),
         "px_per_mm": round(scale, 6),
+        "height_compensation": height_comp_report,
         "threshold": int(max(0, min(255, round(float(threshold))))),
         "foreground_mode": foreground_mode,
         "resolved_foreground_mode": resolved_foreground_mode,

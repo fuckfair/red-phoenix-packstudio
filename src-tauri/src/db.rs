@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -75,6 +76,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 13,
         name: "0013_three_view_and_orientation",
         sql: include_str!("../migrations/0013_three_view_and_orientation.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "0014_field_calibration",
+        sql: include_str!("../migrations/0014_field_calibration.sql"),
     },
 ];
 
@@ -236,6 +242,32 @@ pub struct EquipmentInput {
     pub kerf_mm: f64,
     pub output_format: String,
     pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationPreset {
+    pub id: i64,
+    pub name: String,
+    pub mat_spec: String,
+    pub marker_size_mm: f64,
+    pub marker_center_dx_mm: f64,
+    pub marker_center_dy_mm: f64,
+    pub notes: String,
+    pub is_builtin: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CalibrationPresetInput {
+    pub name: String,
+    #[serde(default)]
+    pub mat_spec: String,
+    pub marker_size_mm: f64,
+    pub marker_center_dx_mm: f64,
+    pub marker_center_dy_mm: f64,
+    #[serde(default)]
+    pub notes: String,
 }
 
 const CAPTURE_PROJECT_COLUMNS: &str = "id, name, photo_path, photo_filename, photo_width_px, photo_height_px, \
@@ -456,6 +488,7 @@ impl DatabaseState {
     pub fn update_capture_project_auto_calibration(
         &self,
         id: i64,
+        calibration_mode: &str,
         board_preset: &str,
         marker_center_dx_mm: f64,
         marker_center_dy_mm: f64,
@@ -474,6 +507,7 @@ impl DatabaseState {
         update_capture_project_auto_calibration_conn(
             &conn,
             id,
+            calibration_mode,
             board_preset,
             marker_center_dx_mm,
             marker_center_dy_mm,
@@ -485,6 +519,60 @@ impl DatabaseState {
             calibration_params_json,
             success,
         )
+    }
+
+    pub fn list_calibration_presets(&self) -> Result<Vec<CalibrationPreset>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        list_calibration_presets_conn(&conn)
+    }
+
+    pub fn create_calibration_preset(
+        &self,
+        input: &CalibrationPresetInput,
+    ) -> Result<CalibrationPreset, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        create_calibration_preset_conn(&conn, input)
+    }
+
+    pub fn update_calibration_preset(
+        &self,
+        id: i64,
+        input: &CalibrationPresetInput,
+    ) -> Result<CalibrationPreset, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        update_calibration_preset_conn(&conn, id, input)
+    }
+
+    pub fn delete_calibration_preset(&self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        delete_calibration_preset_conn(&conn, id)
+    }
+
+    pub fn record_project_calibration_audit(
+        &self,
+        project_id: i64,
+        action: &str,
+        actor: &str,
+        reason: &str,
+        details_json: Option<&str>,
+    ) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        record_project_calibration_audit_conn(&conn, project_id, action, actor, reason, details_json)
     }
 
     pub fn update_capture_project_view_photo(
@@ -1482,6 +1570,7 @@ fn save_capture_project_conn(
     input: &SaveCaptureProjectInput,
 ) -> Result<CaptureProject, String> {
     crate::tasks_db::ensure_capture_project_unlocked(conn, input.id)?;
+    let previous = get_capture_project_conn(conn, input.id)?;
     let name = input.name.trim();
     let final_name = if name.is_empty() {
         "未命名取型项目"
@@ -1504,7 +1593,7 @@ fn save_capture_project_conn(
         0.5
     };
     let calibration_mode = match input.calibration_mode.as_str() {
-        "auto" | "manual" => input.calibration_mode.as_str(),
+        "auto" | "marker_pads" | "manual" => input.calibration_mode.as_str(),
         _ => "auto",
     };
     let board_preset = match input.board_preset.as_str() {
@@ -1588,6 +1677,45 @@ fn save_capture_project_conn(
     if updated == 0 {
         return Err(format!("capture project {} not found", input.id));
     }
+    let px_changed = match (previous.px_per_mm, input.px_per_mm) {
+        (Some(a), Some(b)) => !a.is_finite() || !b.is_finite() || (a - b).abs() > 1e-4,
+        (None, Some(b)) => b.is_finite() && b > 0.0,
+        (Some(a), None) => a.is_finite() && a > 0.0,
+        (None, None) => false,
+    };
+    if previous.calibration_mode != calibration_mode || px_changed {
+        let label = match calibration_mode {
+            "marker_pads" => "独立标记板",
+            "manual" => "手动两点",
+            _ => "整板标定",
+        };
+        let px_text = match input.px_per_mm {
+            Some(v) if v.is_finite() && v > 0.0 => format!("{v:.4} px/mm"),
+            _ => "未标定".to_string(),
+        };
+        let reason = format!(
+            "标定留痕（{label}）：比例 {px_text}，中心距 {marker_center_dx_mm:.1}×{marker_center_dy_mm:.1} mm"
+        );
+        let details_json = json!({
+            "calibration_mode": calibration_mode,
+            "calibration_mode_label": label,
+            "board_preset": board_preset,
+            "marker_center_dx_mm": marker_center_dx_mm,
+            "marker_center_dy_mm": marker_center_dy_mm,
+            "px_per_mm": input.px_per_mm,
+            "previous_calibration_mode": previous.calibration_mode,
+            "previous_px_per_mm": previous.px_per_mm,
+        })
+        .to_string();
+        record_project_calibration_audit_conn(
+            conn,
+            input.id,
+            "calibration_recorded",
+            "",
+            &reason,
+            Some(&details_json),
+        )?;
+    }
     let _ = crate::tasks_db::sync_task_from_capture_project_conn(
         conn,
         input.id,
@@ -1602,6 +1730,7 @@ fn save_capture_project_conn(
 fn update_capture_project_auto_calibration_conn(
     conn: &Connection,
     id: i64,
+    calibration_mode: &str,
     board_preset: &str,
     marker_center_dx_mm: f64,
     marker_center_dy_mm: f64,
@@ -1614,9 +1743,13 @@ fn update_capture_project_auto_calibration_conn(
     success: bool,
 ) -> Result<CaptureProject, String> {
     crate::tasks_db::ensure_capture_project_unlocked(conn, id)?;
+    let norm_mode = match calibration_mode {
+        "marker_pads" => "marker_pads",
+        _ => "auto",
+    };
     let preset = match board_preset {
         "A4" | "A3" | "custom" => board_preset,
-        _ => "A4",
+        _ => "custom",
     };
     let dx_mm = if marker_center_dx_mm.is_finite() && marker_center_dx_mm > 0.0 {
         marker_center_dx_mm
@@ -1633,21 +1766,22 @@ fn update_capture_project_auto_calibration_conn(
         let clamped_threshold = suggested_threshold.map(|t| t.clamp(0, 255));
         conn.execute(
             "UPDATE capture_projects
-             SET calibration_mode = 'auto',
-                 board_preset = ?1,
-                 marker_center_dx_mm = ?2,
-                 marker_center_dy_mm = ?3,
-                 rectified_photo_path = ?4,
-                 rectified_width_px = ?5,
-                 rectified_height_px = ?6,
-                 px_per_mm = ?7,
-                 threshold_value = COALESCE(?8, threshold_value),
-                 calibration_params_json = ?9,
+             SET calibration_mode = ?1,
+                 board_preset = ?2,
+                 marker_center_dx_mm = ?3,
+                 marker_center_dy_mm = ?4,
+                 rectified_photo_path = ?5,
+                 rectified_width_px = ?6,
+                 rectified_height_px = ?7,
+                 px_per_mm = ?8,
+                 threshold_value = COALESCE(?9, threshold_value),
+                 calibration_params_json = ?10,
                  contour_result_json = NULL,
                  manual_control_points_json = NULL,
                  updated_at = datetime('now')
-             WHERE id = ?10",
+             WHERE id = ?11",
             params![
+                norm_mode,
                 preset,
                 dx_mm,
                 dy_mm,
@@ -1664,20 +1798,20 @@ fn update_capture_project_auto_calibration_conn(
     } else {
         conn.execute(
             "UPDATE capture_projects
-             SET calibration_mode = 'auto',
-                 board_preset = ?1,
-                 marker_center_dx_mm = ?2,
-                 marker_center_dy_mm = ?3,
+             SET calibration_mode = ?1,
+                 board_preset = ?2,
+                 marker_center_dx_mm = ?3,
+                 marker_center_dy_mm = ?4,
                  rectified_photo_path = NULL,
                  rectified_width_px = NULL,
                  rectified_height_px = NULL,
                  px_per_mm = NULL,
-                 calibration_params_json = ?4,
+                 calibration_params_json = ?5,
                  contour_result_json = NULL,
                  manual_control_points_json = NULL,
                  updated_at = datetime('now')
-             WHERE id = ?5",
-            params![preset, dx_mm, dy_mm, calibration_params_json, id],
+             WHERE id = ?6",
+            params![norm_mode, preset, dx_mm, dy_mm, calibration_params_json, id],
         )
         .map_err(|err| format!("failed to record auto calibration failure: {err}"))?
     };
@@ -1686,6 +1820,174 @@ fn update_capture_project_auto_calibration_conn(
         return Err(format!("capture project {id} not found"));
     }
     get_capture_project_conn(conn, id)
+}
+
+fn row_to_calibration_preset(row: &Row<'_>) -> rusqlite::Result<CalibrationPreset> {
+    Ok(CalibrationPreset {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        mat_spec: row.get(2)?,
+        marker_size_mm: row.get(3)?,
+        marker_center_dx_mm: row.get(4)?,
+        marker_center_dy_mm: row.get(5)?,
+        notes: row.get(6)?,
+        is_builtin: row.get::<_, i64>(7)? != 0,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn validate_calibration_preset_input(
+    input: &CalibrationPresetInput,
+) -> Result<(String, String, f64, f64, f64, String), String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("预设名称不能为空。".to_string());
+    }
+    let mat_spec = input.mat_spec.trim().to_string();
+    let marker_size_mm = if (input.marker_size_mm - 80.0).abs() < 1e-6 {
+        80.0
+    } else if (input.marker_size_mm - 40.0).abs() < 1e-6 {
+        40.0
+    } else {
+        return Err("独立标记板边长仅支持 40 mm 或 80 mm。".to_string());
+    };
+    if !input.marker_center_dx_mm.is_finite() || input.marker_center_dx_mm <= 0.0 {
+        return Err("水平中心距必须为大于 0 的数值（mm）。".to_string());
+    }
+    if !input.marker_center_dy_mm.is_finite() || input.marker_center_dy_mm <= 0.0 {
+        return Err("垂直中心距必须为大于 0 的数值（mm）。".to_string());
+    }
+    let notes = input.notes.trim().to_string();
+    Ok((
+        name,
+        mat_spec,
+        marker_size_mm,
+        input.marker_center_dx_mm,
+        input.marker_center_dy_mm,
+        notes,
+    ))
+}
+
+pub(crate) fn list_calibration_presets_conn(
+    conn: &Connection,
+) -> Result<Vec<CalibrationPreset>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, mat_spec, marker_size_mm, marker_center_dx_mm, marker_center_dy_mm,
+                    notes, is_builtin, created_at, updated_at
+             FROM calibration_presets
+             ORDER BY is_builtin DESC, marker_center_dx_mm ASC, marker_center_dy_mm ASC, id ASC",
+        )
+        .map_err(|err| format!("failed to prepare calibration_presets query: {err}"))?;
+    let rows = stmt
+        .query_map([], row_to_calibration_preset)
+        .map_err(|err| format!("failed to query calibration_presets: {err}"))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|err| format!("failed to read calibration_preset row: {err}"))?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_calibration_preset_conn(
+    conn: &Connection,
+    id: i64,
+) -> Result<CalibrationPreset, String> {
+    conn.query_row(
+        "SELECT id, name, mat_spec, marker_size_mm, marker_center_dx_mm, marker_center_dy_mm,
+                notes, is_builtin, created_at, updated_at
+         FROM calibration_presets
+         WHERE id = ?1",
+        params![id],
+        row_to_calibration_preset,
+    )
+    .optional()
+    .map_err(|err| format!("failed to query calibration preset {id}: {err}"))?
+    .ok_or_else(|| format!("标定预设不存在 (id={id})"))
+}
+
+pub(crate) fn create_calibration_preset_conn(
+    conn: &Connection,
+    input: &CalibrationPresetInput,
+) -> Result<CalibrationPreset, String> {
+    let (name, mat_spec, marker_size_mm, dx_mm, dy_mm, notes) =
+        validate_calibration_preset_input(input)?;
+    conn.execute(
+        "INSERT INTO calibration_presets (
+             name, mat_spec, marker_size_mm, marker_center_dx_mm, marker_center_dy_mm, notes, is_builtin
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+        params![name, mat_spec, marker_size_mm, dx_mm, dy_mm, notes],
+    )
+    .map_err(|err| format!("failed to insert calibration preset: {err}"))?;
+    let id = conn.last_insert_rowid();
+    get_calibration_preset_conn(conn, id)
+}
+
+pub(crate) fn update_calibration_preset_conn(
+    conn: &Connection,
+    id: i64,
+    input: &CalibrationPresetInput,
+) -> Result<CalibrationPreset, String> {
+    let (name, mat_spec, marker_size_mm, dx_mm, dy_mm, notes) =
+        validate_calibration_preset_input(input)?;
+    let updated = conn
+        .execute(
+            "UPDATE calibration_presets
+             SET name = ?1,
+                 mat_spec = ?2,
+                 marker_size_mm = ?3,
+                 marker_center_dx_mm = ?4,
+                 marker_center_dy_mm = ?5,
+                 notes = ?6,
+                 updated_at = datetime('now')
+             WHERE id = ?7",
+            params![name, mat_spec, marker_size_mm, dx_mm, dy_mm, notes, id],
+        )
+        .map_err(|err| format!("failed to update calibration preset {id}: {err}"))?;
+    if updated == 0 {
+        return Err(format!("标定预设不存在 (id={id})"));
+    }
+    get_calibration_preset_conn(conn, id)
+}
+
+pub(crate) fn delete_calibration_preset_conn(conn: &Connection, id: i64) -> Result<(), String> {
+    let deleted = conn
+        .execute("DELETE FROM calibration_presets WHERE id = ?1", params![id])
+        .map_err(|err| format!("failed to delete calibration preset {id}: {err}"))?;
+    if deleted == 0 {
+        return Err(format!("标定预设不存在 (id={id})"));
+    }
+    Ok(())
+}
+
+pub(crate) fn record_project_calibration_audit_conn(
+    conn: &Connection,
+    project_id: i64,
+    action: &str,
+    actor: &str,
+    reason: &str,
+    details_json: Option<&str>,
+) -> Result<bool, String> {
+    let Some(task) = crate::tasks_db::get_task_by_capture_project_conn(conn, project_id)? else {
+        return Ok(false);
+    };
+    let effective_actor = if actor.trim().is_empty() {
+        task.assignee.as_str()
+    } else {
+        actor.trim()
+    };
+    crate::tasks_db::insert_audit_log_conn(
+        conn,
+        task.id,
+        action,
+        effective_actor,
+        "",
+        "",
+        reason,
+        details_json,
+    )?;
+    Ok(true)
 }
 
 fn delete_capture_project_conn(conn: &Connection, id: i64) -> Result<Vec<String>, String> {
@@ -2208,15 +2510,20 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 13);
+        assert_eq!(v1, 14);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 13);
+        assert_eq!(v2, 14);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 13);
-        assert_eq!(status.applied_migrations, 13);
+        assert_eq!(status.schema_version, 14);
+        assert_eq!(status.applied_migrations, 14);
         assert!(!status.sqlite_version.is_empty());
+
+        let cal_presets = list_calibration_presets_conn(&conn)
+            .expect("list seeded calibration presets should succeed");
+        assert!(cal_presets.len() >= 4);
+        assert!(cal_presets.iter().any(|p| (p.marker_center_dx_mm - 600.0).abs() < 1e-6));
 
         let crates = crate::loading_db::list_outer_crates_conn(&conn)
             .expect("list seeded outer crates should succeed");
@@ -2247,6 +2554,191 @@ mod tests {
             .expect("built-in 外协-默认 should be seeded");
         assert_eq!(outsource.equipment_type, "outsource");
         assert_eq!(outsource.output_format, "outsource_zip");
+    }
+
+    #[test]
+    fn calibration_presets_crud_and_manual_mode_is_audited() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
+        run_migrations(&mut conn).expect("migrations should succeed");
+
+        let seeded = list_calibration_presets_conn(&conn).expect("seeded presets");
+        assert!(seeded.len() >= 4);
+        assert!(seeded.iter().all(|p| p.is_builtin));
+
+        let created = create_calibration_preset_conn(
+            &conn,
+            &CalibrationPresetInput {
+                name: "现场灰垫 · 自定义".to_string(),
+                mat_spec: "900×700 mm 哑光灰垫".to_string(),
+                marker_size_mm: 40.0,
+                marker_center_dx_mm: 520.0,
+                marker_center_dy_mm: 360.0,
+                notes: "试制垫".to_string(),
+            },
+        )
+        .expect("create preset");
+        assert!(!created.is_builtin);
+        assert!((created.marker_center_dx_mm - 520.0).abs() < 1e-6);
+
+        let updated = update_calibration_preset_conn(
+            &conn,
+            created.id,
+            &CalibrationPresetInput {
+                name: "现场灰垫 · 修订".to_string(),
+                mat_spec: "900×700 mm 哑光灰垫".to_string(),
+                marker_size_mm: 80.0,
+                marker_center_dx_mm: 700.0,
+                marker_center_dy_mm: 480.0,
+                notes: String::new(),
+            },
+        )
+        .expect("update preset");
+        assert!((updated.marker_size_mm - 80.0).abs() < 1e-6);
+        assert_eq!(updated.name, "现场灰垫 · 修订");
+
+        let rejected = create_calibration_preset_conn(
+            &conn,
+            &CalibrationPresetInput {
+                name: "非法边长".to_string(),
+                mat_spec: String::new(),
+                marker_size_mm: 50.0,
+                marker_center_dx_mm: 400.0,
+                marker_center_dy_mm: 300.0,
+                notes: String::new(),
+            },
+        );
+        assert!(rejected.is_err());
+
+        delete_calibration_preset_conn(&conn, created.id).expect("delete preset");
+        assert!(get_calibration_preset_conn(&conn, created.id).is_err());
+
+        let detail = crate::tasks_db::create_task_conn(
+            &mut conn,
+            &crate::tasks_db::TaskInput {
+                artifact_name: "已知尺寸铜镜".to_string(),
+                task_code: "PS-CAL-1".to_string(),
+                artifact_type: String::new(),
+                length_mm: Some(120.0),
+                width_mm: Some(80.0),
+                height_mm: Some(300.0),
+                weight_g: None,
+                packaging_level: "grade_2".to_string(),
+                status: "draft".to_string(),
+                assignee: "标定员".to_string(),
+                notes: String::new(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
+                material_id: None,
+                equipment_id: None,
+            },
+        )
+        .expect("create task");
+        let project_id = detail.project.id;
+
+        let pads = update_capture_project_auto_calibration_conn(
+            &conn,
+            project_id,
+            "marker_pads",
+            "custom",
+            400.0,
+            300.0,
+            Some("/tmp/pads_rect.png"),
+            Some(800),
+            Some(600),
+            Some(6.0),
+            Some(140),
+            Some("{\"success\":true,\"calibration_mode\":\"marker_pads\"}"),
+            true,
+        )
+        .expect("marker pad calibration should persist");
+        assert_eq!(pads.calibration_mode, "marker_pads");
+        assert!((pads.marker_center_dx_mm - 400.0).abs() < 1e-6);
+
+        let manual = save_capture_project_conn(
+            &conn,
+            &SaveCaptureProjectInput {
+                id: project_id,
+                name: detail.project.name.clone(),
+                calibration_p1_x_px: Some(10.0),
+                calibration_p1_y_px: Some(10.0),
+                calibration_p2_x_px: Some(610.0),
+                calibration_p2_y_px: Some(10.0),
+                calibration_length_mm: Some(100.0),
+                px_per_mm: Some(6.0),
+                threshold_value: 140,
+                foreground_mode: "auto".to_string(),
+                offset_mm: 0.0,
+                tolerance_mm: 0.5,
+                contour_result_json: None,
+                manual_control_points_json: None,
+                show_base_contour: true,
+                show_offset_contour: true,
+                show_bbox: true,
+                edit_nodes_mode: true,
+                calibration_mode: "manual".to_string(),
+                board_preset: "custom".to_string(),
+                marker_center_dx_mm: 400.0,
+                marker_center_dy_mm: 300.0,
+                calibration_params_json: None,
+                layer_design_json: None,
+                nesting_design_json: None,
+                three_view_json: None,
+            },
+        )
+        .expect("manual calibration save");
+        assert_eq!(manual.calibration_mode, "manual");
+
+        let audited = crate::tasks_db::get_task_detail_conn(&conn, detail.task.id)
+            .expect("reload task");
+        let cal_logs: Vec<_> = audited
+            .audit_logs
+            .iter()
+            .filter(|log| log.action == "calibration_recorded")
+            .collect();
+        assert_eq!(cal_logs.len(), 1);
+        assert!(cal_logs[0].reason.contains("手动两点"));
+        assert_eq!(cal_logs[0].actor, "标定员");
+
+        let _ = save_capture_project_conn(
+            &conn,
+            &SaveCaptureProjectInput {
+                id: project_id,
+                name: manual.name.clone(),
+                calibration_p1_x_px: Some(10.0),
+                calibration_p1_y_px: Some(10.0),
+                calibration_p2_x_px: Some(610.0),
+                calibration_p2_y_px: Some(10.0),
+                calibration_length_mm: Some(100.0),
+                px_per_mm: Some(6.0),
+                threshold_value: 140,
+                foreground_mode: "auto".to_string(),
+                offset_mm: 0.0,
+                tolerance_mm: 0.5,
+                contour_result_json: None,
+                manual_control_points_json: None,
+                show_base_contour: true,
+                show_offset_contour: true,
+                show_bbox: true,
+                edit_nodes_mode: true,
+                calibration_mode: "manual".to_string(),
+                board_preset: "custom".to_string(),
+                marker_center_dx_mm: 400.0,
+                marker_center_dy_mm: 300.0,
+                calibration_params_json: None,
+                layer_design_json: None,
+                nesting_design_json: None,
+                three_view_json: None,
+            },
+        )
+        .expect("idempotent save");
+        let audited_again = crate::tasks_db::get_task_detail_conn(&conn, detail.task.id)
+            .expect("reload task again");
+        let cal_logs_again = audited_again
+            .audit_logs
+            .iter()
+            .filter(|log| log.action == "calibration_recorded")
+            .count();
+        assert_eq!(cal_logs_again, 1);
     }
 
     #[test]
@@ -2287,6 +2779,7 @@ mod tests {
         let auto_cal = update_capture_project_auto_calibration_conn(
             &conn,
             created.id,
+            "auto",
             "A3",
             340.0,
             220.0,
@@ -2427,8 +2920,8 @@ mod tests {
         )
         .unwrap();
 
-        let ver = run_migrations(&mut conn).expect("upgrade to v13 should succeed");
-        assert_eq!(ver, 13);
+        let ver = run_migrations(&mut conn).expect("upgrade to latest schema should succeed");
+        assert_eq!(ver, 14);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects

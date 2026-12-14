@@ -112,6 +112,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   batch_nesting_allocated: "拼板耗材成本分摊",
   rppack_exported: "导出 .rppack",
   rppack_imported: "导入 .rppack",
+  calibration_recorded: "现场标定留痕",
 };
 
 const ORIENTATION_LABELS: Record<LabelOrientation, string> = {
@@ -2305,7 +2306,11 @@ onBeforeUnmount(() => {
                   {{
                     selectedDetail.project.px_per_mm
                       ? `${selectedDetail.project.px_per_mm.toFixed(3)} px/mm (${
-                          selectedDetail.project.calibration_mode === "auto" ? "ArUco 自动" : "手动两点"
+                          selectedDetail.project.calibration_mode === "marker_pads"
+                            ? "独立标记板"
+                            : selectedDetail.project.calibration_mode === "auto"
+                              ? "整板标定"
+                              : "手动两点"
                         })`
                       : "未标定"
                   }}
