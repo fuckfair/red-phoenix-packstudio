@@ -1,6 +1,6 @@
 {
   "name": "packstudio",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,14 +10,18 @@
     "typecheck": "vue-tsc --noEmit",
     "bundle:sidecar": "node scripts/run_prepare_sidecar.mjs",
     "check:versions": "python3 scripts/check_versions.py",
+    "test:e2e": "playwright test",
     "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",
+    "three": "0.187.0",
     "vue": "3.5.47"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.0",
     "@tauri-apps/cli": "2.13.0",
+    "@types/three": "0.187.0",
     "@vitejs/plugin-vue": "6.1.1",
     "typescript": "6.0.3",
     "vite": "8.4.2",

@@ -415,6 +415,7 @@ impl DatabaseState {
 
         configure_connection(&conn)?;
         run_migrations(&mut conn)?;
+        crate::standard_data::ensure_standard_defaults_conn(&conn)?;
 
         Ok(Self {
             db_path,
@@ -1078,6 +1079,51 @@ impl DatabaseState {
             .lock()
             .map_err(|_| "database mutex poisoned".to_string())?;
         crate::loading_db::delete_loading_plan_conn(&conn, plan_id)
+    }
+
+    pub fn with_conn_mut<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, String>,
+    {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        f(&mut conn)
+    }
+
+    pub fn preview_clean_old_data(
+        &self,
+        photos_dir: &Path,
+        trial_photos_dir: &Path,
+    ) -> Result<crate::standard_data::CleanupPreview, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::standard_data::preview_clean_old_data_conn(&conn, photos_dir, trial_photos_dir)
+    }
+
+    pub fn import_demo_dataset(
+        &self,
+        photos_dir: &Path,
+    ) -> Result<crate::demo_data::DemoImportReport, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::demo_data::import_demo_dataset(&mut conn, photos_dir)
+    }
+
+    pub fn clear_demo_dataset(
+        &self,
+        photos_dir: &Path,
+    ) -> Result<crate::demo_data::DemoClearReport, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::demo_data::clear_demo_dataset(&mut conn, photos_dir)
     }
 
     pub fn db_path(&self) -> &Path {
@@ -2301,7 +2347,7 @@ fn update_material_conn(
     get_material_conn(conn, id)
 }
 
-fn delete_material_conn(conn: &Connection, id: i64) -> Result<(), String> {
+pub(crate) fn delete_material_conn(conn: &Connection, id: i64) -> Result<(), String> {
     let deleted = conn
         .execute("DELETE FROM materials WHERE id = ?1", params![id])
         .map_err(|err| format!("failed to delete material {id}: {err}"))?;
@@ -2487,7 +2533,7 @@ fn update_equipment_conn(
     get_equipment_conn(conn, id)
 }
 
-fn delete_equipment_conn(conn: &Connection, id: i64) -> Result<(), String> {
+pub(crate) fn delete_equipment_conn(conn: &Connection, id: i64) -> Result<(), String> {
     let deleted = conn
         .execute("DELETE FROM equipment_profiles WHERE id = ?1", params![id])
         .map_err(|err| format!("failed to delete equipment {id}: {err}"))?;

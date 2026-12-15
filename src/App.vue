@@ -10,6 +10,7 @@ import GlobalFeedbackOverlay from "./components/GlobalFeedbackOverlay.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
 import SettingsWorkspace from "./components/SettingsWorkspace.vue";
 import TasksWorkspace from "./components/TasksWorkspace.vue";
+import WorkflowGuideWorkspace from "./components/WorkflowGuideWorkspace.vue";
 import {
   fetchAppInfo,
   fetchDatabaseStatus,
@@ -30,6 +31,7 @@ type TabKey =
   | "reports"
   | "materials"
   | "equipment"
+  | "guide"
   | "settings";
 
 interface TabItem {
@@ -45,6 +47,7 @@ const tabs: TabItem[] = [
   { key: "reports", label: "成本报表" },
   { key: "materials", label: "材料库" },
   { key: "equipment", label: "设备库" },
+  { key: "guide", label: "使用流程" },
   { key: "settings", label: "设置与关于" },
 ];
 
@@ -306,11 +309,19 @@ onMounted(() => {
           :key="`equipment-${restoreEpoch}`"
           @db-updated="loadDatabaseStatus"
         />
+        <WorkflowGuideWorkspace
+          v-else-if="activeTab === 'guide'"
+          :key="`guide-${restoreEpoch}`"
+          @open-tab="(tab) => (activeTab = tab)"
+          @open-task="handleBackToTask"
+          @open-task-design="handleOpenTaskDesign"
+        />
         <SettingsWorkspace
           v-else-if="activeTab === 'settings'"
           :sidecar-info="sidecarInfo"
           :db-status="dbStatus"
           @data-restored="handleDataRestored"
+          @demo-data-changed="handleDataRestored"
           @db-updated="loadDatabaseStatus"
         />
       </template>
@@ -356,25 +367,28 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 12px 20px;
+  gap: 12px;
+  padding: 10px 16px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
+  min-width: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 200px;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .brand-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
   border-radius: 8px;
   background: var(--accent);
   color: #ffffff;
@@ -391,6 +405,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .brand-version {
@@ -406,15 +421,24 @@ onMounted(() => {
   margin: 2px 0 0;
   font-size: 11px;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .tabs {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px;
+  gap: 2px;
+  padding: 3px;
   border-radius: 10px;
   background: var(--bg-subtle);
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab-btn {
@@ -422,11 +446,12 @@ onMounted(() => {
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  padding: 6px 12px;
+  padding: 5px 8px;
   border-radius: 7px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
@@ -445,16 +470,21 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .badge {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   padding: 4px 10px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.3;
   white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .badge-neutral {
@@ -480,6 +510,8 @@ onMounted(() => {
   border-radius: 6px;
   padding: 4px 10px;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 

@@ -125,7 +125,7 @@ defineExpose({ confirm });
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 40;
+  z-index: 70;
   padding: 24px;
 }
 .rules-dialog {

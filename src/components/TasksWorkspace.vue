@@ -354,10 +354,44 @@ const maxVersionInGroup = computed<number>(() => {
 });
 
 const savedBoxDesign = computed<BoxCalculationResult | null>(() => {
-  const raw = selectedDetail.value?.task.box_design_json;
+  const detail = selectedDetail.value;
+  const raw = detail?.task.box_design_json;
   if (!raw) return null;
   try {
-    return JSON.parse(raw) as BoxCalculationResult;
+    const parsed = JSON.parse(raw) as Partial<BoxCalculationResult>;
+    const hasCompleteDims =
+      typeof parsed?.outer_mm?.length_mm === "number" &&
+      typeof parsed?.outer_mm?.width_mm === "number" &&
+      typeof parsed?.outer_mm?.height_mm === "number" &&
+      typeof parsed?.inner_mm?.length_mm === "number" &&
+      typeof parsed?.inner_mm?.width_mm === "number" &&
+      typeof parsed?.inner_mm?.height_mm === "number" &&
+      typeof parsed?.lid_split_mm?.lid_outer_height_mm === "number" &&
+      typeof parsed?.lid_split_mm?.base_outer_height_mm === "number" &&
+      typeof parsed?.lid_split_mm?.lid_height_pct === "number";
+    if (hasCompleteDims) {
+      return parsed as BoxCalculationResult;
+    }
+    if (parsed?.inputs) {
+      return computeBoxCalculationPreview({
+        linerLengthMm: Number(parsed.inputs.liner_length_mm),
+        linerWidthMm: Number(parsed.inputs.liner_width_mm),
+        linerHeightMm: Number(parsed.inputs.liner_height_mm),
+        sideBufferMm: Number(parsed.inputs.side_buffer_mm),
+        verticalBufferMm: Number(parsed.inputs.vertical_buffer_mm),
+        wallThicknessMm: Number(parsed.inputs.wall_thickness_mm),
+        lidHeightRatio:
+          typeof parsed.inputs.lid_height_ratio === "number"
+            ? parsed.inputs.lid_height_ratio
+            : Number(parsed.inputs.lid_height_pct ?? 25) / 100,
+        weightG: detail?.task.weight_g ?? null,
+        selectedBoxType: (parsed.selected_box_type ??
+          parsed.recommended_box_type ??
+          null) as BoxTypeCode | null,
+        linerSource: parsed.liner_source || "manual",
+      });
+    }
+    return null;
   } catch {
     return null;
   }

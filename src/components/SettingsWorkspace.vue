@@ -4,17 +4,24 @@ import ActionButton from "./ActionButton.vue";
 import RulesThresholdCard from "./RulesThresholdCard.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
+  backupAndResetToStandard,
+  backupCleanAndImportDemo,
+  clearDemoDataset,
   createBackupNow,
   fetchAppInfo,
+  importDemoDataset,
   fetchBackupConfig,
   inspectBackupDir,
   listBackups,
   pickBackupDirectory,
+  previewCleanOldData,
   restoreFromBackup,
   saveBackupConfig,
   type AppRuntimeInfo,
+  type BackupAndCleanReport,
   type BackupConfig,
   type BackupEntrySummary,
+  type CleanupPreview,
   type DatabaseStatus,
   type RestorePreview,
   type RestoreResult,
@@ -28,6 +35,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "data-restored", result: RestoreResult): void;
+  (e: "demo-data-changed"): void;
   (e: "db-updated"): void;
 }>();
 
@@ -40,6 +48,14 @@ const formAutoEnabled = ref<boolean>(true);
 const formRetainCount = ref<number>(7);
 
 const loading = ref<boolean>(false);
+const importingDemo = ref<boolean>(false);
+const clearingDemo = ref<boolean>(false);
+const confirmingClearDemo = ref<boolean>(false);
+const previewingClean = ref<boolean>(false);
+const runningCleanAction = ref<boolean>(false);
+const pendingCleanMode = ref<"demo" | "factory" | null>(null);
+const cleanPreview = ref<CleanupPreview | null>(null);
+const lastCleanReport = ref<BackupAndCleanReport | null>(null);
 const savingConfig = ref<boolean>(false);
 const backingUp = ref<boolean>(false);
 const inspectingRestore = ref<boolean>(false);
@@ -281,6 +297,129 @@ async function handleConfirmRestore(): Promise<void> {
   }
 }
 
+async function openCleanConfirm(mode: "demo" | "factory"): Promise<void> {
+  if (previewingClean.value || runningCleanAction.value) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  confirmingClearDemo.value = false;
+  previewingClean.value = true;
+  try {
+    cleanPreview.value = await previewCleanOldData();
+    pendingCleanMode.value = mode;
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    previewingClean.value = false;
+  }
+}
+
+function cancelCleanConfirm(): void {
+  pendingCleanMode.value = null;
+  cleanPreview.value = null;
+}
+
+async function handleConfirmBackupAndClean(): Promise<void> {
+  const mode = pendingCleanMode.value;
+  if (!mode || runningCleanAction.value || isTaskRunning("settings:backup-clean")) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  runningCleanAction.value = true;
+  try {
+    await runAsyncTask(
+      {
+        key: "settings:backup-clean",
+        label:
+          mode === "demo"
+            ? "正在先做完整备份、清理旧数据并导入完整演示链…"
+            : "正在先做完整备份、清空旧数据并恢复出厂标准数据…",
+        errorTitle: mode === "demo" ? "备份清旧并导入演示失败" : "恢复出厂标准数据失败",
+        successToast: (res) =>
+          mode === "demo"
+            ? `已完成备份并导入 ${res.demo_import?.demo_task_count ?? 5} 项完整演示任务。`
+            : "已完成备份并恢复出厂标准数据。",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async () => {
+        const res =
+          mode === "demo"
+            ? await backupCleanAndImportDemo()
+            : await backupAndResetToStandard();
+        lastCleanReport.value = res;
+        noticeMessage.value = res.message;
+        pendingCleanMode.value = null;
+        cleanPreview.value = null;
+        await loadAll();
+        emit("demo-data-changed");
+        emit("db-updated");
+        return res;
+      }
+    );
+  } finally {
+    runningCleanAction.value = false;
+  }
+}
+
+async function handleImportDemo(): Promise<void> {
+  if (importingDemo.value || clearingDemo.value || runningCleanAction.value || isTaskRunning("settings:import-demo")) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  importingDemo.value = true;
+  try {
+    await runAsyncTask(
+      {
+        key: "settings:import-demo",
+        label: "正在导入完整流程演示数据…",
+        errorTitle: "导入演示数据失败",
+        successToast: (res) => res.message,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async () => {
+        const res = await importDemoDataset();
+        noticeMessage.value = res.message;
+        emit("demo-data-changed");
+        emit("db-updated");
+        return res;
+      }
+    );
+  } finally {
+    importingDemo.value = false;
+  }
+}
+
+async function handleClearDemo(): Promise<void> {
+  if (clearingDemo.value || importingDemo.value || runningCleanAction.value || isTaskRunning("settings:clear-demo")) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  clearingDemo.value = true;
+  try {
+    await runAsyncTask(
+      {
+        key: "settings:clear-demo",
+        label: "正在清除带「演示」标记的数据…",
+        errorTitle: "清除演示数据失败",
+        successToast: (res) => res.message,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      async () => {
+        const res = await clearDemoDataset();
+        noticeMessage.value = res.message;
+        confirmingClearDemo.value = false;
+        emit("demo-data-changed");
+        emit("db-updated");
+        return res;
+      }
+    );
+  } finally {
+    clearingDemo.value = false;
+  }
+}
+
 onMounted(() => {
   void loadAll();
 });
@@ -294,7 +433,7 @@ onMounted(() => {
         <div>
           <h2 class="page-title">系统设置、数据备份与关于</h2>
           <p class="page-sub">
-            管理本地 SQLite 与照片目录的一键备份/安全恢复、每日自动备份（保留 7 份，可指向 NAS 共享目录）以及版本与运行环境信息。
+            管理本地 SQLite 与照片目录的一键备份/安全恢复、每日自动备份（保留 7 份，可指向 NAS 共享目录）、一期验收演示数据以及版本与运行环境信息。
           </p>
         </div>
         <button type="button" class="btn btn-subtle" :disabled="loading" @click="loadAll">
@@ -308,6 +447,164 @@ onMounted(() => {
       <div v-if="noticeMessage" class="banner banner-ok">
         {{ noticeMessage }}
       </div>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h3>标准内置数据与完整流程演示数据</h3>
+            <p class="card-sub">
+              标准内置档案（无酸 EPE 在用、EPE 未定版占位、EVA、酸性纸板禁用示例、振动刀/数控铣/激光/外协 4 类设备、木箱小/中/大与航空箱、4 档背景垫预设及默认规则阈值）长期保留、可编辑且不随演示清除。
+            </p>
+          </div>
+        </div>
+        <p class="field-hint">
+          完整流程演示链覆盖 5 种状态（草稿/设计中/待试装/已定稿/已装箱）：平面书画、三视图瓶体（俯视+正面+侧面合成图、上小下大缩放）、低矮瓷器（含试装）、异形摆件、大件青铜鼎（超台面分板），以及当月/上月拼板批次 2 个、余料 2 块、多件多层装载单 2 个。名称带「演示」，重复导入幂等。
+        </p>
+
+        <div class="action-bar">
+          <ActionButton
+            type="button"
+            class="btn btn-primary"
+            :loading="previewingClean || (runningCleanAction && pendingCleanMode === 'demo')"
+            loading-text="准备中…"
+            :disabled="importingDemo || clearingDemo || runningCleanAction"
+            @click="openCleanConfirm('demo')"
+          >
+            先备份清旧并导入演示数据
+          </ActionButton>
+          <ActionButton
+            type="button"
+            class="btn btn-subtle"
+            :loading="importingDemo"
+            loading-text="导入中…"
+            :disabled="clearingDemo || runningCleanAction"
+            @click="handleImportDemo"
+          >
+            导入演示数据（保留现有任务）
+          </ActionButton>
+          <button
+            v-if="!confirmingClearDemo"
+            type="button"
+            class="btn btn-subtle"
+            :disabled="importingDemo || clearingDemo || runningCleanAction"
+            @click="confirmingClearDemo = true"
+          >
+            清除演示数据
+          </button>
+          <template v-else>
+            <span class="field-hint">只删除「演示」标记数据，标准内置档案与真实任务不受影响。</span>
+            <ActionButton
+              type="button"
+              class="btn btn-accent-outline"
+              :loading="clearingDemo"
+              loading-text="清除中…"
+              @click="handleClearDemo"
+            >
+              确认清除演示
+            </ActionButton>
+            <button
+              type="button"
+              class="btn btn-subtle"
+              :disabled="clearingDemo"
+              @click="confirmingClearDemo = false"
+            >
+              取消
+            </button>
+          </template>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            :disabled="importingDemo || clearingDemo || runningCleanAction || previewingClean"
+            @click="openCleanConfirm('factory')"
+          >
+            恢复出厂标准数据（先备份清旧）
+          </button>
+        </div>
+
+        <!-- Secondary confirmation panel showing exact counts before backup + clean -->
+        <div v-if="pendingCleanMode && cleanPreview" class="clean-confirm-box">
+          <div class="clean-confirm-title">
+            {{
+              pendingCleanMode === "demo"
+                ? "二次确认：先完整备份，再清空以下旧数据并导入完整流程演示链"
+                : "二次确认：先完整备份，再清空以下旧数据并恢复出厂标准数据"
+            }}
+          </div>
+          <p class="field-hint" style="margin: 4px 0 8px;">
+            执行前将自动完成一次完整备份（SQLite 数据库 + 照片目录 + SHA-256 校验）并报告备份路径，后续随时可在下方「可用备份记录」一键恢复。系统标准内置档案（不带「演示」）将保留/恢复至出厂规格。
+          </p>
+          <div class="clean-counts-grid">
+            <div class="clean-count-item">
+              <span>旧任务（含演示）</span>
+              <strong>{{ cleanPreview.total_tasks }} 条（非演示 {{ cleanPreview.non_demo_tasks }} / 演示 {{ cleanPreview.demo_tasks }}）</strong>
+            </div>
+            <div class="clean-count-item">
+              <span>独立取型项目</span>
+              <strong>{{ cleanPreview.orphan_capture_projects }} 条</strong>
+            </div>
+            <div class="clean-count-item">
+              <span>拼板批次</span>
+              <strong>{{ cleanPreview.nesting_batches }} 条</strong>
+            </div>
+            <div class="clean-count-item">
+              <span>外箱装载单</span>
+              <strong>{{ cleanPreview.loading_plans }} 条</strong>
+            </div>
+            <div class="clean-count-item">
+              <span>余料库存</span>
+              <strong>{{ cleanPreview.remnant_stock }} 条</strong>
+            </div>
+            <div class="clean-count-item">
+              <span>自定义材料/设备/外箱/标定预设</span>
+              <strong>
+                {{ cleanPreview.custom_materials }} / {{ cleanPreview.custom_equipment }} /
+                {{ cleanPreview.custom_crates }} / {{ cleanPreview.custom_calibration_presets }} 条
+              </strong>
+            </div>
+            <div class="clean-count-item">
+              <span>本地照片文件（已先备份）</span>
+              <strong>{{ cleanPreview.photo_files }} 个</strong>
+            </div>
+          </div>
+          <div class="action-bar" style="margin-top: 10px;">
+            <ActionButton
+              type="button"
+              class="btn btn-primary"
+              :loading="runningCleanAction"
+              :loading-text="pendingCleanMode === 'demo' ? '正在备份、清旧并导入…' : '正在备份并恢复出厂…'"
+              @click="handleConfirmBackupAndClean"
+            >
+              {{
+                pendingCleanMode === "demo"
+                  ? "确认：先备份再清旧并导入演示"
+                  : "确认：先备份再清旧恢复出厂"
+              }}
+            </ActionButton>
+            <button
+              type="button"
+              class="btn btn-subtle"
+              :disabled="runningCleanAction"
+              @click="cancelCleanConfirm"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+
+        <div v-if="lastCleanReport" class="clean-receipt-box">
+          <div class="clean-receipt-head">最近一次先备份后清旧回执（备份可随时在下方恢复）</div>
+          <div class="clean-receipt-path">
+            备份路径：<code>{{ lastCleanReport.backup_path }}</code>
+          </div>
+          <div class="field-hint" style="margin: 4px 0 0;">
+            已清理：任务 {{ lastCleanReport.deleted_tasks }} · 批次 {{ lastCleanReport.deleted_batches }} ·
+            装载单 {{ lastCleanReport.deleted_loading_plans }} · 余料 {{ lastCleanReport.deleted_remnants }} ·
+            照片 {{ lastCleanReport.deleted_photos }}；已保障标准档案：材料 {{ lastCleanReport.restored_standard_materials }} ·
+            设备 {{ lastCleanReport.restored_standard_equipment }} · 外箱 {{ lastCleanReport.restored_standard_crates }} ·
+            标定预设 {{ lastCleanReport.restored_standard_presets }}。
+          </div>
+        </div>
+      </section>
 
       <RulesThresholdCard />
 
@@ -530,7 +827,7 @@ onMounted(() => {
               <div>
                 <h3 class="about-name">{{ appInfo?.product_name ?? "PackStudio" }}</h3>
                 <div class="about-version-row">
-                  <span class="version-badge">v{{ appInfo?.version ?? "0.1.0" }}</span>
+                  <span class="version-badge">v{{ appInfo?.version ?? "1.0.0" }}</span>
                   <span class="unit-badge">统一单位：{{ appInfo?.unit ?? "mm" }}</span>
                 </div>
               </div>
@@ -551,7 +848,7 @@ onMounted(() => {
               </div>
               <div class="dl-row">
                 <dt>语义化版本</dt>
-                <dd class="mono">{{ appInfo?.version ?? "0.1.0" }}</dd>
+                <dd class="mono">{{ appInfo?.version ?? "1.0.0" }}</dd>
               </div>
               <div class="dl-row">
                 <dt>运行平台</dt>
@@ -1392,5 +1689,63 @@ onMounted(() => {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+.clean-confirm-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #f0d7a7;
+  background: #fffbeb;
+}
+
+.clean-confirm-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #92400e;
+}
+
+.clean-counts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.clean-count-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #fde68a;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.clean-count-item strong {
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.clean-receipt-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #bbf7d0;
+  background: #f0fdf4;
+  font-size: 12.5px;
+}
+
+.clean-receipt-head {
+  font-weight: 700;
+  color: #166534;
+  margin-bottom: 4px;
+}
+
+.clean-receipt-path {
+  word-break: break-all;
+  color: var(--text-primary);
 }
 </style>

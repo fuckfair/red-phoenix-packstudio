@@ -4873,58 +4873,59 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <!-- Bottom-left legend & layer toggles -->
-          <div
-            class="hud-legend"
-            @pointerdown.stop
-            @pointerup.stop
-            @mousedown.stop
-            @click.stop
-          >
-            <label class="legend-item">
-              <input v-model="showBaseContour" type="checkbox" />
-              <span class="swatch swatch-base"></span>
-              <span>原始拟合轮廓</span>
-            </label>
-            <label class="legend-item">
-              <input v-model="showOffsetContour" type="checkbox" />
-              <span class="swatch swatch-offset"></span>
-              <span>
-                外扩轮廓{{
-                  contourResult?.offset_contour ? ` (+${contourResult.offset_mm} mm)` : ""
-                }}
-              </span>
-            </label>
-            <label class="legend-item">
-              <input v-model="showBbox" type="checkbox" />
-              <span>包围盒</span>
-            </label>
-            <label class="legend-item">
-              <input v-model="editNodesMode" type="checkbox" />
-              <span>拖动节点</span>
-            </label>
-            <label v-if="layerPlan" class="legend-item">
-              <input v-model="showLayerPreview" type="checkbox" />
-              <span class="swatch swatch-layer"></span>
-              <span>分层轮廓 ({{ activeLayerSlice?.layer_code ?? "L1" }})</span>
-            </label>
-            <label v-if="layerPlan && totalSupportBlockCount > 0" class="legend-item">
-              <input v-model="showSupportBlocks" type="checkbox" />
-              <span class="swatch swatch-support"></span>
-              <span>支撑块 SUPPORT ({{ activeLayerSupportBlocks.length }})</span>
-            </label>
-          </div>
+          <!-- Bottom HUD bar (legend + coordinate & image readout, flex-wrapped to prevent overlap) -->
+          <div class="hud-bottom-bar">
+            <div
+              class="hud-legend"
+              @pointerdown.stop
+              @pointerup.stop
+              @mousedown.stop
+              @click.stop
+            >
+              <label class="legend-item">
+                <input v-model="showBaseContour" type="checkbox" />
+                <span class="swatch swatch-base"></span>
+                <span>原始拟合轮廓</span>
+              </label>
+              <label class="legend-item">
+                <input v-model="showOffsetContour" type="checkbox" />
+                <span class="swatch swatch-offset"></span>
+                <span>
+                  外扩轮廓{{
+                    contourResult?.offset_contour ? ` (+${contourResult.offset_mm} mm)` : ""
+                  }}
+                </span>
+              </label>
+              <label class="legend-item">
+                <input v-model="showBbox" type="checkbox" />
+                <span>包围盒</span>
+              </label>
+              <label class="legend-item">
+                <input v-model="editNodesMode" type="checkbox" />
+                <span>拖动节点</span>
+              </label>
+              <label v-if="layerPlan" class="legend-item">
+                <input v-model="showLayerPreview" type="checkbox" />
+                <span class="swatch swatch-layer"></span>
+                <span>分层轮廓 ({{ activeLayerSlice?.layer_code ?? "L1" }})</span>
+              </label>
+              <label v-if="layerPlan && totalSupportBlockCount > 0" class="legend-item">
+                <input v-model="showSupportBlocks" type="checkbox" />
+                <span class="swatch swatch-support"></span>
+                <span>支撑块 SUPPORT ({{ activeLayerSupportBlocks.length }})</span>
+              </label>
+            </div>
 
-          <!-- Bottom-right coordinate & image readout -->
-          <div class="hud-coords">
-            <span v-if="isUsingRectifiedPhoto" class="coord-rectified">正射校正图</span>
-            <span v-if="photoFilename">{{ photoFilename }} ({{ photoWidthPx }}×{{ photoHeightPx }} px)</span>
-            <span v-if="cursorMm" class="coord-mm">
-              X {{ cursorMm[0].toFixed(2) }} mm · Y {{ cursorMm[1].toFixed(2) }} mm
-            </span>
-            <span v-else-if="cursorImgPx">
-              X {{ cursorImgPx[0].toFixed(0) }} px · Y {{ cursorImgPx[1].toFixed(0) }} px
-            </span>
+            <div class="hud-coords">
+              <span v-if="isUsingRectifiedPhoto" class="coord-rectified">正射校正图</span>
+              <span v-if="photoFilename">{{ photoFilename }} ({{ photoWidthPx }}×{{ photoHeightPx }} px)</span>
+              <span v-if="cursorMm" class="coord-mm">
+                X {{ cursorMm[0].toFixed(2) }} mm · Y {{ cursorMm[1].toFixed(2) }} mm
+              </span>
+              <span v-else-if="cursorImgPx">
+                X {{ cursorImgPx[0].toFixed(0) }} px · Y {{ cursorImgPx[1].toFixed(0) }} px
+              </span>
+            </div>
           </div>
         </template>
       </div>
@@ -7842,14 +7843,25 @@ onBeforeUnmount(() => {
   background: #60a5fa;
 }
 
-.hud-legend {
+.hud-bottom-bar {
   position: absolute;
   left: 12px;
+  right: 12px;
   bottom: 12px;
   z-index: 10;
   display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.hud-legend {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   padding: 5px 8px;
   border-radius: 8px;
   background: rgba(17, 24, 39, 0.88);
@@ -7881,12 +7893,10 @@ onBeforeUnmount(() => {
 }
 
 .hud-coords {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
   display: flex;
   align-items: center;
   gap: 10px;
+  margin-left: auto;
   padding: 6px 10px;
   border-radius: 8px;
   background: rgba(17, 24, 39, 0.84);

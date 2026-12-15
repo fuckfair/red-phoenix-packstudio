@@ -252,11 +252,11 @@ function money(value: number | null): string {
         :key="scheme.scheme_id"
         :class="['scheme-row', { recommended: scheme.is_recommended, current: scheme.is_current }]"
       >
-        <div>
+        <div class="scheme-head">
           <strong>{{ scheme.stack_label }}</strong>
           <span>{{ scheme.rotation_label }} · {{ scheme.sheet_label }}</span>
-          <span v-if="scheme.is_current">当前</span>
-          <span v-if="scheme.is_recommended">推荐</span>
+          <span v-if="scheme.is_current" class="scheme-tag">当前</span>
+          <span v-if="scheme.is_recommended" class="scheme-tag is-rec">推荐</span>
         </div>
         <div class="scheme-metrics">
           <span>{{ scheme.feasible ? `${scheme.sheet_count} 张` : `不可行 · 未排入 ${scheme.unplaced_count}` }}</span>
@@ -338,6 +338,23 @@ function money(value: number | null): string {
 }
 .scheme-row.recommended {
   outline: 1px solid var(--ok);
+}
+.scheme-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.scheme-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+.scheme-tag.is-rec {
+  background: var(--ok-soft);
+  color: var(--ok);
 }
 .scheme-metrics {
   display: flex;

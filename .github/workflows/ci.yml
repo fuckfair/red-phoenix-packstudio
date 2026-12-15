@@ -35,6 +35,28 @@ jobs:
       - name: Run frontend typecheck and Vite build
         run: npm run build
 
+  playwright-smoke:
+    name: Playwright E2E Smoke
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium
+
+      - name: Run Playwright smoke suite
+        run: npm run test:e2e
+
   python-unittest:
     name: Python Sidecar Unittest
     runs-on: macos-latest
@@ -208,7 +230,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [frontend-build, python-unittest, rust-cargo-test, package-build]
+    needs: [frontend-build, playwright-smoke, python-unittest, rust-cargo-test, package-build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

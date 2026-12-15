@@ -94,10 +94,18 @@ function ensureElapsedTicker(): void {
 
 function nextPaint(): Promise<void> {
   return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const fallbackTimer = setTimeout(done, 50);
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => resolve());
-    } else {
-      setTimeout(resolve, 0);
+      window.requestAnimationFrame(() => {
+        clearTimeout(fallbackTimer);
+        done();
+      });
     }
   });
 }

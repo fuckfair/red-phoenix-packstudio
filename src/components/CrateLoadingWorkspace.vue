@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import ActionButton from "./ActionButton.vue";
+import CrateLoading3DView, { type UnitPaletteColor } from "./CrateLoading3DView.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
@@ -135,6 +136,8 @@ const lastPdfExport = ref<LoadingWorkOrderPdfResult | null>(null);
 const activeCrateIdx = ref<number>(0);
 const activeLayerIdx = ref<number>(0);
 const inspectedUnit = ref<PlacedCrateUnit | null>(null);
+const stageViewMode = ref<"2d" | "3d">("2d");
+const webglFallbackNotice = ref<string | null>(null);
 
 // === Outer Crate Archive CRUD State ===
 const editingCrateId = ref<number | null>(null);
@@ -200,6 +203,38 @@ const unitColorMap = computed<Map<string, (typeof BOX_COLORS)[number]>>(() => {
 
 function colorForUnit(uid: string): (typeof BOX_COLORS)[number] {
   return unitColorMap.value.get(uid) ?? BOX_COLORS[0];
+}
+
+const unitColorRecord = computed<Record<string, UnitPaletteColor>>(() => {
+  const out: Record<string, UnitPaletteColor> = {};
+  for (const [uid, palette] of unitColorMap.value.entries()) {
+    out[uid] = palette;
+  }
+  return out;
+});
+
+function switchStageViewMode(mode: "2d" | "3d"): void {
+  if (mode === "3d") {
+    webglFallbackNotice.value = null;
+  }
+  stageViewMode.value = mode;
+}
+
+function handleSelectUnitFrom3D(unit: PlacedCrateUnit | null): void {
+  inspectedUnit.value = unit;
+  if (unit && activeCratePlan.value) {
+    const idx = activeCratePlan.value.layers.findIndex(
+      (l) => l.layer_index === unit.layer_index
+    );
+    if (idx >= 0) {
+      activeLayerIdx.value = idx;
+    }
+  }
+}
+
+function handleWebglUnavailable(reason: string): void {
+  webglFallbackNotice.value = `当前环境不支持 WebGL（${reason}），已自动回退至分层俯视图（2D）。`;
+  stageViewMode.value = "2d";
 }
 
 const availableCratesForSelection = computed<OuterCrateProfile[]>(() => {
@@ -1245,23 +1280,68 @@ onMounted(() => {
               </div>
             </div>
 
-            <!-- Layer Selector Tabs -->
-            <div class="layer-tabs">
-              <button
-                v-for="(lyr, lIdx) in activeCratePlan.layers"
-                :key="lyr.layer_code"
-                type="button"
-                :class="['layer-tab', { active: lIdx === activeLayerIdx }]"
-                @click="selectLayer(lIdx)"
-              >
-                第 {{ lyr.layer_index }} 层（Z: {{ lyr.z_start_mm }}–{{ lyr.z_end_mm }} mm ·
-                {{ lyr.item_count }} 件 · {{ lyr.layer_weight_kg.toFixed(1) }} kg）
+            <!-- Layer Selector Tabs & 2D/3D View Mode Switcher -->
+            <div class="stage-control-bar">
+              <div class="layer-tabs">
+                <button
+                  v-for="(lyr, lIdx) in activeCratePlan.layers"
+                  :key="lyr.layer_code"
+                  type="button"
+                  :class="['layer-tab', { active: lIdx === activeLayerIdx }]"
+                  @click="selectLayer(lIdx)"
+                >
+                  第 {{ lyr.layer_index }} 层（Z: {{ lyr.z_start_mm }}–{{ lyr.z_end_mm }} mm ·
+                  {{ lyr.item_count }} 件 · {{ lyr.layer_weight_kg.toFixed(1) }} kg）
+                </button>
+              </div>
+              <div class="view-mode-switch" role="tablist" aria-label="装载视图切换">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="stageViewMode === '2d'"
+                  :class="['view-mode-btn', { active: stageViewMode === '2d' }]"
+                  data-testid="crate-view-2d-btn"
+                  @click="switchStageViewMode('2d')"
+                >
+                  分层俯视图 (2D)
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="stageViewMode === '3d'"
+                  :class="['view-mode-btn', { active: stageViewMode === '3d' }]"
+                  data-testid="crate-view-3d-btn"
+                  @click="switchStageViewMode('3d')"
+                >
+                  三维立体视图 (3D)
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="webglFallbackNotice"
+              class="webgl-fallback-banner"
+              data-testid="webgl-fallback-notice"
+            >
+              <span>⚠ {{ webglFallbackNotice }}</span>
+              <button type="button" class="link-dismiss" @click="webglFallbackNotice = null">
+                关闭提示
               </button>
             </div>
 
-            <!-- Layered Top-Down SVG Floor Plan -->
+            <!-- Layered Top-Down 2D SVG / Interactive 3D Stage (shared data source) -->
             <div v-if="activeLayer" class="svg-stage">
+              <CrateLoading3DView
+                v-if="stageViewMode === '3d'"
+                :crate-plan="activeCratePlan"
+                :active-layer-index="activeLayer.layer_index"
+                :selected-unit-uid="inspectedUnit?.item_uid ?? null"
+                :unit-colors="unitColorRecord"
+                @select-unit="handleSelectUnitFrom3D"
+                @webgl-unavailable="handleWebglUnavailable"
+              />
               <svg
+                v-else
                 class="floor-svg"
                 :viewBox="`-90 -65 ${activeCratePlan.inner_length_mm + 145} ${activeCratePlan.inner_width_mm + 125}`"
                 preserveAspectRatio="xMidYMid meet"
@@ -2346,10 +2426,75 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 
+.stage-control-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .layer-tabs {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.view-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  padding: 2px;
+  gap: 2px;
+}
+
+.view-mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 5px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.view-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.view-mode-btn.active {
+  background: var(--accent, #b83b2a);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.webgl-fallback-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  color: #78350f;
+  font-size: 12.5px;
+}
+
+.link-dismiss {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: #92400e;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .layer-tab {
