@@ -8,6 +8,8 @@ node_modules/
 dist/
 dist-ssr/
 *.local
+playwright-report/
+test-results/
 
 # Rust / Tauri
 src-tauri/target/

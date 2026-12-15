@@ -4,6 +4,29 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 
 > 协作规则（WIP = 1、不擅自提交/推送、改范围先确认、统一使用毫米 `mm` 单位）详见 [AGENTS.md](./AGENTS.md)。
 
+## 一期范围（v1.0.0）
+
+当前清单版本 **1.0.0**（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`sidecar/pyproject.toml`、`sidecar/packstudio_sidecar/__init__.py` 五处一致，`npm run check:versions` 校验）。一期是可安装的本地桌面工具，数据留在本机 SQLite 与照片目录。安装包由合并后人工打 `v1.0.0` tag 触发 CI 产出，仓库内不预打 tag。
+
+一期包含：
+
+1. 包装任务全流程：草稿 / 设计中 / 待试装 / 已定稿 / 已装箱，版本锁定，未定版材料定稿拦截与强制留痕，`.rppack` 导入导出。
+2. 正射取型：照片导入、ArUco 标定与手动两点兜底、轮廓、外扩、样条、分层内衬、单任务整板排版。
+3. 材料库与设备库：在用 / 未定版 / 停用；振动刀、数控铣（仅建档）、激光（EPE 安全警告）、外协。
+4. 箱体 / 囊匣尺寸（GB/T 23862）、包装单元标签 PDF、作业单 PDF、外协包 ZIP、DXF。
+5. 多任务拼板批次、耗材面积与材料费分摊、月度材料费报表。
+6. 外箱规格与外箱装载单（支持 2D 分层俯视图与 Three.js 3D 立体视图切换、按层隔离与重心显示）、装载作业单 PDF。
+7. 一键备份、恢复前自动留底、每日自动备份（保留 7 份，可指向 NAS）、先备份后清旧与恢复出厂标准数据。
+8. 内置标准默认档案（无酸 EPE/EVA/酸性禁用示例、振动刀/数控铣/激光/外协设备、木箱小中大与航空箱、背景垫标定预设）、设置页全流程演示数据一键导入/清除（覆盖草稿→设计中→待试装→已定稿→已装箱五状态与三视图瓶体/大件鼎类/双月成本报表）、应用内「使用流程」13 步操作引导页。
+
+一期明确不做、仍保持现状：
+
+- 材料目录未完成现场定版（内置 `EPE-DEFAULT` 仍为未定版；定稿默认拦截）。
+- 扫描仪未接入。
+- 服务端 / 账号 / 远程同步未接入（updater 仅预留配置位）。
+
+发版说明见 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)，全流程勾选清单见 [docs/acceptance-v1.md](docs/acceptance-v1.md)。
+
 ## 技术定版与锁定版本
 
 所有直接依赖均已锁定精确版本并附带 lockfile（`package-lock.json`、`src-tauri/Cargo.lock`、`sidecar/uv.lock`），不引入方案外框架。
@@ -29,6 +52,9 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 | `vue-tsc` | `3.4.1` | Vue SFC 类型检查 |
 | `vite` | `8.4.2` | 前端开发服务器与打包 |
 | `@vitejs/plugin-vue` | `6.1.1` | Vite Vue 3 插件 |
+| `three` | `0.187.0` | 外箱装载三维立体交互视图（WebGL 不可用时自动回退 2D 俯视图） |
+| `@types/three` | `0.187.0` | Three.js TypeScript 类型定义 |
+| `@playwright/test` | `1.66.0` | 前端端到端冒烟测试与 CI 回归 |
 
 ### Rust / Tauri 2 / SQLite 依赖（`src-tauri/Cargo.toml` + `src-tauri/Cargo.lock`）
 
@@ -45,7 +71,7 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片/三维�
 
 | 组件 | 锁定版本 | 用途 |
 | --- | --- | --- |
-| `packstudio-sidecar` | `0.1.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合、分层、整板排版与碰撞校验、作业单 PDF、外协包 ZIP 与 DXF 导出） |
+| `packstudio-sidecar` | `1.0.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合、分层、整板排版与碰撞校验、作业单 PDF、外协包 ZIP 与 DXF 导出） |
 | `ezdxf` | `1.4.5` | R2010 DXF 毫米图纸生成（`CUT` 闭合多段线 / `MARK` 标记 / `DIM` 尺寸标注） |
 | `opencv-python-headless` | `5.1.0.95` | 图像读取、ArUco 标记生成与检测（`cv2.aruco`）、透视校正、阈值分割、轮廓提取与距离变换 |
 | `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合与误差验证 |
@@ -59,7 +85,10 @@ red-phoenix-packstudio/
 │   └── workflows/
 │       └── ci.yml                    # GitHub Actions CI：PR 验证前端/Rust/Python 测试及 Windows+macOS 打包构建；打 v* tag 产出安装包制品并发布 Release
 ├── AGENTS.md                         # Agent / 协作者工作约定（WIP=1、不提交、单位 mm）
-├── README.md                         # 项目说明、锁定版本、目录结构、本地启动与打包/CI 验证命令
+├── README.md                         # 项目说明、一期范围、锁定版本、目录结构、本地启动与打包/CI 验证命令
+├── docs/
+│   ├── acceptance-v1.md              # 一期全流程验收清单（可勾选、可记实测值）
+│   └── release-v1.0.0.md             # v1.0.0 发版说明、已知限制、安装与备份提醒
 ├── scripts/
 │   ├── check_versions.py             # 语义化版本一致性校验（同步检查 5 处清单与 tag 版本）
 │   ├── prepare_sidecar_bundle.py     # 跨平台随包独立 Python 3.13.17 侧车运行时打包与隔离冒烟测试
@@ -83,7 +112,7 @@ red-phoenix-packstudio/
 │   │   ├── CaptureWorkspace.vue      # 取型工作区：绑定任务上下文与锁定只读态、ArUco 标定、轮廓提取、分层内衬、整板排版与导出
 │   │   ├── MaterialsWorkspace.vue    # 材料库页签：材料档案增删改、板厚规格（mm）、检测报告及定版状态管理
 │   │   ├── EquipmentWorkspace.vue    # 设备库页签：振动刀/数控铣/激光/外协设备档案增删改（台面/切厚/刀宽 mm、输出格式与工艺约束）
-│   │   └── SettingsWorkspace.vue     # 设置与关于页签：一键备份/二次确认安全恢复（含恢复前自动留底）、每日定时自动备份（保留 7 份，支持 NAS 路径）、版本号与运行环境详情
+│   │   └── SettingsWorkspace.vue     # 设置与关于页签：一键备份/二次确认安全恢复（含恢复前自动留底）、每日定时自动备份（保留 7 份，支持 NAS 路径）、演示数据导入与清除、版本号与运行环境详情
 │   └── lib/
 │       ├── asyncTask.ts              # 统一异步加载状态管理、防连点去重、超 1s 进度反馈与中文错误格式化工具
 │       ├── boxCalc.ts                # 箱体/囊匣透明尺寸计算与 GB/T 23862 重量分档本地实时预览工具（单位 mm）
@@ -112,6 +141,7 @@ red-phoenix-packstudio/
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
 │       ├── lib.rs                    # Tauri 初始化、应用信息/会话/备份/恢复/任务/取型/材料/设备/DXF 命令注册与集成/崩溃恢复测试
+│       ├── demo_data.rs              # 一期验收演示数据：合成样品导入与按标记清除（不改业务计算）
 │       ├── db.rs                     # SQLite 建库（WAL + FULL 耐久）、顺序事务迁移、VACUUM INTO 快照、安全替换与照片路径重定位
 │       ├── tasks_db.rs               # 任务 CRUD、试装记录、未定版材料定稿校验与留痕、版本复制及 .rppack 数据库导入
 │       ├── backup.rs                 # SQLite+照片一键备份、SHA-256 校验、二次确认恢复（恢复前自动留底）与每日自动备份调度（保留 7 份）
@@ -121,7 +151,7 @@ red-phoenix-packstudio/
     ├── pyproject.toml                # Python 侧车配置与精确依赖声明
     ├── uv.lock                       # uv 锁文件
     ├── packstudio_sidecar/
-    │   ├── __init__.py               # 服务名与版本号（0.1.0）
+    │   ├── __init__.py               # 服务名与版本号（1.0.0）
     │   ├── __main__.py               # `python -m packstudio_sidecar` 入口
     │   ├── calibration.py            # ArUco 标定板 PDF 生成、拍摄质量检查与四角透视正射校正
     │   ├── contour.py                # OpenCV 分割、像素-毫米标定、精确外扩与误差受控样条拟合
@@ -204,6 +234,7 @@ npm run tauri dev
   2. 一键备份 SQLite（`VACUUM INTO` 一致性快照）与所有照片目录到带时间戳的文件夹并附带 SHA-256 校验清单。
   3. 从任意备份恢复：恢复前自动执行 SHA-256 与 SQLite 完整性校验，弹出数据对比确认框，确认后自动为当前本地数据保存一份完整安全副本到 `pre_restore_backups/`，再写入恢复数据并自动重定位跨机器照片路径。
   4. 查看 **关于 PackStudio**：语义化版本号、平台/架构、侧车运行模式（随包内置独立运行时 / 开发 venv）、数据库与照片目录路径及预留的手动升级 / updater 配置位说明。
+  5. **一期验收演示数据**：一键导入三件合成样品（平面书画草稿、低矮瓷器设计中、异形摆件已定稿），各带合成照片、轮廓、分层、材料与设备绑定；另有在用与未定版材料各一、振动刀与外协设备、一个拼板批次、一个外箱装载单。重复导入不重复建档。一键清除只删除带「演示」标记的记录和 `ps-demo-*.png`，不删除真实任务、内置档案和其他照片。
 
 ## 本地打包安装包（macOS `.dmg` / Windows `.msi` + `.exe`）
 
@@ -250,7 +281,7 @@ npm run tauri build -- --bundles msi,nsis
 
 GitHub Actions 工作流定义在 [.github/workflows/ci.yml](.github/workflows/ci.yml)：
 - **所有 PR**：自动运行 `Frontend Build`（含语义化版本一致性校验）、`Python Sidecar Unittest`、`Rust Cargo Test` 及 `Package Build (macos)`、`Package Build (windows)`（分别验证 macOS `.dmg` 与 Windows `.msi`/`.exe` 可完整打包，并在 Windows 上额外运行 Python 与 Rust 全量测试）。
-- **打版本 tag（如 `v0.1.0`）**：自动校验 tag 与 5 处清单版本一致，产出 macOS `.dmg` 与 Windows `.msi`/`.exe` 安装包制品与 `SHA256SUMS` 校验文件，并上传至 Actions Artifacts 及 GitHub Release。
+- **打版本 tag（如 `v1.0.0`）**：自动校验 tag 与 5 处清单版本一致，产出 macOS `.dmg` 与 Windows `.msi`/`.exe` 安装包制品与 `SHA256SUMS` 校验文件，并上传至 Actions Artifacts 及 GitHub Release。一期 tag 由人工在合并后执行。
 
 本地自检请先安装锁定依赖（`npm ci` 与 `(cd sidecar && uv sync --frozen)`），再执行以下命令：
 

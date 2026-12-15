@@ -1,9 +1,13 @@
+#![recursion_limit = "256"]
+
 mod backup;
 mod batches_db;
 mod db;
+mod demo_data;
 mod loading_db;
 mod rules_db;
 mod sidecar;
+mod standard_data;
 mod tasks_db;
 
 use backup::{
@@ -2134,6 +2138,54 @@ async fn export_layered_dxf(
 }
 
 #[tauri::command]
+fn preview_clean_old_data(
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<standard_data::CleanupPreview, String> {
+    database.preview_clean_old_data(&paths.photos_dir, &paths.trial_photos_dir)
+}
+
+#[tauri::command]
+async fn backup_and_reset_to_standard(
+    app: tauri::AppHandle,
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<standard_data::BackupAndCleanReport, String> {
+    let app_version = app.package_info().version.to_string();
+    let database = database.inner().clone();
+    let backup_paths = backup_paths.inner().clone();
+    run_blocking(move || standard_data::backup_and_clean(&database, &backup_paths, &app_version, false)).await
+}
+
+#[tauri::command]
+async fn backup_clean_and_import_demo(
+    app: tauri::AppHandle,
+    database: tauri::State<'_, DatabaseState>,
+    backup_paths: tauri::State<'_, BackupPaths>,
+) -> Result<standard_data::BackupAndCleanReport, String> {
+    let app_version = app.package_info().version.to_string();
+    let database = database.inner().clone();
+    let backup_paths = backup_paths.inner().clone();
+    run_blocking(move || standard_data::backup_and_clean(&database, &backup_paths, &app_version, true)).await
+}
+
+#[tauri::command]
+fn import_demo_dataset(
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<demo_data::DemoImportReport, String> {
+    database.import_demo_dataset(&paths.photos_dir)
+}
+
+#[tauri::command]
+fn clear_demo_dataset(
+    database: tauri::State<'_, DatabaseState>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<demo_data::DemoClearReport, String> {
+    database.clear_demo_dataset(&paths.photos_dir)
+}
+
+#[tauri::command]
 fn list_tasks(database: tauri::State<'_, DatabaseState>) -> Result<Vec<PackagingTask>, String> {
     database.list_tasks()
 }
@@ -4026,6 +4078,7 @@ fn get_workspace_session(
                     | "reports"
                     | "materials"
                     | "equipment"
+                    | "guide"
                     | "settings"
             )
         })
@@ -4061,6 +4114,7 @@ fn save_workspace_session(
         | "reports"
         | "materials"
         | "equipment"
+        | "guide"
         | "settings" => state.active_tab.as_str(),
         _ => "tasks",
     };
@@ -4350,6 +4404,11 @@ pub fn run() {
             calculate_box_dimensions,
             save_task_box_design,
             generate_task_labels_pdf,
+            preview_clean_old_data,
+            backup_and_reset_to_standard,
+            backup_clean_and_import_demo,
+            import_demo_dataset,
+            clear_demo_dataset,
             list_tasks,
             get_task_detail,
             get_task_by_capture_project,
@@ -4975,7 +5034,7 @@ os._exit(137)
             assert_eq!(cfg.mode_label(), "bundled_runtime");
             let bundled_mgr = SidecarManager::from_config(cfg);
             let ver = bundled_mgr.get_version().expect("bundled sidecar RPC");
-            assert_eq!(ver.version, "0.1.0");
+            assert_eq!(ver.version, "1.0.0");
             assert_eq!(ver.unit, "mm");
             bundled_mgr.shutdown();
         }

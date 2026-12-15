@@ -2088,6 +2088,7 @@ export interface WorkspaceSessionState {
     | "reports"
     | "materials"
     | "equipment"
+    | "guide"
     | "settings";
   selected_task_id: number | null;
   active_capture_project_id: number | null;
@@ -2211,6 +2212,91 @@ export async function restoreFromBackup(
   confirmed: boolean
 ): Promise<RestoreResult> {
   return invoke<RestoreResult>("restore_from_backup", { backupPath, confirmed });
+}
+
+export interface DemoImportReport {
+  already_complete: boolean;
+  created_tasks: number;
+  created_materials: number;
+  created_equipment: number;
+  created_batches: number;
+  created_loading_plans: number;
+  created_remnants: number;
+  created_crates: number;
+  demo_task_count: number;
+  demo_batch_count: number;
+  demo_loading_plan_count: number;
+  demo_remnant_count: number;
+  message: string;
+}
+
+export interface DemoClearReport {
+  deleted_tasks: number;
+  deleted_materials: number;
+  deleted_equipment: number;
+  deleted_batches: number;
+  deleted_loading_plans: number;
+  deleted_remnants: number;
+  deleted_crates: number;
+  deleted_photos: number;
+  message: string;
+}
+
+export interface CleanupPreview {
+  total_tasks: number;
+  demo_tasks: number;
+  non_demo_tasks: number;
+  orphan_capture_projects: number;
+  nesting_batches: number;
+  loading_plans: number;
+  remnant_stock: number;
+  custom_materials: number;
+  custom_equipment: number;
+  custom_crates: number;
+  custom_calibration_presets: number;
+  photo_files: number;
+  total_records_to_clear: number;
+}
+
+export interface BackupAndCleanReport {
+  backup_path: string;
+  backup_size_bytes: number;
+  deleted_tasks: number;
+  deleted_capture_projects: number;
+  deleted_batches: number;
+  deleted_loading_plans: number;
+  deleted_remnants: number;
+  deleted_custom_materials: number;
+  deleted_custom_equipment: number;
+  deleted_custom_crates: number;
+  deleted_custom_presets: number;
+  deleted_photos: number;
+  restored_standard_materials: number;
+  restored_standard_equipment: number;
+  restored_standard_crates: number;
+  restored_standard_presets: number;
+  demo_import: DemoImportReport | null;
+  message: string;
+}
+
+export async function previewCleanOldData(): Promise<CleanupPreview> {
+  return invoke<CleanupPreview>("preview_clean_old_data");
+}
+
+export async function backupAndResetToStandard(): Promise<BackupAndCleanReport> {
+  return invoke<BackupAndCleanReport>("backup_and_reset_to_standard");
+}
+
+export async function backupCleanAndImportDemo(): Promise<BackupAndCleanReport> {
+  return invoke<BackupAndCleanReport>("backup_clean_and_import_demo");
+}
+
+export async function importDemoDataset(): Promise<DemoImportReport> {
+  return invoke<DemoImportReport>("import_demo_dataset");
+}
+
+export async function clearDemoDataset(): Promise<DemoClearReport> {
+  return invoke<DemoClearReport>("clear_demo_dataset");
 }
 
 // ---------------------------------------------------------------------------
