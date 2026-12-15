@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
+import RulesCheckDialog from "./RulesCheckDialog.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   BOX_TYPE_META,
@@ -14,6 +15,7 @@ import {
   clearTaskOrientationPhoto,
   createTask,
   createTaskVersion,
+  checkTaskRationality,
   createTrialFitting,
   deleteTask,
   deleteTrialFitting,
@@ -50,6 +52,7 @@ import {
   type MaterialStatus,
   type PackagingLevel,
   type PackagingTask,
+  type RationalityReport,
   type RppackExportResult,
   type TaskDetail,
   type TaskInput,
@@ -113,6 +116,8 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   rppack_exported: "导出 .rppack",
   rppack_imported: "导入 .rppack",
   calibration_recorded: "现场标定留痕",
+  rules_yellow_acknowledged: "黄色项确认后定稿",
+  rules_yellow_acknowledged_export: "黄色项确认后导出",
 };
 
 const ORIENTATION_LABELS: Record<LabelOrientation, string> = {
@@ -323,8 +328,17 @@ const isBoundMaterialFinalized = computed<boolean>(
   () => boundMaterialForFinalize.value?.status === "active"
 );
 
+const finalizeReport = ref<RationalityReport | null>(null);
+const finalizeChecking = ref(false);
+const rulesGate = ref<{
+  confirm: (input: { taskIds?: number[]; actor?: string }) => Promise<boolean>;
+} | null>(null);
+
 const canConfirmFinalize = computed<boolean>(() => {
-  if (isBoundMaterialFinalized.value) return true;
+  if (finalizeChecking.value || !finalizeReport.value) return false;
+  if (finalizeReport.value.blocks_finalize || finalizeReport.value.red_count > 0) return false;
+  const needsAck = finalizeReport.value.yellow_count > 0 || !isBoundMaterialFinalized.value;
+  if (!needsAck) return true;
   return (
     finalizeForceUnfinalized.value &&
     toTrimmedString(finalizeOverrideReason.value).length >= 2
@@ -593,6 +607,16 @@ async function handleExportTaskJobSheet(): Promise<void> {
   busyAction.value = true;
   try {
     const defaultName = `${t.task_code}_${t.artifact_name}_v${t.version_no}_作业单.pdf`;
+    try {
+      const allowed = await rulesGate.value?.confirm({
+        taskIds: [t.id],
+        actor: t.assignee,
+      });
+      if (!allowed) return;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : String(err);
+      return;
+    }
     const savePath = await pickJobSheetPdfPath(defaultName);
     if (!savePath) return;
 
@@ -1393,13 +1417,22 @@ function openOrientationPhotoLightbox(): void {
 }
 
 // Finalization workflow (with strict material status validation & audit trail)
-function openFinalizeModal(): void {
+async function openFinalizeModal(): Promise<void> {
   if (!selectedDetail.value) return;
   finalizeActor.value = selectedDetail.value.task.assignee;
   finalizeForceUnfinalized.value = false;
   finalizeOverrideReason.value = "";
   finalizeModalError.value = null;
+  finalizeReport.value = null;
   showFinalizeModal.value = true;
+  finalizeChecking.value = true;
+  try {
+    finalizeReport.value = await checkTaskRationality(selectedDetail.value.task.id);
+  } catch (err) {
+    finalizeModalError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    finalizeChecking.value = false;
+  }
 }
 
 async function handleConfirmFinalize(): Promise<void> {
@@ -1412,6 +1445,8 @@ async function handleConfirmFinalize(): Promise<void> {
       actor: toTrimmedString(finalizeActor.value),
       force_unfinalized: !isBoundMaterialFinalized.value && finalizeForceUnfinalized.value,
       override_reason: toTrimmedString(finalizeOverrideReason.value),
+      acknowledge_yellow:
+        (finalizeReport.value?.yellow_count ?? 0) > 0 && finalizeForceUnfinalized.value,
     });
     showFinalizeModal.value = false;
     await loadAll(updated.task.id);
@@ -3057,24 +3092,35 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-if="!isBoundMaterialFinalized" class="unfinalized-gate">
-          <div class="gate-title">⚠️ 未定版材料拦截</div>
-          <p class="gate-desc">
-            当前绑定材料未处于「在用（已定版）」状态，按规范不允许直接定稿。请先前往材料库定版或更换已定版材料；如确需特批放行，请勾选下方强制通过并填写理由（永久留痕）。
-          </p>
-          <label class="checkbox-row">
-            <input v-model="finalizeForceUnfinalized" type="checkbox" />
-            <span>确认以未定版材料强制通过定稿（将永久记入审计日志与 .rppack 文件）</span>
-          </label>
-          <label v-if="finalizeForceUnfinalized" class="field" style="margin-top: 8px;">
-            <span class="field-label">强制通过理由 <em class="req">*</em></span>
-            <textarea
-              v-model="finalizeOverrideReason"
-              rows="3"
-              class="input textarea"
-              placeholder="请填写特批原因、审批人或应急运输说明（至少 2 个字）…"
-            />
-          </label>
+        <div class="unfinalized-gate">
+          <div class="gate-title">合理性检查</div>
+          <p v-if="finalizeChecking" class="gate-desc">正在检查间隙、分层高度、材料和轮廓…</p>
+          <p v-else-if="finalizeReport" class="gate-desc">{{ finalizeReport.summary }} 红色项不能定稿。黄色项确认并填写理由后放行，理由写入留痕。默认外扩间隙 0 mm 小于 2 mm，会显示为红色。</p>
+          <ul v-if="finalizeReport && finalizeReport.items.length" class="rules-check-list">
+            <li
+              v-for="(item, index) in finalizeReport.items"
+              :key="`${item.code}-${index}`"
+              :class="item.severity === 'red' ? 'rules-red' : 'rules-yellow'"
+            >
+              <strong>{{ item.severity === "red" ? "红色" : "黄色" }} · {{ item.title }}</strong>
+              <span>{{ item.message }}</span>
+            </li>
+          </ul>
+          <template v-if="finalizeReport && (finalizeReport.yellow_count > 0 || !isBoundMaterialFinalized) && !finalizeReport.blocks_finalize">
+            <label class="checkbox-row">
+              <input v-model="finalizeForceUnfinalized" type="checkbox" />
+              <span>确认黄色项后放行（含未定版材料时按原强制通过路径留痕）</span>
+            </label>
+            <label v-if="finalizeForceUnfinalized" class="field" style="margin-top: 8px;">
+              <span class="field-label">放行理由 <em class="req">*</em></span>
+              <textarea
+                v-model="finalizeOverrideReason"
+                rows="3"
+                class="input textarea"
+                placeholder="请填写确认理由（至少 2 个字）…"
+              />
+            </label>
+          </template>
         </div>
 
         <label class="field" style="margin-top: 10px;">
@@ -3107,6 +3153,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <RulesCheckDialog ref="rulesGate" />
 
     <!-- Create New Version Modal -->
     <div v-if="showNewVersionModal && selectedDetail" class="modal-backdrop" @click.self="showNewVersionModal = false">
@@ -3351,6 +3398,29 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.rules-check-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rules-check-list li {
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rules-red {
+  background: var(--err-soft);
+  color: var(--err);
+}
+.rules-yellow {
+  background: #fff6e0;
+  color: #8a5a00;
+}
 .tasks-layout {
   display: flex;
   width: 100%;

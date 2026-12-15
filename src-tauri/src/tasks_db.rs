@@ -167,6 +167,9 @@ pub struct FinalizeTaskInput {
     pub force_unfinalized: bool,
     #[serde(default)]
     pub override_reason: String,
+    /// Yellow checklist items may proceed only after the operator confirms and leaves a trace.
+    #[serde(default)]
+    pub acknowledge_yellow: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

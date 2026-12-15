@@ -1136,7 +1136,7 @@ def generate_job_sheet_pdf(
     # ROW 4 (y = 169.0 .. 223.5 mm): Layer Schedule + Support Blocks & Assembly Order
     # -----------------------------------------------------------------------
     row4_y = 169.0
-    row4_h = 54.5
+    row4_h = 46.0
     layers_list: list[Mapping[str, Any]] = list((layer_plan or {}).get("layers") or [])
     canvas.set_stroke_rgb(0.82, 0.85, 0.90)
     canvas.set_line_width_mm(0.24)
@@ -1334,6 +1334,36 @@ def generate_job_sheet_pdf(
                 max_width_mm=tbl_w - 4.0,
             )
 
+    # Cutting strategy strip (y = 215.2 .. 223.8). Suggestions only; geometry is unchanged.
+    from .rules_engine import build_cutting_hints
+
+    eq_map = equipment or {}
+    cutting_hints = build_cutting_hints(
+        nesting_result,
+        kerf_mm=float(eq_map.get("kerf_mm") or (nesting_result or {}).get("kerf_mm") or 0.0),
+        bed_length_mm=float(eq_map["bed_length_mm"]) if eq_map.get("bed_length_mm") else None,
+        bed_width_mm=float(eq_map["bed_width_mm"]) if eq_map.get("bed_width_mm") else None,
+    )
+    hint_lines = list(cutting_hints.get("summary_lines") or ["尚未排版，暂无切割顺序建议。"])
+    cut_y = 215.2
+    cut_h = 8.6
+    canvas.set_fill_rgb(1.0, 0.98, 0.94)
+    canvas.set_stroke_rgb(0.86, 0.62, 0.28)
+    canvas.set_line_width_mm(0.24)
+    canvas.fill_stroke_rect_mm(margin_l, cut_y, content_w, cut_h)
+    canvas.set_fill_rgb(0.55, 0.28, 0.05)
+    canvas.draw_text_mm(
+        hint_lines[0][:88],
+        margin_l + 2.0,
+        cut_y + 3.3,
+        5.7,
+        bold_ascii=True,
+        max_width_mm=content_w - 4.0,
+    )
+    extra = "  ".join(hint_lines[1:3]) if len(hint_lines) > 1 else ""
+    canvas.set_fill_rgb(0.28, 0.22, 0.12)
+    canvas.draw_text_mm(extra[:140], margin_l + 2.0, cut_y + 7.0, 5.4, max_width_mm=content_w - 4.0)
+
     # -----------------------------------------------------------------------
     # ROW 5 (y = 225.0 .. 264.0 mm): Trial-Fit Acceptance Checklist
     # -----------------------------------------------------------------------
@@ -1526,6 +1556,8 @@ def generate_job_sheet_pdf(
         "page_count": 1,
         "page_width_mm": PAGE_WIDTH_MM,
         "page_height_mm": PAGE_HEIGHT_MM,
+        "cutting_hint_summary": " | ".join(hint_lines),
+        "cutting_hints": cutting_hints,
         "file_size_bytes": len(pdf_bytes),
         "task_code": safe_task,
         "project_name": safe_project,

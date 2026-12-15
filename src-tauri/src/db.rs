@@ -82,6 +82,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0014_field_calibration",
         sql: include_str!("../migrations/0014_field_calibration.sql"),
     },
+    Migration {
+        version: 15,
+        name: "0015_remnants_and_rules",
+        sql: include_str!("../migrations/0015_remnants_and_rules.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1093,6 +1098,91 @@ impl DatabaseState {
             .lock()
             .map_err(|_| "database mutex poisoned".to_string())?;
         set_setting_conn(&conn, key, value)
+    }
+
+    pub fn load_rules_thresholds(&self) -> Result<crate::rules_db::RulesThresholds, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::rules_db::load_thresholds_conn(&conn)
+    }
+
+    pub fn save_rules_thresholds(
+        &self,
+        raw: &crate::rules_db::RulesThresholds,
+    ) -> Result<crate::rules_db::RulesThresholds, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::rules_db::save_thresholds_conn(&conn, raw)
+    }
+
+    pub fn list_remnants(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<crate::rules_db::RemnantStock>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::rules_db::list_remnants_conn(&conn, status)
+    }
+
+    pub fn register_remnant(
+        &self,
+        input: &crate::rules_db::RegisterRemnantInput,
+    ) -> Result<crate::rules_db::RemnantStock, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::rules_db::register_remnant_conn(&conn, input)
+    }
+
+    pub fn consume_remnants(
+        &self,
+        remnant_ids: &[i64],
+        consumed_by_task_id: Option<i64>,
+        consumed_by_batch_code: &str,
+    ) -> Result<Vec<crate::rules_db::RemnantStock>, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::rules_db::consume_remnants_conn(
+            &mut conn,
+            remnant_ids,
+            consumed_by_task_id,
+            consumed_by_batch_code,
+        )
+    }
+
+    pub fn apply_thickness_assignments(
+        &self,
+        assignments: &[crate::rules_db::ThicknessAssignment],
+    ) -> Result<usize, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::rules_db::apply_thickness_assignments_conn(&mut conn, assignments)
+    }
+
+    pub fn insert_rules_audit(
+        &self,
+        task_id: i64,
+        action: &str,
+        actor: &str,
+        reason: &str,
+        summary: &str,
+    ) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::rules_db::insert_rules_audit_conn(&conn, task_id, action, actor, reason, summary)
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<(), String> {
@@ -2510,14 +2600,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 14);
+        assert_eq!(v1, 15);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 14);
+        assert_eq!(v2, 15);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 14);
-        assert_eq!(status.applied_migrations, 14);
+        assert_eq!(status.schema_version, 15);
+        assert_eq!(status.applied_migrations, 15);
         assert!(!status.sqlite_version.is_empty());
 
         let cal_presets = list_calibration_presets_conn(&conn)
@@ -3202,6 +3292,7 @@ mod tests {
                 actor: "张工".to_string(),
                 force_unfinalized: false,
                 override_reason: "".to_string(),
+                acknowledge_yellow: false,
             },
         )
         .is_err());
@@ -3214,6 +3305,7 @@ mod tests {
                 actor: "张工".to_string(),
                 force_unfinalized: true,
                 override_reason: " ".to_string(),
+                acknowledge_yellow: false,
             },
         )
         .is_err());
@@ -3226,6 +3318,7 @@ mod tests {
                 actor: "张工".to_string(),
                 force_unfinalized: true,
                 override_reason: "馆长特批外展应急使用临时垫材".to_string(),
+                acknowledge_yellow: false,
             },
         )
         .expect("forced finalize with reason should succeed");
@@ -3332,6 +3425,7 @@ mod tests {
                 actor: "张工".to_string(),
                 force_unfinalized: false,
                 override_reason: "".to_string(),
+                acknowledge_yellow: false,
             },
         )
         .expect("finalize v2 with active material should succeed without force");
@@ -3429,6 +3523,7 @@ mod tests {
                 actor: "李工".to_string(),
                 force_unfinalized: false,
                 override_reason: "".to_string(),
+                acknowledge_yellow: false,
             },
         )
         .expect("finalize v1");
@@ -3600,6 +3695,7 @@ mod tests {
                 actor: "王修复师".to_string(),
                 force_unfinalized: false,
                 override_reason: "".to_string(),
+                acknowledge_yellow: false,
             },
         )
         .expect("finalize v1");

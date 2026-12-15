@@ -644,19 +644,21 @@ impl SidecarManager {
         part_gap_mm: f64,
         kerf_mm: f64,
         allow_rotation: bool,
+        forced_rotation_deg: Option<i64>,
     ) -> Result<Value, String> {
-        self.call(
-            "nest_layers",
-            Some(json!({
-                "layers": layers,
-                "sheet_length_mm": sheet_length_mm,
-                "sheet_width_mm": sheet_width_mm,
-                "margin_mm": margin_mm,
-                "part_gap_mm": part_gap_mm,
-                "kerf_mm": kerf_mm,
-                "allow_rotation": allow_rotation,
-            })),
-        )
+        let mut payload = json!({
+            "layers": layers,
+            "sheet_length_mm": sheet_length_mm,
+            "sheet_width_mm": sheet_width_mm,
+            "margin_mm": margin_mm,
+            "part_gap_mm": part_gap_mm,
+            "kerf_mm": kerf_mm,
+            "allow_rotation": allow_rotation,
+        });
+        if let (Some(obj), Some(deg)) = (payload.as_object_mut(), forced_rotation_deg) {
+            obj.insert("forced_rotation_deg".to_string(), json!(deg));
+        }
+        self.call("nest_layers", Some(payload))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -670,6 +672,9 @@ impl SidecarManager {
         material_status: &str,
         equipment_name: &str,
         chord_tolerance_mm: Option<f64>,
+        bed_length_mm: Option<f64>,
+        bed_width_mm: Option<f64>,
+        common_edge_gap_mm: Option<f64>,
     ) -> Result<Value, String> {
         let mut payload = json!({
             "output_path": output_path,
@@ -680,8 +685,19 @@ impl SidecarManager {
             "material_status": material_status,
             "equipment_name": equipment_name,
         });
-        if let (Some(obj), Some(ct)) = (payload.as_object_mut(), chord_tolerance_mm) {
-            obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ct) = chord_tolerance_mm {
+                obj.insert("chord_tolerance_mm".to_string(), json!(ct));
+            }
+            if let Some(bed_l) = bed_length_mm {
+                obj.insert("bed_length_mm".to_string(), json!(bed_l));
+            }
+            if let Some(bed_w) = bed_width_mm {
+                obj.insert("bed_width_mm".to_string(), json!(bed_w));
+            }
+            if let Some(gap) = common_edge_gap_mm {
+                obj.insert("common_edge_gap_mm".to_string(), json!(gap));
+            }
         }
         self.call("export_nested_dxf", Some(payload))
     }
@@ -697,20 +713,22 @@ impl SidecarManager {
         kerf_mm: f64,
         allow_rotation: bool,
         equipment: Option<&Value>,
+        forced_rotation_deg: Option<i64>,
     ) -> Result<Value, String> {
-        self.call(
-            "nest_multi_task_layers",
-            Some(json!({
-                "tasks": tasks,
-                "sheet_length_mm": sheet_length_mm,
-                "sheet_width_mm": sheet_width_mm,
-                "margin_mm": margin_mm,
-                "part_gap_mm": part_gap_mm,
-                "kerf_mm": kerf_mm,
-                "allow_rotation": allow_rotation,
-                "equipment": equipment,
-            })),
-        )
+        let mut payload = json!({
+            "tasks": tasks,
+            "sheet_length_mm": sheet_length_mm,
+            "sheet_width_mm": sheet_width_mm,
+            "margin_mm": margin_mm,
+            "part_gap_mm": part_gap_mm,
+            "kerf_mm": kerf_mm,
+            "allow_rotation": allow_rotation,
+            "equipment": equipment,
+        });
+        if let (Some(obj), Some(deg)) = (payload.as_object_mut(), forced_rotation_deg) {
+            obj.insert("forced_rotation_deg".to_string(), json!(deg));
+        }
+        self.call("nest_multi_task_layers", Some(payload))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1338,7 +1356,7 @@ mod tests {
 
         // Verify 3-layer nesting + job sheet PDF + outsource ZIP over live Rust <-> Python RPC.
         let nested = manager
-            .nest_layers(&layer_plan["layers"], 600.0, 400.0, 10.0, 10.0, 0.2, true)
+            .nest_layers(&layer_plan["layers"], 600.0, 400.0, 10.0, 10.0, 0.2, true, None)
             .expect("nest_layers should succeed");
         assert_eq!(nested["sheet_count"].as_u64(), Some(1));
         assert_eq!(nested["placed_count"].as_u64(), Some(3));

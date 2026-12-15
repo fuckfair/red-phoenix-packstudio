@@ -2,6 +2,7 @@ mod backup;
 mod batches_db;
 mod db;
 mod loading_db;
+mod rules_db;
 mod sidecar;
 mod tasks_db;
 
@@ -22,6 +23,9 @@ use loading_db::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use rules_db::{
+    RegisterRemnantInput, RulesThresholds, ThicknessAssignment,
+};
 use sidecar::{resolve_sidecar_config, SidecarManager, SidecarVersionInfo};
 #[cfg(test)]
 use sidecar::resolve_sidecar_dir;
@@ -1008,6 +1012,7 @@ async fn nest_layers(
     part_gap_mm: f64,
     kerf_mm: f64,
     allow_rotation: bool,
+    forced_rotation_deg: Option<i64>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     let sidecar = sidecar.inner().clone();
@@ -1020,6 +1025,7 @@ async fn nest_layers(
             part_gap_mm,
             kerf_mm,
             allow_rotation,
+            forced_rotation_deg,
         )
     })
     .await
@@ -1036,6 +1042,9 @@ async fn export_nested_dxf(
     material_status: String,
     equipment_name: String,
     chord_tolerance_mm: Option<f64>,
+    bed_length_mm: Option<f64>,
+    bed_width_mm: Option<f64>,
+    common_edge_gap_mm: Option<f64>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     let sidecar = sidecar.inner().clone();
@@ -1049,6 +1058,9 @@ async fn export_nested_dxf(
             &material_status,
             &equipment_name,
             chord_tolerance_mm,
+            bed_length_mm,
+            bed_width_mm,
+            common_edge_gap_mm,
         )
     })
     .await
@@ -1665,6 +1677,7 @@ fn execute_multi_task_nesting(
     margin_mm: f64,
     part_gap_mm: f64,
     allow_rotation: bool,
+    forced_rotation_deg: Option<i64>,
     database: &DatabaseState,
     sidecar: &SidecarManager,
 ) -> Result<Value, String> {
@@ -1752,6 +1765,7 @@ fn execute_multi_task_nesting(
         kerf_mm,
         allow_rotation,
         eq_val.as_ref(),
+        forced_rotation_deg,
     )
 }
 
@@ -1765,6 +1779,7 @@ async fn run_multi_task_nesting(
     margin_mm: f64,
     part_gap_mm: f64,
     allow_rotation: bool,
+    forced_rotation_deg: Option<i64>,
     database: tauri::State<'_, DatabaseState>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
@@ -1779,6 +1794,7 @@ async fn run_multi_task_nesting(
             margin_mm,
             part_gap_mm,
             allow_rotation,
+            forced_rotation_deg,
             &database,
             &sidecar,
         )
@@ -2180,12 +2196,451 @@ fn delete_task(
     Ok(())
 }
 
+fn thresholds_json(database: &DatabaseState) -> Result<Value, String> {
+    let thresholds = database.load_rules_thresholds()?;
+    serde_json::to_value(&thresholds).map_err(|err| format!("规则阈值无法序列化：{err}"))
+}
+
+fn run_rationality_check(
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+    payload: Value,
+) -> Result<Value, String> {
+    let thresholds = thresholds_json(database)?;
+    let mut body = payload;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("thresholds".to_string(), thresholds.clone());
+    }
+    sidecar
+        .call(
+            "check_design_rationality",
+            Some(json!({
+                "payload": body,
+                "thresholds": thresholds,
+            })),
+        )
+        .map_err(|err| format!("合理性检查未能完成，已中止：{err}"))
+}
+
+fn task_compare_record(detail: &TaskDetail) -> Result<Value, String> {
+    let design: Value = detail
+        .project
+        .layer_design_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .ok_or_else(|| format!("任务 {} 还没有分层方案。", detail.task.task_code))?;
+    let plan = design
+        .get("plan")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| format!("任务 {} 还没有分层方案。", detail.task.task_code))?;
+    let layers = plan
+        .get("layers")
+        .and_then(|v| v.as_array())
+        .filter(|rows| !rows.is_empty())
+        .ok_or_else(|| format!("任务 {} 的分层轮廓为空。", detail.task.task_code))?;
+    let polyline = layers[0]
+        .get("polyline_mm")
+        .cloned()
+        .filter(|v| v.as_array().map(|rows| rows.len()).unwrap_or(0) >= 3)
+        .ok_or_else(|| format!("任务 {} 的切割轮廓无效。", detail.task.task_code))?;
+    let height = plan
+        .get("artifact_height_mm")
+        .and_then(|v| v.as_f64())
+        .or_else(|| design.get("artifact_height_mm").and_then(|v| v.as_f64()))
+        .or(detail.task.height_mm)
+        .ok_or_else(|| format!("任务 {} 缺少器物高度。", detail.task.task_code))?;
+    let thickness = plan
+        .get("sheet_thickness_mm")
+        .and_then(|v| v.as_f64())
+        .or_else(|| design.get("sheet_thickness_mm").and_then(|v| v.as_f64()))
+        .or_else(|| layers[0].get("thickness_mm").and_then(|v| v.as_f64()))
+        .unwrap_or(30.0);
+    let material = match &detail.material {
+        Some(material) => serde_json::to_value(material).unwrap_or_else(|_| json!({})),
+        None => json!({
+            "id": Value::Null,
+            "name": "未指定材料",
+            "grade": "",
+            "status": "draft",
+            "unit_price_cny_m2": Value::Null,
+            "thickness_specs_mm": [],
+        }),
+    };
+    let specs = material
+        .get("thickness_specs_mm")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    Ok(json!({
+        "task_id": detail.task.id,
+        "task_code": detail.task.task_code,
+        "artifact_name": detail.task.artifact_name,
+        "version_no": detail.task.version_no,
+        "status": detail.task.status,
+        "cut_polyline_mm": polyline,
+        "artifact_height_mm": height,
+        "current_thickness_mm": thickness,
+        "thickness_specs_mm": specs,
+        "material": material,
+        "unit_price_cny_m2": material.get("unit_price_cny_m2").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 #[tauri::command]
-fn finalize_task(
+fn get_rules_thresholds(
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<RulesThresholds, String> {
+    database.load_rules_thresholds()
+}
+
+#[tauri::command]
+fn save_rules_thresholds(
+    input: RulesThresholds,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<RulesThresholds, String> {
+    database.save_rules_thresholds(&input)
+}
+
+#[tauri::command]
+async fn compare_material_schemes(
+    params: Value,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let thresholds = thresholds_json(&database)?;
+        let mut body = params;
+        let obj = body
+            .as_object_mut()
+            .ok_or_else(|| "省料对比参数无效。".to_string())?;
+        if !obj.contains_key("thresholds") {
+            obj.insert("thresholds".to_string(), thresholds);
+        }
+        sidecar.call("compare_material_schemes", Some(body))
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn compare_batch_schemes(
+    task_ids: Vec<i64>,
+    sheet_length_mm: f64,
+    sheet_width_mm: f64,
+    margin_mm: f64,
+    part_gap_mm: f64,
+    allow_rotation: bool,
+    equipment_id: Option<i64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        if task_ids.is_empty() {
+            return Err("请至少勾选 1 个任务再试算省料方案。".to_string());
+        }
+        let mut tasks = Vec::with_capacity(task_ids.len());
+        for id in &task_ids {
+            let detail = database.get_task_detail(*id)?;
+            tasks.push(task_compare_record(&detail)?);
+        }
+        let equipment = equipment_id.and_then(|id| {
+            database
+                .list_equipment()
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|item| item.id == id))
+        });
+        let thresholds = database.load_rules_thresholds()?;
+        sidecar.call(
+            "compare_batch_schemes",
+            Some(json!({
+                "tasks": tasks,
+                "sheet_length_mm": sheet_length_mm,
+                "sheet_width_mm": sheet_width_mm,
+                "margin_mm": margin_mm,
+                "part_gap_mm": part_gap_mm,
+                "kerf_mm": equipment.as_ref().map(|item| item.kerf_mm).unwrap_or(0.0),
+                "max_thickness_mm": equipment.as_ref().map(|item| item.max_thickness_mm),
+                "sheet_specs_mm": thresholds.sheet_specs_mm,
+                "current_rotation_mode": if allow_rotation { "auto" } else { "fixed" },
+                "current_rotation_deg": if allow_rotation { Value::Null } else { json!(0) },
+                "thresholds": thresholds,
+            })),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn list_remnant_stock(
+    status: Option<String>,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<rules_db::RemnantStock>, String> {
+    database.list_remnants(status.as_deref())
+}
+
+#[tauri::command]
+fn register_remnant(
+    input: RegisterRemnantInput,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<rules_db::RemnantStock, String> {
+    database.register_remnant(&input)
+}
+
+#[tauri::command]
+fn consume_remnants(
+    remnant_ids: Vec<i64>,
+    consumed_by_task_id: Option<i64>,
+    consumed_by_batch_code: Option<String>,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<rules_db::RemnantStock>, String> {
+    database.consume_remnants(
+        &remnant_ids,
+        consumed_by_task_id,
+        consumed_by_batch_code.as_deref().unwrap_or(""),
+    )
+}
+
+#[tauri::command]
+async fn detect_remnant_rectangles(
+    nesting_result: Value,
+    material_id: Option<i64>,
+    material_name: String,
+    thickness_mm: Option<f64>,
+    source_batch_code: String,
+    source_task_id: Option<i64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let thresholds = database.load_rules_thresholds()?;
+        sidecar.call(
+            "detect_remnant_rectangles",
+            Some(json!({
+                "nesting_result": nesting_result,
+                "remnant_min_mm": thresholds.remnant_min_mm,
+                "material_id": material_id,
+                "material_name": material_name,
+                "thickness_mm": thickness_mm,
+                "source_batch_code": source_batch_code,
+                "source_task_id": source_task_id,
+            })),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn plan_nesting_with_remnants(
+    layers: Value,
+    sheet_length_mm: f64,
+    sheet_width_mm: f64,
+    margin_mm: f64,
+    part_gap_mm: f64,
+    kerf_mm: f64,
+    allow_rotation: bool,
+    forced_rotation_deg: Option<i64>,
+    required_thickness_mm: Option<f64>,
+    material_id: Option<i64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let remnants = database.list_remnants(Some("available"))?;
+        sidecar.call(
+            "plan_nesting_with_remnants",
+            Some(json!({
+                "layers": layers,
+                "remnants": remnants,
+                "sheet_length_mm": sheet_length_mm,
+                "sheet_width_mm": sheet_width_mm,
+                "margin_mm": margin_mm,
+                "part_gap_mm": part_gap_mm,
+                "kerf_mm": kerf_mm,
+                "allow_rotation": allow_rotation,
+                "forced_rotation_deg": forced_rotation_deg,
+                "required_thickness_mm": required_thickness_mm,
+                "material_id": material_id,
+            })),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn apply_scheme_thicknesses(
+    assignments: Vec<ThicknessAssignment>,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<usize, String> {
+    database.apply_thickness_assignments(&assignments)
+}
+
+#[tauri::command]
+async fn check_design_rationality(
+    payload: Value,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || run_rationality_check(&database, &sidecar, payload)).await
+}
+
+#[tauri::command]
+async fn check_task_rationality(
+    task_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_task_detail(task_id)?;
+        let payload = rules_db::build_rationality_payload(&detail);
+        let mut report = run_rationality_check(&database, &sidecar, payload)?;
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("task_id".to_string(), json!(task_id));
+            obj.insert("task_code".to_string(), json!(detail.task.task_code));
+        }
+        Ok(report)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn check_tasks_rationality(
+    task_ids: Vec<i64>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        if task_ids.is_empty() {
+            return Err("没有要检查的任务。".to_string());
+        }
+        let mut items = Vec::new();
+        let mut red_count = 0i64;
+        let mut yellow_count = 0i64;
+        for task_id in &task_ids {
+            let detail = database.get_task_detail(*task_id)?;
+            let payload = rules_db::build_rationality_payload(&detail);
+            let report = run_rationality_check(&database, &sidecar, payload)?;
+            red_count += report.get("red_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            yellow_count += report.get("yellow_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            if let Some(rows) = report.get("items").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let mut copy = row.clone();
+                    if let Some(obj) = copy.as_object_mut() {
+                        let title = obj
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("检查项")
+                            .to_string();
+                        let task_code = detail.task.task_code.clone();
+                        obj.insert("title".to_string(), json!(format!("{task_code} · {title}")));
+                        obj.insert("task_id".to_string(), json!(detail.task.id));
+                    }
+                    items.push(copy);
+                }
+            }
+        }
+        let blocks = red_count > 0;
+        Ok(json!({
+            "unit": "mm",
+            "engine": "rules",
+            "mutates_drawing": false,
+            "task_ids": task_ids,
+            "items": items,
+            "red_count": red_count,
+            "yellow_count": yellow_count,
+            "blocks_finalize": blocks,
+            "requires_acknowledgement": yellow_count > 0 && !blocks,
+            "summary": if blocks {
+                "存在红色项，不能定稿或导出。"
+            } else if yellow_count > 0 {
+                "存在黄色项，确认并留痕后可以放行。"
+            } else {
+                "合理性检查通过。"
+            },
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn acknowledge_rules_export(
+    task_ids: Vec<i64>,
+    actor: String,
+    reason: String,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        if task_ids.is_empty() {
+            return Err("没有要留痕的任务。".to_string());
+        }
+        if reason.trim().chars().count() < 2 {
+            return Err("黄色项放行需要至少 2 个字的理由。".to_string());
+        }
+        for task_id in &task_ids {
+            let detail = database.get_task_detail(*task_id)?;
+            let payload = rules_db::build_rationality_payload(&detail);
+            let report = run_rationality_check(&database, &sidecar, payload)?;
+            let decision = rules_db::gate_rationality_report(&report, true, &reason)?;
+            database.insert_rules_audit(
+                *task_id,
+                "rules_yellow_acknowledged_export",
+                &actor,
+                &reason,
+                &decision.summary,
+            )?;
+        }
+        Ok(json!({ "acknowledged": true, "task_ids": task_ids }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn finalize_task(
     input: FinalizeTaskInput,
     database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<TaskDetail, String> {
-    database.finalize_task(&input)
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_task_detail(input.task_id)?;
+        let payload = rules_db::build_rationality_payload(&detail);
+        let report = run_rationality_check(&database, &sidecar, payload)?;
+        let decision =
+            rules_db::gate_rationality_report(&report, input.acknowledge_yellow, &input.override_reason)?;
+        let mut gated = input.clone();
+        if decision.force_unfinalized {
+            gated.force_unfinalized = true;
+        }
+        let saved = database.finalize_task(&gated)?;
+        if decision.yellow_count > 0 {
+            database.insert_rules_audit(
+                gated.task_id,
+                "rules_yellow_acknowledged",
+                &gated.actor,
+                &gated.override_reason,
+                &decision.summary,
+            )?;
+        }
+        Ok(saved)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3848,6 +4303,20 @@ pub fn run() {
             export_layered_dxf,
             nest_layers,
             export_nested_dxf,
+            get_rules_thresholds,
+            save_rules_thresholds,
+            compare_material_schemes,
+            compare_batch_schemes,
+            list_remnant_stock,
+            register_remnant,
+            consume_remnants,
+            detect_remnant_rectangles,
+            plan_nesting_with_remnants,
+            apply_scheme_thicknesses,
+            check_design_rationality,
+            check_task_rationality,
+            check_tasks_rationality,
+            acknowledge_rules_export,
             run_multi_task_nesting,
             save_nesting_batch,
             list_nesting_batches,
@@ -4110,7 +4579,7 @@ mod tests {
             .generate_layer_plan(&base_poly, 90.0, 30.0, 4.0, 0.5, None, None, None, None)
             .expect("generate layer plan");
         let nesting = sidecar
-            .nest_layers(&layer_plan["layers"], 1200.0, 1000.0, 10.0, 10.0, 0.2, true)
+            .nest_layers(&layer_plan["layers"], 1200.0, 1000.0, 10.0, 10.0, 0.2, true, None)
             .expect("nest layers");
 
         let layer_design_json = json!({
@@ -4191,6 +4660,7 @@ mod tests {
                 actor: "王工".to_string(),
                 force_unfinalized: false,
                 override_reason: "".to_string(),
+                acknowledge_yellow: false,
             })
             .expect("finalize task with active material");
         assert!(finalized.task.is_locked);
@@ -4663,6 +5133,7 @@ os._exit(137)
                         actor: "张工".to_string(),
                         force_unfinalized: false,
                         override_reason: "".to_string(),
+                        acknowledge_yellow: false,
                     })
                     .expect("finalize task")
             } else {
@@ -4684,6 +5155,7 @@ os._exit(137)
             10.0,
             10.0,
             true,
+            None,
             &database,
             &sidecar,
         )
@@ -4790,6 +5262,7 @@ os._exit(137)
             10.0,
             10.0,
             true,
+            None,
             &database,
             &sidecar,
         )

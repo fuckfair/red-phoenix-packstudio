@@ -136,6 +136,9 @@ export interface NestingResult {
   messages: string[];
   unplaced_layers: UnplacedLayerReport[];
   sheets: NestedSheetMm[];
+  forced_rotation_deg?: number | null;
+  used_remnant_ids?: number[];
+  mutates_drawing?: boolean;
 }
 
 export interface StoredNestingDesign {
@@ -145,6 +148,7 @@ export interface StoredNestingDesign {
   margin_mm: number;
   part_gap_mm: number;
   allow_rotation: boolean;
+  forced_rotation_deg?: number | null;
   result: NestingResult | null;
   active_sheet_index?: number;
 }
@@ -1242,6 +1246,7 @@ export async function nestLayers(params: {
   partGapMm: number;
   kerfMm: number;
   allowRotation: boolean;
+  forcedRotationDeg?: number | null;
 }): Promise<NestingResult> {
   return invoke<NestingResult>("nest_layers", {
     layers: params.layers,
@@ -1251,6 +1256,7 @@ export async function nestLayers(params: {
     partGapMm: params.partGapMm,
     kerfMm: params.kerfMm,
     allowRotation: params.allowRotation,
+    forcedRotationDeg: params.forcedRotationDeg ?? null,
   });
 }
 
@@ -1263,6 +1269,9 @@ export async function exportNestedDxf(params: {
   materialStatus: string;
   equipmentName: string;
   chordToleranceMm?: number | null;
+  bedLengthMm?: number | null;
+  bedWidthMm?: number | null;
+  commonEdgeGapMm?: number | null;
 }): Promise<NestedDxfExportResult> {
   return invoke<NestedDxfExportResult>("export_nested_dxf", {
     outputPath: params.outputPath,
@@ -1273,6 +1282,9 @@ export async function exportNestedDxf(params: {
     materialStatus: params.materialStatus,
     equipmentName: params.equipmentName,
     chordToleranceMm: params.chordToleranceMm ?? null,
+    bedLengthMm: params.bedLengthMm ?? null,
+    bedWidthMm: params.bedWidthMm ?? null,
+    commonEdgeGapMm: params.commonEdgeGapMm ?? null,
   });
 }
 
@@ -1541,6 +1553,7 @@ export interface FinalizeTaskInput {
   actor: string;
   force_unfinalized: boolean;
   override_reason: string;
+  acknowledge_yellow?: boolean;
 }
 
 export interface TaskDetail {
@@ -1610,6 +1623,271 @@ export async function deleteTask(taskId: number): Promise<void> {
 
 export async function finalizeTask(input: FinalizeTaskInput): Promise<TaskDetail> {
   return invoke<TaskDetail>("finalize_task", { input });
+}
+
+export interface RulesThresholds {
+  gap_min_mm: number;
+  gap_max_mm: number;
+  remnant_min_mm: number;
+  height_mismatch_tolerance_mm: number;
+  common_edge_gap_mm: number | null;
+  sheet_specs_mm: [number, number][];
+}
+
+export interface MaterialScheme {
+  scheme_id: string;
+  stack_label: string;
+  sheet_thickness_mm: number | null;
+  layer_count: number;
+  rotation_mode: "fixed" | "auto";
+  rotation_deg: number | null;
+  rotation_label: string;
+  sheet_length_mm: number;
+  sheet_width_mm: number;
+  sheet_label: string;
+  sheet_count: number;
+  feasible: boolean;
+  unplaced_count: number;
+  contour_area_mm2: number;
+  consumable_area_mm2: number;
+  consumable_area_m2: number;
+  utilization_pct: number;
+  material_cost_cny: number | null;
+  is_current: boolean;
+  is_recommended: boolean;
+  formula: string;
+  task_thicknesses?: Array<{
+    task_id: number;
+    task_code: string;
+    sheet_thickness_mm: number;
+    layer_count: number;
+    stack_label: string;
+  }>;
+}
+
+export interface SchemeComparison {
+  mutates_drawing: boolean;
+  thickness_stacks: string[];
+  schemes: MaterialScheme[];
+  recommended_scheme_id: string;
+  recommendation_reason: string;
+}
+
+export interface RationalityItem {
+  code: string;
+  severity: "red" | "yellow";
+  title: string;
+  message: string;
+  measured_mm: number | null;
+  threshold_mm: number | null;
+  task_id?: number;
+}
+
+export interface RationalityReport {
+  items: RationalityItem[];
+  red_count: number;
+  yellow_count: number;
+  blocks_finalize: boolean;
+  requires_acknowledgement: boolean;
+  summary: string;
+  mutates_drawing: boolean;
+}
+
+export interface RemnantStock {
+  id: number;
+  material_id: number | null;
+  material_name: string;
+  thickness_mm: number;
+  length_mm: number;
+  width_mm: number;
+  source_batch_code: string;
+  source_task_id: number | null;
+  source_sheet_index: number | null;
+  status: string;
+  consumed_by_task_id: number | null;
+  consumed_by_batch_code: string;
+  consumed_at: string | null;
+  notes: string;
+  created_at: string;
+}
+
+export interface DetectedRemnant {
+  material_id: number | null;
+  material_name: string;
+  thickness_mm: number | null;
+  length_mm: number;
+  width_mm: number;
+  source_batch_code: string;
+  source_task_id: number | null;
+  source_sheet_index?: number | null;
+  origin_x_mm?: number;
+  origin_y_mm?: number;
+}
+
+export async function getRulesThresholds(): Promise<RulesThresholds> {
+  return invoke<RulesThresholds>("get_rules_thresholds");
+}
+
+export async function saveRulesThresholds(input: RulesThresholds): Promise<RulesThresholds> {
+  return invoke<RulesThresholds>("save_rules_thresholds", { input });
+}
+
+export async function compareMaterialSchemes(params: {
+  cutPolylineMm: [number, number][];
+  artifactHeightMm: number;
+  thicknessSpecsMm: number[];
+  currentThicknessMm: number;
+  sheetLengthMm: number;
+  sheetWidthMm: number;
+  marginMm: number;
+  partGapMm: number;
+  kerfMm: number;
+  unitPriceCnyM2: number | null;
+  maxThicknessMm: number | null;
+  currentRotationMode: "auto" | "fixed";
+  currentRotationDeg: number | null;
+}): Promise<SchemeComparison> {
+  return invoke<SchemeComparison>("compare_material_schemes", {
+    params: {
+      cut_polyline_mm: params.cutPolylineMm,
+      artifact_height_mm: params.artifactHeightMm,
+      thickness_specs_mm: params.thicknessSpecsMm,
+      current_thickness_mm: params.currentThicknessMm,
+      sheet_length_mm: params.sheetLengthMm,
+      sheet_width_mm: params.sheetWidthMm,
+      margin_mm: params.marginMm,
+      part_gap_mm: params.partGapMm,
+      kerf_mm: params.kerfMm,
+      unit_price_cny_m2: params.unitPriceCnyM2,
+      max_thickness_mm: params.maxThicknessMm,
+      current_rotation_mode: params.currentRotationMode,
+      current_rotation_deg: params.currentRotationDeg,
+    },
+  });
+}
+
+export async function compareBatchSchemes(params: {
+  taskIds: number[];
+  sheetLengthMm: number;
+  sheetWidthMm: number;
+  marginMm: number;
+  partGapMm: number;
+  allowRotation: boolean;
+  equipmentId: number | null;
+}): Promise<SchemeComparison> {
+  return invoke<SchemeComparison>("compare_batch_schemes", {
+    taskIds: params.taskIds,
+    sheetLengthMm: params.sheetLengthMm,
+    sheetWidthMm: params.sheetWidthMm,
+    marginMm: params.marginMm,
+    partGapMm: params.partGapMm,
+    allowRotation: params.allowRotation,
+    equipmentId: params.equipmentId,
+  });
+}
+
+export async function listRemnantStock(status?: string | null): Promise<RemnantStock[]> {
+  return invoke<RemnantStock[]>("list_remnant_stock", { status: status ?? null });
+}
+
+export async function registerRemnant(input: {
+  material_id: number | null;
+  material_name: string;
+  thickness_mm: number;
+  length_mm: number;
+  width_mm: number;
+  source_batch_code: string;
+  source_task_id: number | null;
+  source_sheet_index: number | null;
+  notes: string;
+}): Promise<RemnantStock> {
+  return invoke<RemnantStock>("register_remnant", { input });
+}
+
+export async function consumeRemnants(params: {
+  remnantIds: number[];
+  consumedByTaskId: number | null;
+  consumedByBatchCode: string;
+}): Promise<RemnantStock[]> {
+  return invoke<RemnantStock[]>("consume_remnants", {
+    remnantIds: params.remnantIds,
+    consumedByTaskId: params.consumedByTaskId,
+    consumedByBatchCode: params.consumedByBatchCode,
+  });
+}
+
+export async function detectRemnantRectangles(params: {
+  nestingResult: unknown;
+  materialId: number | null;
+  materialName: string;
+  thicknessMm: number | null;
+  sourceBatchCode: string;
+  sourceTaskId: number | null;
+}): Promise<{ remnants: DetectedRemnant[]; count: number }> {
+  return invoke("detect_remnant_rectangles", {
+    nestingResult: params.nestingResult,
+    materialId: params.materialId,
+    materialName: params.materialName,
+    thicknessMm: params.thicknessMm,
+    sourceBatchCode: params.sourceBatchCode,
+    sourceTaskId: params.sourceTaskId,
+  });
+}
+
+export async function planNestingWithRemnants(params: {
+  layers: LayerSliceMm[];
+  sheetLengthMm: number;
+  sheetWidthMm: number;
+  marginMm: number;
+  partGapMm: number;
+  kerfMm: number;
+  allowRotation: boolean;
+  forcedRotationDeg: number | null;
+  requiredThicknessMm: number | null;
+  materialId: number | null;
+}): Promise<NestingResult> {
+  return invoke<NestingResult>("plan_nesting_with_remnants", {
+    layers: params.layers,
+    sheetLengthMm: params.sheetLengthMm,
+    sheetWidthMm: params.sheetWidthMm,
+    marginMm: params.marginMm,
+    partGapMm: params.partGapMm,
+    kerfMm: params.kerfMm,
+    allowRotation: params.allowRotation,
+    forcedRotationDeg: params.forcedRotationDeg,
+    requiredThicknessMm: params.requiredThicknessMm,
+    materialId: params.materialId,
+  });
+}
+
+export async function applySchemeThicknesses(
+  assignments: Array<{ task_id: number; sheet_thickness_mm: number }>
+): Promise<number> {
+  return invoke<number>("apply_scheme_thicknesses", { assignments });
+}
+
+export async function checkDesignRationality(payload: unknown): Promise<RationalityReport> {
+  return invoke<RationalityReport>("check_design_rationality", { payload });
+}
+
+export async function checkTaskRationality(taskId: number): Promise<RationalityReport> {
+  return invoke<RationalityReport>("check_task_rationality", { taskId });
+}
+
+export async function checkTasksRationality(taskIds: number[]): Promise<RationalityReport> {
+  return invoke<RationalityReport>("check_tasks_rationality", { taskIds });
+}
+
+export async function acknowledgeRulesExport(params: {
+  taskIds: number[];
+  actor: string;
+  reason: string;
+}): Promise<void> {
+  await invoke("acknowledge_rules_export", {
+    taskIds: params.taskIds,
+    actor: params.actor,
+    reason: params.reason,
+  });
 }
 
 export async function markTaskPacked(taskId: number, actor: string): Promise<TaskDetail> {
@@ -2323,6 +2601,7 @@ export async function runMultiTaskNesting(params: {
   marginMm: number;
   partGapMm: number;
   allowRotation: boolean;
+  forcedRotationDeg?: number | null;
 }): Promise<MultiTaskNestingResult> {
   return invoke<MultiTaskNestingResult>("run_multi_task_nesting", {
     taskIds: params.taskIds,
@@ -2332,6 +2611,7 @@ export async function runMultiTaskNesting(params: {
     marginMm: params.marginMm,
     partGapMm: params.partGapMm,
     allowRotation: params.allowRotation,
+    forcedRotationDeg: params.forcedRotationDeg ?? null,
   });
 }
 
