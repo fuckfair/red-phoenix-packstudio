@@ -53,6 +53,14 @@ from .nesting import (
 )
 from .outsource_pack import export_outsource_package
 from .profile import extract_height_profile
+from .rules_engine import (
+    build_cutting_hints,
+    check_design_rationality,
+    compare_batch_schemes,
+    compare_material_schemes,
+    detect_remnant_rectangles,
+    plan_nesting_with_remnants,
+)
 from .project_package import export_rppack, unpack_rppack
 
 
@@ -318,6 +326,11 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 part_gap_mm=float(params.get("part_gap_mm", DEFAULT_PART_GAP_MM)),
                 kerf_mm=float(params.get("kerf_mm", 0.0)),
                 allow_rotation=bool(params.get("allow_rotation", True)),
+                forced_rotation_deg=(
+                    int(params["forced_rotation_deg"])
+                    if params.get("forced_rotation_deg") is not None
+                    else None
+                ),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
@@ -337,6 +350,17 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                     params.get("chord_tolerance_mm", DEFAULT_DXF_CHORD_TOLERANCE_MM)
                 ),
                 exported_at=exported_at,
+                bed_length_mm=(
+                    float(params["bed_length_mm"]) if params.get("bed_length_mm") is not None else None
+                ),
+                bed_width_mm=(
+                    float(params["bed_width_mm"]) if params.get("bed_width_mm") is not None else None
+                ),
+                common_edge_gap_mm=(
+                    float(params["common_edge_gap_mm"])
+                    if params.get("common_edge_gap_mm") is not None
+                    else None
+                ),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
@@ -351,6 +375,11 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 kerf_mm=float(params.get("kerf_mm", 0.0)),
                 allow_rotation=bool(params.get("allow_rotation", True)),
                 equipment=params.get("equipment"),
+                forced_rotation_deg=(
+                    int(params["forced_rotation_deg"])
+                    if params.get("forced_rotation_deg") is not None
+                    else None
+                ),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
@@ -494,6 +523,107 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             result = unpack_rppack(
                 rppack_path=str(params["rppack_path"]),
                 extract_dir=str(params["extract_dir"]),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "compare_material_schemes":
+            params = _require_params(request)
+            raw_price = params.get("unit_price_cny_m2")
+            raw_max_t = params.get("max_thickness_mm")
+            raw_rot = params.get("current_rotation_deg")
+            result = compare_material_schemes(
+                cut_polyline_mm=params["cut_polyline_mm"],
+                artifact_height_mm=float(params["artifact_height_mm"]),
+                thickness_specs_mm=params.get("thickness_specs_mm") or [],
+                current_thickness_mm=float(params["current_thickness_mm"]),
+                sheet_length_mm=float(params["sheet_length_mm"]),
+                sheet_width_mm=float(params["sheet_width_mm"]),
+                margin_mm=float(params.get("margin_mm", 0.0)),
+                part_gap_mm=float(params.get("part_gap_mm", 0.0)),
+                kerf_mm=float(params.get("kerf_mm", 0.0)),
+                unit_price_cny_m2=float(raw_price) if raw_price is not None else None,
+                sheet_specs_mm=params.get("sheet_specs_mm"),
+                max_thickness_mm=float(raw_max_t) if raw_max_t is not None else None,
+                current_rotation_mode=str(params.get("current_rotation_mode", "auto")),
+                current_rotation_deg=int(raw_rot) if raw_rot is not None else None,
+                thresholds=params.get("thresholds"),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "compare_batch_schemes":
+            params = _require_params(request)
+            raw_max_t = params.get("max_thickness_mm")
+            raw_rot = params.get("current_rotation_deg")
+            result = compare_batch_schemes(
+                tasks=params.get("tasks") or [],
+                sheet_length_mm=float(params["sheet_length_mm"]),
+                sheet_width_mm=float(params["sheet_width_mm"]),
+                margin_mm=float(params.get("margin_mm", 0.0)),
+                part_gap_mm=float(params.get("part_gap_mm", 0.0)),
+                kerf_mm=float(params.get("kerf_mm", 0.0)),
+                sheet_specs_mm=params.get("sheet_specs_mm"),
+                max_thickness_mm=float(raw_max_t) if raw_max_t is not None else None,
+                current_rotation_mode=str(params.get("current_rotation_mode", "auto")),
+                current_rotation_deg=int(raw_rot) if raw_rot is not None else None,
+                thresholds=params.get("thresholds"),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "detect_remnant_rectangles":
+            params = _require_params(request)
+            raw_mat = params.get("material_id")
+            raw_task = params.get("source_task_id")
+            raw_thick = params.get("thickness_mm")
+            result = detect_remnant_rectangles(
+                nesting_result=params["nesting_result"],
+                remnant_min_mm=float(params.get("remnant_min_mm", 200.0)),
+                material_id=int(raw_mat) if raw_mat is not None else None,
+                material_name=str(params.get("material_name") or ""),
+                thickness_mm=float(raw_thick) if raw_thick is not None else None,
+                source_batch_code=str(params.get("source_batch_code") or ""),
+                source_task_id=int(raw_task) if raw_task is not None else None,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "plan_nesting_with_remnants":
+            params = _require_params(request)
+            raw_forced = params.get("forced_rotation_deg")
+            raw_thick = params.get("required_thickness_mm")
+            raw_mat = params.get("material_id")
+            result = plan_nesting_with_remnants(
+                layers=params["layers"],
+                remnants=params.get("remnants") or [],
+                sheet_length_mm=float(params["sheet_length_mm"]),
+                sheet_width_mm=float(params["sheet_width_mm"]),
+                margin_mm=float(params.get("margin_mm", 10.0)),
+                part_gap_mm=float(params.get("part_gap_mm", 10.0)),
+                kerf_mm=float(params.get("kerf_mm", 0.0)),
+                allow_rotation=bool(params.get("allow_rotation", True)),
+                forced_rotation_deg=int(raw_forced) if raw_forced is not None else None,
+                required_thickness_mm=float(raw_thick) if raw_thick is not None else None,
+                material_id=int(raw_mat) if raw_mat is not None else None,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "check_design_rationality":
+            params = _require_params(request)
+            result = check_design_rationality(
+                payload=params.get("payload") or params,
+                thresholds=params.get("thresholds"),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "build_cutting_hints":
+            params = _require_params(request)
+            raw_bed_l = params.get("bed_length_mm")
+            raw_bed_w = params.get("bed_width_mm")
+            raw_common = params.get("common_edge_gap_mm")
+            result = build_cutting_hints(
+                nesting_result=params.get("nesting_result"),
+                kerf_mm=float(params.get("kerf_mm", 0.0)),
+                bed_length_mm=float(raw_bed_l) if raw_bed_l is not None else None,
+                bed_width_mm=float(raw_bed_w) if raw_bed_w is not None else None,
+                common_edge_gap_mm=float(raw_common) if raw_common is not None else None,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

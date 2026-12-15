@@ -48,6 +48,8 @@ from .nesting import (
     _orient_and_translate_poly,
     evaluate_process_warnings,
     nest_layers_on_sheets,
+    orientation_fits_usable,
+    placement_orientations,
     verify_sheet_collisions,
 )
 
@@ -84,6 +86,7 @@ def _pack_group_parts(
     kerf_mm: float,
     allow_rotation: bool,
     unit_price_cny_m2: float | None,
+    forced_rotation_deg: int | None = None,
 ) -> dict[str, Any]:
     """Run shelf-packing + exact polygon collision verification for one (material, thickness) group."""
     s_len = float(sheet_length_mm)
@@ -102,10 +105,12 @@ def _pack_group_parts(
         local_poly, w_mm, h_mm, area_mm2, perimeter_mm = _normalize_part_polygon_mm(
             item["polyline_mm"]
         )
-        fits_0 = (w_mm <= usable_len + 1e-6) and (h_mm <= usable_wid + 1e-6)
-        fits_90 = bool(allow_rotation) and (h_mm <= usable_len + 1e-6) and (w_mm <= usable_wid + 1e-6)
+        orientations = placement_orientations(allow_rotation, forced_rotation_deg, w_mm, h_mm)
+        fits_any = any(
+            orientation_fits_usable(rot, w_mm, h_mm, usable_len, usable_wid) for rot in orientations
+        )
 
-        if not fits_0 and not fits_90:
+        if not fits_any:
             unplaced_parts.append(
                 {
                     "part_code": item["part_code"],
@@ -164,9 +169,9 @@ def _pack_group_parts(
         sheet: dict[str, Any],
         part: dict[str, Any],
     ) -> tuple[dict[str, Any], np.ndarray] | None:
-        orientations = [0]
-        if allow_rotation and abs(part["orig_w_mm"] - part["orig_h_mm"]) > 1e-6:
-            orientations.append(90)
+        orientations = placement_orientations(
+            allow_rotation, forced_rotation_deg, part["orig_w_mm"], part["orig_h_mm"]
+        )
 
         best_score: tuple[int, float, float, float] | None = None
         best_action: dict[str, Any] | None = None
@@ -503,6 +508,7 @@ def nest_multi_task_layers(
     kerf_mm: float = 0.0,
     allow_rotation: bool = True,
     equipment: Mapping[str, Any] | None = None,
+    forced_rotation_deg: int | None = None,
 ) -> dict[str, Any]:
     """Group multiple tasks' layers by (material, thickness_mm), nest each group, and allocate costs.
 
@@ -528,6 +534,9 @@ def nest_multi_task_layers(
         raise ValueError("件间间距必须为非负毫米（mm）数值。")
     if not math.isfinite(kerf) or kerf < 0.0:
         raise ValueError("刀宽补偿必须为非负毫米（mm）数值。")
+    if forced_rotation_deg is not None and int(forced_rotation_deg) not in (0, 90):
+        raise ValueError("轮廓旋转只支持 0° 或 90°。")
+    forced_rotation = int(forced_rotation_deg) if forced_rotation_deg is not None else None
 
     usable_len = s_len - 2.0 * margin
     usable_wid = s_wid - 2.0 * margin
@@ -617,6 +626,7 @@ def nest_multi_task_layers(
             part_gap_mm=part_gap,
             kerf_mm=kerf,
             allow_rotation=allow_rotation,
+            forced_rotation_deg=forced_rotation,
         )
         single_task_baselines[task_id] = single_res
 
@@ -758,6 +768,7 @@ def nest_multi_task_layers(
             kerf_mm=kerf,
             allow_rotation=allow_rotation,
             unit_price_cny_m2=unit_price,
+            forced_rotation_deg=forced_rotation,
         )
 
         # Accumulate exact per-task allocations
@@ -1011,6 +1022,9 @@ def export_multi_task_nested_dxf(
     equipment_name: str = "",
     chord_tolerance_mm: float = DEFAULT_DXF_CHORD_TOLERANCE_MM,
     exported_at: str | None = None,
+    bed_length_mm: float | None = None,
+    bed_width_mm: float | None = None,
+    common_edge_gap_mm: float | None = None,
 ) -> dict[str, Any]:
     """Export multi-task nested sheets to one R2010 mm DXF file per sheet.
 
@@ -1052,8 +1066,21 @@ def export_multi_task_nested_dxf(
     total_dec = 0
     global_sheet_seq = 0
 
+    from .rules_engine import build_cutting_hints, outer_cut_sequence, sheet_hint_lines
+
     for grp in groups:
         sheets = grp.get("sheets") or []
+        group_hints = build_cutting_hints(
+            {
+                "kerf_mm": float(multi_nesting_result.get("kerf_mm") or 0.0),
+                "sheets": sheets,
+                "unplaced_parts": grp.get("unplaced_parts") or [],
+            },
+            kerf_mm=float(multi_nesting_result.get("kerf_mm") or 0.0),
+            bed_length_mm=bed_length_mm,
+            bed_width_mm=bed_width_mm,
+            common_edge_gap_mm=common_edge_gap_mm,
+        )
         if not sheets:
             continue
 
@@ -1174,7 +1201,9 @@ def export_multi_task_nested_dxf(
                 rot_tag = f" R{part['rotation_deg']}°" if int(part.get("rotation_deg", 0)) else ""
                 unfin_tag = " [未定稿]" if bool(part.get("is_unfinalized", False)) else ""
 
-                primary_label = f"{p_task} {p_layer}{rot_tag}"
+                cut_no = outer_cut_sequence(group_hints, s_idx, str(part.get("part_code") or p_layer))
+                order_tag = f"#{cut_no} " if cut_no is not None else ""
+                primary_label = f"{order_tag}{p_task} {p_layer}{rot_tag}"
                 if p_art and ph >= part_txt_h * 3.8:
                     txt1 = msp.add_text(
                         primary_label,
@@ -1243,6 +1272,7 @@ def export_multi_task_nested_dxf(
                 info_lines.insert(
                     0, f"WARNING: 【{MATERIAL_UNFINALIZED_TAG}】 Material: {mat_name}"
                 )
+            info_lines.extend(sheet_hint_lines(group_hints, s_idx))
 
             for idx_line, text_line in enumerate(info_lines):
                 t_ent = msp.add_text(

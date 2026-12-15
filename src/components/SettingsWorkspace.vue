@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import ActionButton from "./ActionButton.vue";
+import RulesThresholdCard from "./RulesThresholdCard.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   createBackupNow,
@@ -307,6 +308,8 @@ onMounted(() => {
       <div v-if="noticeMessage" class="banner banner-ok">
         {{ noticeMessage }}
       </div>
+
+      <RulesThresholdCard />
 
       <div class="settings-grid">
         <!-- Left column: Backup & Restore -->

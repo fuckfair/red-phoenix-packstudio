@@ -2,6 +2,8 @@
 import { computed, onMounted, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
+import RulesAssistPanel from "./RulesAssistPanel.vue";
+import RulesCheckDialog from "./RulesCheckDialog.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   deleteNestingBatch,
@@ -11,6 +13,7 @@ import {
   listEquipment,
   listMaterials,
   listNestingBatches,
+  applySchemeThicknesses,
   listTasks,
   pickMultiDxfExportDirectory,
   runMultiTaskNesting,
@@ -20,6 +23,7 @@ import {
   type MultiNestedPartMm,
   type MultiNestedSheetMm,
   type MultiNestingGroupResult,
+  type MaterialScheme,
   type MultiTaskNestingResult,
   type MultiNestedDxfExportResult,
   type NestingBatchDetail,
@@ -80,6 +84,10 @@ const sheetWidthMm = ref<number>(1000);
 const marginMm = ref<number>(10);
 const partGapMm = ref<number>(10);
 const allowRotation = ref<boolean>(true);
+const forcedBatchRotationDeg = ref<number | null>(null);
+const rulesGate = ref<{
+  confirm: (input: { taskIds?: number[]; actor?: string }) => Promise<boolean>;
+} | null>(null);
 
 // Live calculation state vs recalled saved batch state
 const liveResult = ref<MultiTaskNestingResult | null>(null);
@@ -318,6 +326,7 @@ async function handleRunMultiTaskNesting(): Promise<void> {
         marginMm: Number(marginMm.value),
         partGapMm: Number(partGapMm.value),
         allowRotation: allowRotation.value,
+        forcedRotationDeg: allowRotation.value ? null : forcedBatchRotationDeg.value,
       });
       liveResult.value = res;
       activeGroupIdx.value = 0;
@@ -384,10 +393,58 @@ async function handleRecallBatch(batchId: number): Promise<void> {
   }
 }
 
+function onBatchRotationChange(): void {
+  if (allowRotation.value) {
+    forcedBatchRotationDeg.value = null;
+  }
+}
+
+async function adoptBatchScheme(scheme: MaterialScheme): Promise<void> {
+  sheetLengthMm.value = scheme.sheet_length_mm;
+  sheetWidthMm.value = scheme.sheet_width_mm;
+  if (scheme.rotation_mode === "auto") {
+    allowRotation.value = true;
+    forcedBatchRotationDeg.value = null;
+  } else {
+    allowRotation.value = false;
+    forcedBatchRotationDeg.value = scheme.rotation_deg ?? 0;
+  }
+  const assignments = (scheme.task_thicknesses ?? [])
+    .filter((row) => row.task_id)
+    .map((row) => ({
+      task_id: row.task_id,
+      sheet_thickness_mm: row.sheet_thickness_mm,
+    }));
+  if (assignments.length > 0) {
+    await applySchemeThicknesses(assignments);
+    tasks.value = await listTasks();
+  }
+  await handleRunMultiTaskNesting();
+}
+
+function batchExportTaskIds(): number[] {
+  if (recalledDetail.value) {
+    return recalledDetail.value.tasks
+      .map((item) => item.task_id)
+      .filter((id): id is number => id !== null);
+  }
+  return selectedTaskIds.value;
+}
+
 async function handleExportDxf(): Promise<void> {
   if (!displayedResult.value || isTaskRunning("batch:export-dxf")) return;
   errorMessage.value = null;
   noticeMessage.value = null;
+  try {
+    const allowed = await rulesGate.value?.confirm({
+      taskIds: batchExportTaskIds(),
+      actor: batchCreatedBy.value.trim(),
+    });
+    if (!allowed) return;
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+    return;
+  }
 
   const dir = await pickMultiDxfExportDirectory();
   if (!dir) return;
@@ -702,7 +759,7 @@ onMounted(() => {
             </div>
 
             <label class="rot-check">
-              <input v-model="allowRotation" type="checkbox" />
+              <input v-model="allowRotation" type="checkbox" @change="onBatchRotationChange" />
               <span>
                 允许 90° 旋转拼板（叠加刀宽补偿 +{{ (selectedEquipment?.kerf_mm ?? 0).toFixed(2) }} mm）
               </span>
@@ -718,9 +775,28 @@ onMounted(() => {
             >
               执行多任务拼板计算（{{ selectedTaskIds.length }} 项任务）
             </ActionButton>
+            <RulesAssistPanel
+              mode="batch"
+              :task-ids="selectedTaskIds"
+              :equipment-id="selectedEquipmentId"
+              :sheet-length-mm="Number(sheetLengthMm)"
+              :sheet-width-mm="Number(sheetWidthMm)"
+              :margin-mm="Number(marginMm)"
+              :part-gap-mm="Number(partGapMm)"
+              :kerf-mm="selectedEquipment?.kerf_mm ?? 0"
+              :allow-rotation="allowRotation"
+              :forced-rotation-deg="forcedBatchRotationDeg"
+              :nesting-result="displayedResult"
+              :source-batch-code="recalledDetail?.batch.batch_code ?? ''"
+              :material-id="null"
+              :material-name="''"
+              :current-thickness-mm="null"
+              @adopt="adoptBatchScheme"
+            />
           </div>
         </div>
       </div>
+      <RulesCheckDialog ref="rulesGate" />
 
       <!-- Nesting Results Area (Live Preview or Recalled Batch) -->
       <template v-if="displayedResult">

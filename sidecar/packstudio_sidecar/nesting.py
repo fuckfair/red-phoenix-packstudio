@@ -50,6 +50,38 @@ DEFAULT_MARGIN_MM = 10.0
 DEFAULT_PART_GAP_MM = 10.0
 
 
+def placement_orientations(
+    allow_rotation: bool,
+    forced_rotation_deg: int | None,
+    width_mm: float,
+    height_mm: float,
+) -> list[int]:
+    """Orientations the packer may use. ``forced_rotation_deg`` locks 0° or 90°."""
+    if forced_rotation_deg is not None:
+        rot = int(forced_rotation_deg)
+        if rot not in (0, 90):
+            raise ValueError("轮廓旋转只支持 0° 或 90°。")
+        return [rot]
+    orientations = [0]
+    if allow_rotation and abs(float(width_mm) - float(height_mm)) > 1e-6:
+        orientations.append(90)
+    return orientations
+
+
+def orientation_fits_usable(
+    rotation_deg: int,
+    width_mm: float,
+    height_mm: float,
+    usable_length_mm: float,
+    usable_width_mm: float,
+) -> bool:
+    if int(rotation_deg) == 90:
+        placed_w, placed_h = float(height_mm), float(width_mm)
+    else:
+        placed_w, placed_h = float(width_mm), float(height_mm)
+    return placed_w <= usable_length_mm + 1e-6 and placed_h <= usable_width_mm + 1e-6
+
+
 # ---------------------------------------------------------------------------
 # Process / Safety Constraint Checks (Laser+EPE, CNC mill, Max Thickness)
 # ---------------------------------------------------------------------------
@@ -396,6 +428,7 @@ def nest_layers_on_sheets(
     part_gap_mm: float = DEFAULT_PART_GAP_MM,
     kerf_mm: float = 0.0,
     allow_rotation: bool = True,
+    forced_rotation_deg: int | None = None,
 ) -> dict[str, Any]:
     """Pack multiple layer contours onto sheets (mm) with AABB shelf nesting + contour collision checks.
 
@@ -423,6 +456,9 @@ def nest_layers_on_sheets(
         raise ValueError("件间间距必须为非负毫米（mm）数值。")
     if not math.isfinite(kerf) or kerf < 0.0:
         raise ValueError("刀宽补偿必须为非负毫米（mm）数值。")
+    if forced_rotation_deg is not None and int(forced_rotation_deg) not in (0, 90):
+        raise ValueError("轮廓旋转只支持 0° 或 90°。")
+    forced_rotation = int(forced_rotation_deg) if forced_rotation_deg is not None else None
 
     usable_len = s_len - 2.0 * margin
     usable_wid = s_wid - 2.0 * margin
@@ -462,10 +498,12 @@ def nest_layers_on_sheets(
                 }
             )
 
-        fits_0 = (w_mm <= usable_len + 1e-6) and (h_mm <= usable_wid + 1e-6)
-        fits_90 = bool(allow_rotation) and (h_mm <= usable_len + 1e-6) and (w_mm <= usable_wid + 1e-6)
+        orientations = placement_orientations(allow_rotation, forced_rotation, w_mm, h_mm)
+        fits_any = any(
+            orientation_fits_usable(rot, w_mm, h_mm, usable_len, usable_wid) for rot in orientations
+        )
 
-        if not fits_0 and not fits_90:
+        if not fits_any:
             unplaced_layers.append(
                 {
                     "layer_index": layer_idx,
@@ -520,9 +558,9 @@ def nest_layers_on_sheets(
         sheet: dict[str, Any],
         part: dict[str, Any],
     ) -> tuple[dict[str, Any], np.ndarray] | None:
-        orientations = [0]
-        if allow_rotation and abs(part["orig_w_mm"] - part["orig_h_mm"]) > 1e-6:
-            orientations.append(90)
+        orientations = placement_orientations(
+            allow_rotation, forced_rotation, part["orig_w_mm"], part["orig_h_mm"]
+        )
 
         best_score: tuple[int, float, float, float] | None = None
         best_action: dict[str, Any] | None = None
@@ -795,7 +833,8 @@ def nest_layers_on_sheets(
         "part_gap_mm": round(part_gap, 4),
         "kerf_mm": round(kerf, 4),
         "effective_gap_mm": effective_gap,
-        "allow_rotation": bool(allow_rotation),
+        "allow_rotation": bool(allow_rotation) and forced_rotation is None,
+        "forced_rotation_deg": forced_rotation,
         "total_layers": len(layers),
         "placed_count": placed_count,
         "unplaced_count": len(unplaced_layers),
@@ -833,6 +872,9 @@ def export_nested_sheet_dxf(
     equipment_name: str = "",
     chord_tolerance_mm: float = DEFAULT_DXF_CHORD_TOLERANCE_MM,
     exported_at: str | None = None,
+    bed_length_mm: float | None = None,
+    bed_width_mm: float | None = None,
+    common_edge_gap_mm: float | None = None,
 ) -> dict[str, Any]:
     """Export a nesting result to one R2010 mm DXF file per sheet.
 
@@ -876,6 +918,15 @@ def export_nested_sheet_dxf(
     worst_chord_err = 0.0
     total_raw = 0
     total_dec = 0
+    from .rules_engine import build_cutting_hints, outer_cut_sequence, sheet_hint_lines
+
+    cutting_hints = build_cutting_hints(
+        nesting_result,
+        kerf_mm=float(nesting_result.get("kerf_mm") or 0.0),
+        bed_length_mm=bed_length_mm,
+        bed_width_mm=bed_width_mm,
+        common_edge_gap_mm=common_edge_gap_mm,
+    )
 
     for sheet in sheets:
         s_idx = int(sheet["sheet_index"])
@@ -938,7 +989,9 @@ def export_nested_sheet_dxf(
             ph = float(part["placed_height_mm"])
             part_txt_h = max(3.0, min(14.0, min(pw, ph) * 0.09))
             rot_tag = f" R{part['rotation_deg']}°" if int(part.get("rotation_deg", 0)) else ""
-            label_str = f"{part['layer_code']} ({safe_task}){rot_tag}"
+            cut_no = outer_cut_sequence(cutting_hints, s_idx, str(part.get("layer_code") or ""))
+            order_tag = f"#{cut_no} " if cut_no is not None else ""
+            label_str = f"{order_tag}{part['layer_code']} ({safe_task}){rot_tag}"
             txt = msp.add_text(label_str, height=round(part_txt_h, 3), dxfattribs={"layer": "MARK"})
             txt.set_placement((round(cx, 4), round(cy, 4)), align=TextEntityAlignment.MIDDLE_CENTER)
 
@@ -997,6 +1050,7 @@ def export_nested_sheet_dxf(
         ]
         if is_unfinalized:
             info_lines.insert(0, f"WARNING: 【{MATERIAL_UNFINALIZED_TAG}】 Material: {safe_material}")
+        info_lines.extend(sheet_hint_lines(cutting_hints, s_idx))
 
         for idx_line, text_line in enumerate(info_lines):
             t_ent = msp.add_text(text_line, height=round(info_h, 3), dxfattribs={"layer": "MARK"})
@@ -1016,4 +1070,5 @@ def export_nested_sheet_dxf(
         "total_decimated_vertex_count": total_dec,
         "max_chord_error_mm": round(worst_chord_err, 4),
         "material_unfinalized": is_unfinalized,
+        "cutting_hints": cutting_hints,
     }

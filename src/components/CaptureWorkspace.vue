@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
+import RulesAssistPanel from "./RulesAssistPanel.vue";
+import RulesCheckDialog from "./RulesCheckDialog.vue";
 import SideViewEditor from "./SideViewEditor.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
@@ -71,6 +73,7 @@ import {
   type NestedDxfExportResult,
   type NestedPartMm,
   type NestedSheetMm,
+  type MaterialScheme,
   type NestingResult,
   type OutsourcePackageResult,
   type PackagingTask,
@@ -327,6 +330,10 @@ const sheetWidthMm = ref<number>(1000);
 const sheetMarginMm = ref<number>(10);
 const sheetPartGapMm = ref<number>(10);
 const allowNestingRotation = ref<boolean>(true);
+const forcedNestingRotationDeg = ref<number | null>(null);
+const rulesGate = ref<{
+  confirm: (input: { taskIds?: number[]; payload?: unknown; actor?: string }) => Promise<boolean>;
+} | null>(null);
 const nestingResult = ref<NestingResult | null>(null);
 const activeSheetIndex = ref<number>(1);
 const nestingBusy = ref<boolean>(false);
@@ -1885,6 +1892,7 @@ function serializeNestingDesign(): string | null {
         ? Number(sheetPartGapMm.value)
         : 10,
     allow_rotation: allowNestingRotation.value,
+    forced_rotation_deg: allowNestingRotation.value ? null : forcedNestingRotationDeg.value,
     result: nestingResult.value,
     active_sheet_index: activeSheetIndex.value,
   };
@@ -1981,6 +1989,7 @@ async function runNestingLayout(): Promise<void> {
           partGapMm: gap,
           kerfMm: kerf,
           allowRotation: allowNestingRotation.value,
+          forcedRotationDeg: allowNestingRotation.value ? null : forcedNestingRotationDeg.value,
         });
         nestingResult.value = res;
         activeSheetIndex.value = res.sheets[0]?.sheet_index ?? 1;
@@ -1990,6 +1999,87 @@ async function runNestingLayout(): Promise<void> {
   } finally {
     nestingBusy.value = false;
   }
+}
+
+function onAllowRotationChange(): void {
+  if (allowNestingRotation.value) {
+    forcedNestingRotationDeg.value = null;
+  }
+  scheduleAutoSave();
+}
+
+function buildRulesPayload(): Record<string, unknown> {
+  const offset = Number(offsetMm.value);
+  const gaps: Array<{ label: string; gap_mm: number }> = [
+    { label: "外扩间隙", gap_mm: Number.isFinite(offset) ? offset : 0 },
+  ];
+  for (const layer of layerPlan.value?.layers ?? []) {
+    if (Math.abs(layer.offset_mm - gaps[0].gap_mm) > 1e-6) {
+      gaps.push({ label: `${layer.layer_code} 外扩间隙`, gap_mm: layer.offset_mm });
+    }
+  }
+  const partGap = Number(sheetPartGapMm.value);
+  if (Number.isFinite(partGap)) {
+    gaps.push({ label: "件间间距", gap_mm: partGap });
+  }
+  return {
+    gaps,
+    offset_mm: gaps[0].gap_mm,
+    artifact_height_mm: Number(artifactHeightMm.value),
+    total_liner_height_mm: layerPlan.value?.total_liner_height_mm ?? null,
+    material_name: selectedMaterial.value?.name ?? "未绑定材料",
+    material_status: selectedMaterial.value?.status ?? "unassigned",
+    kerf_mm: selectedEquipment.value?.kerf_mm ?? 0,
+    contours: (layerPlan.value?.layers ?? [])
+      .filter((layer) => layer.polyline_mm.length >= 3)
+      .map((layer) => ({
+        label: layer.layer_code,
+        polyline_mm: layer.polyline_mm,
+        support_blocks: layer.support_blocks ?? [],
+      })),
+  };
+}
+
+async function guardRulesExport(): Promise<boolean> {
+  try {
+    return (
+      (await rulesGate.value?.confirm({
+        taskIds: boundTask.value ? [boundTask.value.id] : [],
+        payload: buildRulesPayload(),
+        actor: boundTask.value?.assignee ?? "",
+      })) ?? false
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    exportError.value = message;
+    nestingError.value = message;
+    jobSheetError.value = message;
+    outsourceZipError.value = message;
+    return false;
+  }
+}
+
+async function adoptMaterialScheme(scheme: MaterialScheme): Promise<void> {
+  if (scheme.sheet_thickness_mm && scheme.sheet_thickness_mm > 0) {
+    sheetThicknessMm.value = scheme.sheet_thickness_mm;
+  }
+  sheetLengthMm.value = scheme.sheet_length_mm;
+  sheetWidthMm.value = scheme.sheet_width_mm;
+  if (scheme.rotation_mode === "auto") {
+    allowNestingRotation.value = true;
+    forcedNestingRotationDeg.value = null;
+  } else {
+    allowNestingRotation.value = false;
+    forcedNestingRotationDeg.value = scheme.rotation_deg ?? 0;
+  }
+  await runGenerateLayerPlan({ ignoreProfile: true, preserveOverrides: false });
+  await runNestingLayout();
+}
+
+async function persistRemnantNest(result: NestingResult): Promise<void> {
+  nestingResult.value = result;
+  activeSheetIndex.value = result.sheets[0]?.sheet_index ?? 1;
+  await persistProjectNow();
 }
 
 async function handleExportNestedDxf(): Promise<void> {
@@ -2006,6 +2096,7 @@ async function handleExportNestedDxf(): Promise<void> {
     return;
   }
   nestingError.value = null;
+  if (!(await guardRulesExport())) return;
   const effectiveProject = projectName.value.trim() || "未命名取型项目";
   const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
   taskCode.value = effectiveTask;
@@ -2041,6 +2132,8 @@ async function handleExportNestedDxf(): Promise<void> {
           materialStatus: selectedMaterial.value?.status ?? "draft",
           equipmentName: selectedEquipment.value?.name ?? "",
           chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
+          bedLengthMm: selectedEquipment.value?.bed_length_mm ?? null,
+          bedWidthMm: selectedEquipment.value?.bed_width_mm ?? null,
         });
         lastNestedDxfResult.value = res;
         return res;
@@ -2069,6 +2162,7 @@ async function handleGenerateJobSheetPdf(): Promise<void> {
     return;
   }
   jobSheetError.value = null;
+  if (!(await guardRulesExport())) return;
   const effectiveProject = projectName.value.trim() || "未命名取型项目";
   const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
   taskCode.value = effectiveTask;
@@ -2129,6 +2223,7 @@ async function handleExportOutsourceZip(): Promise<void> {
     return;
   }
   outsourceZipError.value = null;
+  if (!(await guardRulesExport())) return;
   const effectiveProject = projectName.value.trim() || "未命名取型项目";
   const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
   taskCode.value = effectiveTask;
@@ -2433,6 +2528,7 @@ async function handleExportDxf(): Promise<void> {
   if (!contourResult.value || exportingDxf.value || isTaskRunning("capture:export-dxf")) return;
   cancelPendingCompute();
   exportError.value = null;
+  if (!(await guardRulesExport())) return;
 
   const effectiveProject = projectName.value.trim() || "未命名取型项目";
   const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
@@ -2521,6 +2617,7 @@ async function handleExportLayeredDxf(): Promise<void> {
   if (!plan || plan.layers.length === 0) return;
 
   exportError.value = null;
+  if (!(await guardRulesExport())) return;
   const effectiveProject = projectName.value.trim() || "未命名取型项目";
   const effectiveTask = taskCode.value.trim() || defaultTaskCodeForProject(activeProjectId.value);
   taskCode.value = effectiveTask;
@@ -3724,6 +3821,9 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
         ? restoredNestingDesign.part_gap_mm
         : 10;
     allowNestingRotation.value = restoredNestingDesign.allow_rotation ?? true;
+    forcedNestingRotationDeg.value = allowNestingRotation.value
+      ? null
+      : restoredNestingDesign.forced_rotation_deg ?? 0;
     nestingResult.value = restoredNestingDesign.result ?? null;
     const savedSheetIdx = restoredNestingDesign.active_sheet_index;
     activeSheetIndex.value =
@@ -3739,6 +3839,7 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     sheetMarginMm.value = 10;
     sheetPartGapMm.value = 10;
     allowNestingRotation.value = true;
+    forcedNestingRotationDeg.value = null;
     nestingResult.value = null;
     activeSheetIndex.value = 1;
   }
@@ -4083,6 +4184,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="capture-shell">
+    <RulesCheckDialog ref="rulesGate" />
     <!-- Three-View Switcher Bar + Photo-Route Upper-Bound Disclaimer -->
     <div class="three-view-bar">
       <div class="tv-tabs" role="tablist" aria-label="三视图切换">
@@ -6490,7 +6592,7 @@ onBeforeUnmount(() => {
             v-model="allowNestingRotation"
             type="checkbox"
             :disabled="nestingBusy"
-            @change="scheduleAutoSave"
+            @change="onAllowRotationChange"
           />
           <span>
             允许 90° 旋转排版（自动叠加刀宽补偿 +{{
@@ -6513,6 +6615,32 @@ onBeforeUnmount(() => {
               : "执行整板排版（包围盒 + 轮廓碰撞校验）"
           }}
         </ActionButton>
+
+        <RulesAssistPanel
+          mode="task"
+          :disabled="isTaskLocked"
+          :task-id="boundTask?.id ?? null"
+          :cut-polyline="layerPlan?.layers[0]?.polyline_mm ?? []"
+          :artifact-height-mm="Number(artifactHeightMm)"
+          :thickness-specs-mm="selectedMaterial?.thickness_specs_mm ?? []"
+          :current-thickness-mm="Number(sheetThicknessMm)"
+          :sheet-length-mm="Number(sheetLengthMm)"
+          :sheet-width-mm="Number(sheetWidthMm)"
+          :margin-mm="Number(sheetMarginMm)"
+          :part-gap-mm="Number(sheetPartGapMm)"
+          :kerf-mm="selectedEquipment?.kerf_mm ?? 0"
+          :unit-price-cny-m2="selectedMaterial?.unit_price_cny_m2 ?? null"
+          :material-id="selectedMaterial?.id ?? null"
+          :material-name="selectedMaterial?.name ?? ''"
+          :max-thickness-mm="selectedEquipment?.max_thickness_mm ?? null"
+          :allow-rotation="allowNestingRotation"
+          :forced-rotation-deg="forcedNestingRotationDeg"
+          :nesting-result="nestingResult"
+          :layers="layerPlan?.layers ?? []"
+          :source-batch-code="boundTask?.task_code ?? ''"
+          :persist-nest-result="persistRemnantNest"
+          @adopt="adoptMaterialScheme"
+        />
 
         <div v-if="nestingError" class="alert-err">
           排版失败：{{ nestingError }}
