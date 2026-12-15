@@ -3011,7 +3011,7 @@ mod tests {
         .unwrap();
 
         let ver = run_migrations(&mut conn).expect("upgrade to latest schema should succeed");
-        assert_eq!(ver, 14);
+        assert_eq!(ver, 15);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
