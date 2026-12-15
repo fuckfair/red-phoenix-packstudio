@@ -60,8 +60,9 @@ const TASK_CODES: [&str; 5] = [
     "DEMO-PS-V1-DING",
 ];
 
-/// Vase bottom-wide -> top-narrow layer scale ratios (L1 bottom = 1.00, L4 top = 0.46)
-const VASE_LAYER_SCALES: [f64; 4] = [1.00, 0.88, 0.68, 0.46];
+/// Vase bottom-wide -> top-narrow layer envelope scale ratios matching `build_vase_elevation_pts()`
+/// (L1 [0..30mm]=1.00, L2 [30..60mm]=0.93, L3 [60..90mm]=0.83, L4 [90..120mm]=0.64)
+const VASE_LAYER_SCALES: [f64; 4] = [1.00, 0.93, 0.83, 0.64];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DemoImportReport {
@@ -1681,8 +1682,8 @@ fn layer_scale_for(spec: &TaskSpec, layer_idx: usize) -> (f64, &'static str) {
         let s = VASE_LAYER_SCALES
             .get(layer_idx)
             .copied()
-            .unwrap_or(0.46);
-        (s, "three_view_profile")
+            .unwrap_or(0.64);
+        (s, "auto_profile")
     } else {
         (1.0, "default")
     }
@@ -1692,7 +1693,12 @@ fn layer_design_json(spec: &TaskSpec, shape: &PreparedShape, material_id: i64) -
     let mut layers = Vec::new();
     for i in 0..spec.layer_count {
         let (scale, source) = layer_scale_for(spec, i as usize);
-        let scaled = scale_poly_around_centroid(&shape.offset, scale);
+        let scaled = if (scale - 1.0).abs() < 1e-6 {
+            shape.offset.clone()
+        } else {
+            let scaled_base = scale_poly_around_centroid(&shape.base, scale);
+            offset_outward(&scaled_base, OFFSET_MM)
+        };
         let z0 = spec.thickness_mm * i as f64;
         let z1 = spec.thickness_mm * (i + 1) as f64;
         let bbox = bbox_of(&scaled);

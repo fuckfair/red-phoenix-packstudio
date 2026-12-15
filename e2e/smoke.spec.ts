@@ -409,15 +409,158 @@ async function installTauriMock(
         three_view_json: isThreeViewVase
           ? JSON.stringify({
               front: {
-                photo_path: "/tmp/ps-demo-vase-front.png",
-                photo_filename: "ps-demo-vase-front.png",
+                p1_px: [40, 310],
+                p2_px: [40, 110],
+                calibration_length_mm: 100,
                 px_per_mm: 2.0,
+                calibration_reference: "vertical_board",
+                threshold_value: 128,
+                foreground_mode: "auto",
+                tolerance_mm: 0.5,
+                contour_result: {
+                  unit: "mm",
+                  image_width_px: 480,
+                  image_height_px: 360,
+                  image_width_mm: 240,
+                  image_height_mm: 180,
+                  px_per_mm: 2.0,
+                  threshold: 128,
+                  foreground_mode: "auto",
+                  resolved_foreground_mode: "dark",
+                  candidate_contour_count: 1,
+                  offset_mm: 0,
+                  tolerance_mm: 0.5,
+                  is_manual_edited: false,
+                  base_contour: {
+                    raw_point_count: 10,
+                    simplified_point_count: 10,
+                    max_error_mm: 0,
+                    area_mm2: 14000,
+                    perimeter_mm: 500,
+                    bbox_mm: {
+                      min_x_mm: 45,
+                      min_y_mm: 35,
+                      max_x_mm: 195,
+                      max_y_mm: 155,
+                      width_mm: 150,
+                      height_mm: 120,
+                    },
+                    obb_mm: { length_mm: 150, width_mm: 120, angle_deg: 0, corners_mm: [] },
+                    polyline_mm: [
+                      [85.5, 35],
+                      [154.5, 35],
+                      [195, 155],
+                      [45, 155],
+                    ],
+                    control_points_mm: [],
+                    bezier_segments_mm: [],
+                  },
+                  offset_contour: {
+                    raw_point_count: 4,
+                    simplified_point_count: 4,
+                    max_error_mm: 0,
+                    area_mm2: 15000,
+                    perimeter_mm: 520,
+                    bbox_mm: {
+                      min_x_mm: 45,
+                      min_y_mm: 35,
+                      max_x_mm: 195,
+                      max_y_mm: 155,
+                      width_mm: 150,
+                      height_mm: 120,
+                    },
+                    obb_mm: { length_mm: 150, width_mm: 120, angle_deg: 0, corners_mm: [] },
+                    polyline_mm: [
+                      [85.5, 35],
+                      [154.5, 35],
+                      [195, 155],
+                      [45, 155],
+                    ],
+                    control_points_mm: [],
+                    bezier_segments_mm: [],
+                  },
+                },
+                manual_control_points_mm: null,
+                edit_nodes_mode: false,
               },
               side: {
-                photo_path: "/tmp/ps-demo-vase-side.png",
-                photo_filename: "ps-demo-vase-side.png",
+                p1_px: [40, 310],
+                p2_px: [40, 110],
+                calibration_length_mm: 100,
                 px_per_mm: 2.0,
+                calibration_reference: "vertical_board",
+                threshold_value: 128,
+                foreground_mode: "auto",
+                tolerance_mm: 0.5,
+                contour_result: {
+                  unit: "mm",
+                  image_width_px: 480,
+                  image_height_px: 360,
+                  image_width_mm: 240,
+                  image_height_mm: 180,
+                  px_per_mm: 2.0,
+                  threshold: 128,
+                  foreground_mode: "auto",
+                  resolved_foreground_mode: "dark",
+                  candidate_contour_count: 1,
+                  offset_mm: 0,
+                  tolerance_mm: 0.5,
+                  is_manual_edited: false,
+                  base_contour: {
+                    raw_point_count: 10,
+                    simplified_point_count: 10,
+                    max_error_mm: 0,
+                    area_mm2: 14000,
+                    perimeter_mm: 500,
+                    bbox_mm: {
+                      min_x_mm: 45,
+                      min_y_mm: 35,
+                      max_x_mm: 195,
+                      max_y_mm: 155,
+                      width_mm: 150,
+                      height_mm: 120,
+                    },
+                    obb_mm: { length_mm: 150, width_mm: 120, angle_deg: 0, corners_mm: [] },
+                    polyline_mm: [
+                      [85.5, 35],
+                      [154.5, 35],
+                      [195, 155],
+                      [45, 155],
+                    ],
+                    control_points_mm: [],
+                    bezier_segments_mm: [],
+                  },
+                  offset_contour: {
+                    raw_point_count: 4,
+                    simplified_point_count: 4,
+                    max_error_mm: 0,
+                    area_mm2: 15000,
+                    perimeter_mm: 520,
+                    bbox_mm: {
+                      min_x_mm: 45,
+                      min_y_mm: 35,
+                      max_x_mm: 195,
+                      max_y_mm: 155,
+                      width_mm: 150,
+                      height_mm: 120,
+                    },
+                    obb_mm: { length_mm: 150, width_mm: 120, angle_deg: 0, corners_mm: [] },
+                    polyline_mm: [
+                      [85.5, 35],
+                      [154.5, 35],
+                      [195, 155],
+                      [45, 155],
+                    ],
+                    control_points_mm: [],
+                    bezier_segments_mm: [],
+                  },
+                },
+                manual_control_points_mm: null,
+                edit_nodes_mode: false,
               },
+              profile_result: null,
+              profile_error: null,
+              use_profile_for_layers: true,
             })
           : null,
         show_base_contour: true,
@@ -1489,6 +1632,124 @@ async function installTauriMock(
               items: [],
               summary: "检查通过（0 红 · 0 黄）。",
             };
+          case "pick_stl_save_path": {
+            const defName = String(
+              (args.defaultFilename as string) || "DEMO-PS-V1-VASE_近似模型-三视图生成-非测量级.stl"
+            );
+            return `/tmp/${defName}`;
+          }
+          case "generate_visual_hull_3d": {
+            // Minimal valid tapered bottle frustum mesh (base 150mm, top 69mm, height 120mm)
+            const verts = new Float32Array([
+              -75, -75, 0, 75, -75, 0, 75, 75, 0, -75, 75, 0,
+              -34.5, -34.5, 120, 34.5, -34.5, 120, 34.5, 34.5, 120, -34.5, 34.5, 120,
+            ]);
+            const idxs = new Uint32Array([
+              0, 2, 1, 0, 3, 2,
+              4, 5, 6, 4, 6, 7,
+              0, 1, 5, 0, 5, 4,
+              1, 2, 6, 1, 6, 5,
+              2, 3, 7, 2, 7, 6,
+              3, 0, 4, 3, 4, 7,
+            ]);
+            const toB64 = (arr: ArrayBufferView) => {
+              const bytes = new Uint8Array(arr.buffer);
+              let s = "";
+              for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+              return window.btoa(s);
+            };
+            const mkBox = (half: number): [number, number][] => [
+              [-half, -half],
+              [half, -half],
+              [half, half],
+              [-half, half],
+            ];
+            return {
+              unit: "mm",
+              is_approximate: true,
+              measurement_grade: false,
+              cutting_reference_allowed: false,
+              disclaimer: "近似三维预览（三视图视觉外壳体素雕刻），非测量级，不作为切割依据。",
+              requested_voxel_size_mm: 2.0,
+              voxel_size_mm: 2.0,
+              grid_dims: [79, 79, 64],
+              occupied_voxel_count: 150000,
+              approx_volume_mm3: 1200000,
+              approx_volume_cm3: 1200.0,
+              origin_top_mm: { cx_mm: 120, cy_mm: 95 },
+              mesh: {
+                vertex_count: 8,
+                triangle_count: 12,
+                vertices_f32_b64: toB64(verts),
+                indices_u32_b64: toB64(idxs),
+              },
+              model_bbox_mm: {
+                min_x_mm: -75,
+                max_x_mm: 75,
+                min_y_mm: -75,
+                max_y_mm: 75,
+                min_z_mm: 0,
+                max_z_mm: 120,
+                length_x_mm: 150.3,
+                width_y_mm: 150.3,
+                height_z_mm: 120.0,
+              },
+              measured_views_mm: {
+                top_width_x_mm: 150,
+                top_depth_y_mm: 150,
+                front_width_x_mm: 150,
+                front_height_z_mm: 120,
+                side_width_y_mm: 150,
+                side_height_z_mm: 120,
+                reference_x_mm: 150,
+                reference_y_mm: 150,
+                reference_z_mm: 120,
+              },
+              bbox_deviation_mm: {
+                dx_mm: 0.3,
+                dy_mm: 0.3,
+                dz_mm: 0.0,
+                abs_dx_mm: 0.3,
+                abs_dy_mm: 0.3,
+                abs_dz_mm: 0.0,
+                max_abs_deviation_mm: 0.3,
+                threshold_mm: 5.0,
+                within_threshold: true,
+                top_vs_front_x_diff_mm: 0,
+                top_vs_side_y_diff_mm: 0,
+                front_vs_side_z_diff_mm: 0,
+              },
+              layer_validation: {
+                threshold_mm: 5.0,
+                layer_count: 4,
+                warning_count: 0,
+                layers: [
+                  { layer_index: 1, layer_code: "L1", z_start_mm: 0, z_end_mm: 30, offset_mm: 5, has_hull_section: true, hull_width_mm: 150, hull_depth_mm: 150, expected_design_width_mm: 160, expected_design_depth_mm: 160, design_width_mm: 160, design_depth_mm: 160, width_diff_mm: 0, depth_diff_mm: 0, max_deviation_mm: 0.4, mean_deviation_mm: 0.2, exceeds_threshold: false, warning_message: null, hull_section_centered_mm: mkBox(75), hull_section_offset_centered_mm: mkBox(80), design_centered_mm: mkBox(80) },
+                  { layer_index: 2, layer_code: "L2", z_start_mm: 30, z_end_mm: 60, offset_mm: 5, has_hull_section: true, hull_width_mm: 140, hull_depth_mm: 140, expected_design_width_mm: 150, expected_design_depth_mm: 150, design_width_mm: 149.5, design_depth_mm: 149.5, width_diff_mm: -0.5, depth_diff_mm: -0.5, max_deviation_mm: 1.4, mean_deviation_mm: 0.8, exceeds_threshold: false, warning_message: null, hull_section_centered_mm: mkBox(70), hull_section_offset_centered_mm: mkBox(75), design_centered_mm: mkBox(74.8) },
+                  { layer_index: 3, layer_code: "L3", z_start_mm: 60, z_end_mm: 90, offset_mm: 5, has_hull_section: true, hull_width_mm: 124, hull_depth_mm: 124, expected_design_width_mm: 134, expected_design_depth_mm: 134, design_width_mm: 134.5, design_depth_mm: 134.5, width_diff_mm: 0.5, depth_diff_mm: 0.5, max_deviation_mm: 1.8, mean_deviation_mm: 1.0, exceeds_threshold: false, warning_message: null, hull_section_centered_mm: mkBox(62), hull_section_offset_centered_mm: mkBox(67), design_centered_mm: mkBox(67.2) },
+                  { layer_index: 4, layer_code: "L4", z_start_mm: 90, z_end_mm: 120, offset_mm: 5, has_hull_section: true, hull_width_mm: 96, hull_depth_mm: 96, expected_design_width_mm: 106, expected_design_depth_mm: 106, design_width_mm: 106.2, design_depth_mm: 106.2, width_diff_mm: 0.2, depth_diff_mm: 0.2, max_deviation_mm: 2.5, mean_deviation_mm: 1.2, exceeds_threshold: false, warning_message: null, hull_section_centered_mm: mkBox(48), hull_section_offset_centered_mm: mkBox(53), design_centered_mm: mkBox(53.1) },
+                ],
+              },
+              warnings: [],
+            };
+          }
+          case "export_visual_hull_stl": {
+            const payload = (args.payload as Record<string, unknown>) || {};
+            const outPath = String(payload.output_path || "/tmp/DEMO-PS-V1-VASE_近似模型-三视图生成-非测量级.stl");
+            const filename = outPath.split("/").pop() || "DEMO-PS-V1-VASE_近似模型-三视图生成-非测量级.stl";
+            return {
+              output_path: outPath,
+              filename,
+              triangle_count: 12,
+              vertex_count: 8,
+              file_size_bytes: 684,
+              unit: "mm",
+              is_approximate: true,
+              measurement_grade: false,
+              disclaimer: "近似三维预览，非测量级，不作为切割依据。",
+              bbox_mm: { length_x_mm: 150.3, width_y_mm: 150.3, height_z_mm: 120.0 },
+            };
+          }
           case "pick_job_sheet_pdf_path":
             return "/tmp/packstudio-e2e-jobsheet.pdf";
           case "generate_job_sheet_pdf":
@@ -1734,6 +1995,69 @@ test("Crate loading 3D view falls back cleanly to 2D with Chinese notice when We
   await expect(page.getByTestId("webgl-fallback-notice")).toBeVisible();
   await expect(page.getByTestId("webgl-fallback-notice")).toContainText("已自动回退至分层俯视图");
   await expect(page.locator("svg.floor-svg")).toBeVisible();
+
+  expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
+  expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);
+});
+
+test("Three-view approximate 3D visual hull preview: missing-view prompt, bottle generation, layer validation & STL export", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(`${err.name}: ${err.message}`);
+  });
+
+  await installTauriMock(page);
+  await page.goto("/");
+
+  // Import demo dataset
+  await page.getByRole("tab", { name: "设置与关于", exact: true }).click();
+  await page.getByRole("button", { name: "导入演示数据（保留现有任务）" }).click();
+  await expect(page.locator("main")).toContainText("已导入完整流程演示数据");
+
+  // 1) Missing side/front view case (DEMO-PS-V1-FLAT): must explicitly prompt missing views
+  await page.getByRole("tab", { name: "任务", exact: true }).click();
+  await page
+    .locator("tr", { hasText: "DEMO-PS-V1-FLAT" })
+    .getByRole("button", { name: "打开设计" })
+    .click();
+  await page.getByTestId("tab-visual-hull-3d").click();
+  await expect(page.getByTestId("vh-disclaimer-banner")).toContainText("非测量级");
+  await expect(page.getByTestId("vh-disclaimer-banner")).toContainText("严禁作为切割依据");
+  await expect(page.getByTestId("vh-missing-view-alert")).toContainText("侧面图");
+  await expect(page.getByTestId("vh-missing-view-alert")).toContainText("正面图");
+  await expect(page.getByTestId("vh-generate-btn")).toBeDisabled();
+
+  // 2) Complete 3-view vase (DEMO-PS-V1-VASE): generate, inspect bbox deviation <= 5mm, isolate layer & export STL
+  await page.getByRole("tab", { name: "任务", exact: true }).click();
+  await page
+    .locator("tr", { hasText: "DEMO-PS-V1-VASE" })
+    .getByRole("button", { name: "打开设计" })
+    .click();
+  await page.getByTestId("tab-visual-hull-3d").click();
+  await expect(page.getByTestId("vh-missing-view-alert")).toHaveCount(0);
+  await expect(page.getByTestId("vh-generate-btn")).toBeEnabled();
+
+  await page.getByTestId("vh-generate-btn").click();
+  await expect(page.getByTestId("vh-bbox-status-badge")).toContainText("偏差 ≤ 5 mm");
+  await expect(page.getByTestId("vh-layer-validation-badge")).toContainText("全部层 ≤ 5 mm");
+  await expect(page.getByTestId("vh-layer-overlay-svg")).toBeVisible();
+
+  // Layer isolation toggle works cleanly
+  await page.getByTestId("vh-isolate-layer-2").click();
+  await page.getByTestId("vh-isolate-all").click();
+
+  // Export approximate STL with mandatory filename tag
+  await page.getByTestId("vh-export-stl-btn").click();
+  await expect(page.getByTestId("vh-stl-export-receipt")).toContainText(
+    "近似模型-三视图生成-非测量级.stl"
+  );
 
   expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
   expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);

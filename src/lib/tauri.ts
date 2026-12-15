@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface SidecarVersionInfo {
   service: string;
@@ -338,6 +339,7 @@ export interface MaterialInput {
 export type LayerScaleSource = "auto_profile" | "manual" | "default";
 export type SupportBlockShape = "rect" | "circle" | "polygon";
 export type ThreeViewKind = "top" | "front" | "side";
+export type CaptureViewTab = "top" | "front" | "side" | "preview3d";
 export type SideViewKind = "front" | "side";
 export type SideCalibrationReference = "vertical_board" | "steel_ruler";
 
@@ -420,6 +422,127 @@ export interface StoredThreeViewData {
   profile_result: HeightProfileResult | null;
   profile_error: string | null;
   use_profile_for_layers: boolean;
+}
+
+export interface VisualHullProgressEvent {
+  percent: number;
+  stage: string;
+}
+
+export interface VisualHullMeshPayload {
+  vertex_count: number;
+  triangle_count: number;
+  vertices_f32_b64: string;
+  indices_u32_b64: string;
+}
+
+export interface VisualHullModelBboxMm {
+  min_x_mm: number;
+  max_x_mm: number;
+  min_y_mm: number;
+  max_y_mm: number;
+  min_z_mm: number;
+  max_z_mm: number;
+  length_x_mm: number;
+  width_y_mm: number;
+  height_z_mm: number;
+}
+
+export interface VisualHullMeasuredViewsMm {
+  top_width_x_mm: number;
+  top_depth_y_mm: number;
+  front_width_x_mm: number;
+  front_height_z_mm: number;
+  side_width_y_mm: number;
+  side_height_z_mm: number;
+  reference_x_mm: number;
+  reference_y_mm: number;
+  reference_z_mm: number;
+}
+
+export interface VisualHullBboxDeviationMm {
+  dx_mm: number;
+  dy_mm: number;
+  dz_mm: number;
+  abs_dx_mm: number;
+  abs_dy_mm: number;
+  abs_dz_mm: number;
+  max_abs_deviation_mm: number;
+  threshold_mm: number;
+  within_threshold: boolean;
+  top_vs_front_x_diff_mm: number;
+  top_vs_side_y_diff_mm: number;
+  front_vs_side_z_diff_mm: number;
+}
+
+export interface VisualHullLayerValidationItem {
+  layer_index: number;
+  layer_code: string;
+  z_start_mm: number;
+  z_end_mm: number;
+  offset_mm: number;
+  has_hull_section: boolean;
+  hull_width_mm: number;
+  hull_depth_mm: number;
+  expected_design_width_mm: number;
+  expected_design_depth_mm: number;
+  design_width_mm: number;
+  design_depth_mm: number;
+  width_diff_mm: number | null;
+  depth_diff_mm: number | null;
+  max_deviation_mm: number | null;
+  mean_deviation_mm: number | null;
+  exceeds_threshold: boolean;
+  warning_message: string | null;
+  hull_section_centered_mm: [number, number][];
+  hull_section_offset_centered_mm: [number, number][];
+  design_centered_mm: [number, number][];
+}
+
+export interface VisualHull3DResult {
+  unit: "mm";
+  is_approximate: boolean;
+  measurement_grade: boolean;
+  cutting_reference_allowed: boolean;
+  disclaimer: string;
+  requested_voxel_size_mm: number;
+  voxel_size_mm: number;
+  grid_dims: [number, number, number];
+  occupied_voxel_count: number;
+  approx_volume_mm3: number;
+  approx_volume_cm3: number;
+  origin_top_mm: {
+    cx_mm: number;
+    cy_mm: number;
+  };
+  mesh: VisualHullMeshPayload;
+  model_bbox_mm: VisualHullModelBboxMm;
+  measured_views_mm: VisualHullMeasuredViewsMm;
+  bbox_deviation_mm: VisualHullBboxDeviationMm;
+  layer_validation: {
+    threshold_mm: number;
+    layer_count: number;
+    warning_count: number;
+    layers: VisualHullLayerValidationItem[];
+  };
+  warnings: string[];
+}
+
+export interface VisualHullStlExportResult {
+  output_path: string;
+  filename: string;
+  triangle_count: number;
+  vertex_count: number;
+  file_size_bytes: number;
+  unit: "mm";
+  is_approximate: boolean;
+  measurement_grade: boolean;
+  disclaimer: string;
+  bbox_mm: {
+    length_x_mm: number;
+    width_y_mm: number;
+    height_z_mm: number;
+  };
 }
 
 export interface LayerOverrideInput {
@@ -991,6 +1114,86 @@ export async function extractHeightProfile(params: {
     frontPolylineMm: params.frontPolylineMm ?? null,
     sidePolylineMm: params.sidePolylineMm ?? null,
     topBboxMm: params.topBboxMm ?? null,
+  });
+}
+
+export async function listenVisualHullProgress(
+  handler: (progress: VisualHullProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (
+    typeof window === "undefined" ||
+    !(window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown })
+      .__TAURI_EVENT_PLUGIN_INTERNALS__
+  ) {
+    return () => {};
+  }
+  try {
+    const rawUnlisten = await listen<VisualHullProgressEvent>("visual-hull-progress", (event) => {
+      if (event.payload && typeof event.payload.percent === "number") {
+        handler(event.payload);
+      }
+    });
+    return () => {
+      try {
+        rawUnlisten();
+      } catch {
+        // ignore cleanup errors outside Tauri runtime
+      }
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export async function generateVisualHull3D(params: {
+  topPolylineMm: [number, number][] | null;
+  frontPolylineMm: [number, number][] | null;
+  sidePolylineMm: [number, number][] | null;
+  voxelSizeMm: number;
+  topPxPerMm: number | null;
+  frontPxPerMm: number | null;
+  sidePxPerMm: number | null;
+  topCalibrated: boolean;
+  frontCalibrated: boolean;
+  sideCalibrated: boolean;
+  layerPlan: LayerPlanResult | null;
+}): Promise<VisualHull3DResult> {
+  return invoke<VisualHull3DResult>("generate_visual_hull_3d", {
+    payload: {
+      top_polyline_mm: params.topPolylineMm,
+      front_polyline_mm: params.frontPolylineMm,
+      side_polyline_mm: params.sidePolylineMm,
+      voxel_size_mm: params.voxelSizeMm,
+      top_px_per_mm: params.topPxPerMm,
+      front_px_per_mm: params.frontPxPerMm,
+      side_px_per_mm: params.sidePxPerMm,
+      top_calibrated: params.topCalibrated,
+      front_calibrated: params.frontCalibrated,
+      side_calibrated: params.sideCalibrated,
+      layer_plan: params.layerPlan,
+    },
+  });
+}
+
+export async function pickStlSavePath(defaultFilename: string): Promise<string | null> {
+  return invoke<string | null>("pick_stl_save_path", { defaultFilename });
+}
+
+export async function exportVisualHullStl(params: {
+  outputPath: string;
+  verticesF32B64: string;
+  indicesU32B64: string;
+  projectName?: string;
+  taskCode?: string;
+}): Promise<VisualHullStlExportResult> {
+  return invoke<VisualHullStlExportResult>("export_visual_hull_stl", {
+    payload: {
+      output_path: params.outputPath,
+      vertices_f32_b64: params.verticesF32B64,
+      indices_u32_b64: params.indicesU32B64,
+      project_name: params.projectName ?? "",
+      task_code: params.taskCode ?? "",
+    },
   });
 }
 
