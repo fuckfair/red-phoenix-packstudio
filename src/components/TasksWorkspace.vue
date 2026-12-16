@@ -1989,7 +1989,7 @@ onBeforeUnmount(() => {
                 </div>
               </td>
               <td>
-                <div class="artifact-name">{{ task.artifact_name }}</div>
+                <div class="artifact-name" :title="task.artifact_name">{{ task.artifact_name }}</div>
                 <div class="sub-text">{{ task.artifact_type || "未填类型" }}</div>
               </td>
               <td>
@@ -3819,23 +3819,24 @@ onBeforeUnmount(() => {
 
 .data-table {
   width: 100%;
-  min-width: 1120px;
+  min-width: 1342px;
   table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--text-base);
 }
 
-.data-table th:nth-child(1) { width: 34px; }
-.data-table th:nth-child(2) { width: 176px; }
-.data-table th:nth-child(3) { width: auto; }
-.data-table th:nth-child(4) { width: 124px; }
-.data-table th:nth-child(5) { width: 124px; }
-.data-table th:nth-child(6) { width: 118px; }
-.data-table th:nth-child(7) { width: 80px; }
-.data-table th:nth-child(8) { width: 108px; }
-.data-table th:nth-child(9) { width: 150px; }
-.data-table th:nth-child(10) { width: 72px; }
-.data-table th:nth-child(11) { width: 76px; }
+/* 固定列宽只防止宽屏拉伸，min-width 不小于各列宽度之和，窄屏改为横向滚动而非挤压内容 */
+.data-table th:nth-child(1) { width: 32px; }
+.data-table th:nth-child(2) { width: 136px; }
+.data-table th:nth-child(3) { width: 220px; }
+.data-table th:nth-child(4) { width: 140px; }
+.data-table th:nth-child(5) { width: 132px; }
+.data-table th:nth-child(6) { width: 136px; }
+.data-table th:nth-child(7) { width: 76px; }
+.data-table th:nth-child(8) { width: 138px; }
+.data-table th:nth-child(9) { width: 164px; }
+.data-table th:nth-child(10) { width: 80px; }
+.data-table th:nth-child(11) { width: 88px; }
 .data-table td { overflow-wrap: break-word; word-break: normal; }
 
 .data-table th {
@@ -3872,16 +3873,20 @@ onBeforeUnmount(() => {
 }
 
 .code-line {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .mono-code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-weight: 600;
   font-size: 12.5px;
+}
+
+.code-line .version-chip,
+.code-line .lock-chip {
+  margin-left: 4px;
+  vertical-align: middle;
 }
 
 .mono-dim {
@@ -3907,11 +3912,19 @@ onBeforeUnmount(() => {
 .artifact-name {
   font-weight: 600;
   color: var(--text-primary);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .sub-text {
   font-size: 11.5px;
   color: var(--text-secondary);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .level-pill,

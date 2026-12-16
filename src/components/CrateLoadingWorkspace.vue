@@ -1566,7 +1566,7 @@ onMounted(() => {
                 <small>坐标系：箱底左前角为原点 (0, 0, 0) mm，X 为内长、Y 为内宽、Z 为高度</small>
               </div>
               <div class="table-wrap">
-                <table class="data-table">
+                <table class="data-table placements-table">
                   <thead>
                     <tr>
                       <th>层</th>
@@ -1624,7 +1624,7 @@ onMounted(() => {
                 <span>总剩余间隙体积：<strong>{{ activeCratePlan.filler_materials.total_void_volume_l.toFixed(1) }} L</strong>（{{ activeCratePlan.filler_materials.total_void_volume_m3.toFixed(3) }} m³）</span>
               </div>
               <div class="table-wrap">
-                <table class="data-table">
+                <table class="data-table filler-table">
                   <thead>
                     <tr>
                       <th>填充材料项目</th>
@@ -2612,14 +2612,32 @@ onMounted(() => {
 
 .data-table {
   width: 100%;
+  min-width: 1060px;
   table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--text-base);
 }
 
+/* 固定列宽只防止宽屏拉伸，min-width 等于各列宽度之和，窄屏横向滚动不挤压内容 */
+.data-table.placements-table { min-width: 1060px; }
+.data-table.placements-table th:nth-child(1) { width: 64px; }
+.data-table.placements-table th:nth-child(2) { width: 220px; }
+.data-table.placements-table th:nth-child(3) { width: 160px; }
+.data-table.placements-table th:nth-child(4) { width: 176px; }
+.data-table.placements-table th:nth-child(5) { width: 112px; }
+.data-table.placements-table th:nth-child(6) { width: 104px; }
+.data-table.placements-table th:nth-child(7) { width: 220px; }
+.data-table.filler-table { min-width: 828px; }
+.data-table.filler-table th:nth-child(1) { width: 220px; }
+.data-table.filler-table th:nth-child(2) { width: 120px; }
+.data-table.filler-table th:nth-child(3) { width: 114px; }
+.data-table.filler-table th:nth-child(4) { width: 114px; }
+.data-table.filler-table th:nth-child(5) { width: 260px; }
+
 .data-table th,
 .data-table td {
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .data-table th,
@@ -2628,6 +2646,12 @@ onMounted(() => {
   border-bottom: 1px solid var(--border);
   text-align: left;
   white-space: nowrap;
+}
+
+.data-table.placements-table td:nth-child(2),
+.data-table.placements-table td:nth-child(7),
+.data-table.filler-table td:first-child {
+  white-space: normal;
 }
 
 .data-table th {

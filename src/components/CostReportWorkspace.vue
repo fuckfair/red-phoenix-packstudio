@@ -259,7 +259,7 @@ onMounted(() => {
         </div>
 
         <div v-else class="table-wrap">
-          <table class="report-table">
+          <table class="report-table materials-report">
             <thead>
               <tr>
                 <th>材料名称 / 牌号</th>
@@ -268,7 +268,7 @@ onMounted(() => {
                 <th class="num">耗材面积 (㎡)</th>
                 <th class="num">耗材面积 (mm²)</th>
                 <th class="num">材料成本 (元)</th>
-                <th style="width: 170px;">成本占比</th>
+                <th>成本占比</th>
               </tr>
             </thead>
             <tbody>
@@ -331,7 +331,7 @@ onMounted(() => {
         </div>
 
         <div v-else class="table-wrap">
-          <table class="report-table">
+          <table class="report-table tasks-report">
             <thead>
               <tr>
                 <th>任务编号 / 版本</th>
@@ -653,7 +653,27 @@ onMounted(() => {
   font-size: var(--text-base);
 }
 
-.report-table td { overflow-wrap: anywhere; }
+/* 固定列宽只防止宽屏拉伸，min-width 等于各列宽度之和，窄屏横向滚动不挤压内容 */
+.report-table.materials-report { min-width: 1010px; }
+.report-table.materials-report th:nth-child(1) { width: 220px; }
+.report-table.materials-report th:nth-child(2) { width: 120px; }
+.report-table.materials-report th:nth-child(3) { width: 88px; }
+.report-table.materials-report th:nth-child(4) { width: 132px; }
+.report-table.materials-report th:nth-child(5) { width: 140px; }
+.report-table.materials-report th:nth-child(6) { width: 140px; }
+.report-table.materials-report th:nth-child(7) { width: 170px; }
+.report-table.tasks-report { min-width: 1438px; }
+.report-table.tasks-report th:nth-child(1) { width: 210px; }
+.report-table.tasks-report th:nth-child(2) { width: 170px; }
+.report-table.tasks-report th:nth-child(3) { width: 88px; }
+.report-table.tasks-report th:nth-child(4) { width: 150px; }
+.report-table.tasks-report th:nth-child(5) { width: 118px; }
+.report-table.tasks-report th:nth-child(6) { width: 126px; }
+.report-table.tasks-report th:nth-child(7) { width: 108px; }
+.report-table.tasks-report th:nth-child(8) { width: 118px; }
+.report-table.tasks-report th:nth-child(9) { width: 190px; }
+.report-table.tasks-report th:nth-child(10) { width: 160px; }
+.report-table td { overflow-wrap: break-word; word-break: normal; }
 
 .report-table th,
 .report-table td {
@@ -667,6 +687,7 @@ onMounted(() => {
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .report-table tbody tr {
