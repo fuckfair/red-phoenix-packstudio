@@ -775,7 +775,7 @@ onMounted(() => {
 
 .mat-table {
   width: 100%;
-  min-width: 980px;
+  min-width: 1194px;
   table-layout: fixed;
   border-collapse: collapse;
   background: var(--bg-surface);
@@ -785,16 +785,17 @@ onMounted(() => {
   font-size: var(--text-base);
 }
 
-.mat-table th:nth-child(1) { width: auto; }
-.mat-table th:nth-child(2) { width: 78px; }
-.mat-table th:nth-child(3) { width: 170px; }
-.mat-table th:nth-child(4) { width: 100px; }
-.mat-table th:nth-child(5) { width: 100px; }
-.mat-table th:nth-child(6) { width: 150px; }
-.mat-table th:nth-child(7) { width: 58px; }
-.mat-table th:nth-child(8) { width: 180px; }
-.mat-table th:nth-child(9) { width: 78px; }
-.mat-table td { overflow-wrap: anywhere; }
+/* 固定列宽只防止宽屏拉伸，min-width 等于各列宽度之和，窄屏横向滚动不挤压内容 */
+.mat-table th:nth-child(1) { width: 220px; }
+.mat-table th:nth-child(2) { width: 88px; }
+.mat-table th:nth-child(3) { width: 176px; }
+.mat-table th:nth-child(4) { width: 104px; }
+.mat-table th:nth-child(5) { width: 104px; }
+.mat-table th:nth-child(6) { width: 160px; }
+.mat-table th:nth-child(7) { width: 64px; }
+.mat-table th:nth-child(8) { width: 190px; }
+.mat-table th:nth-child(9) { width: 88px; }
+.mat-table td { overflow-wrap: break-word; word-break: normal; }
 
 .mat-table th {
   text-align: left;

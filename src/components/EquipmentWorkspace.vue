@@ -752,7 +752,7 @@ onMounted(() => {
 
 .eq-table {
   width: 100%;
-  min-width: 860px;
+  min-width: 1012px;
   table-layout: fixed;
   border-collapse: collapse;
   background: var(--bg-surface);
@@ -762,14 +762,15 @@ onMounted(() => {
   font-size: var(--text-base);
 }
 
-.eq-table th:nth-child(1) { width: auto; }
-.eq-table th:nth-child(2) { width: 104px; }
-.eq-table th:nth-child(3) { width: 140px; }
-.eq-table th:nth-child(4) { width: 104px; }
-.eq-table th:nth-child(5) { width: 100px; }
-.eq-table th:nth-child(6) { width: 138px; }
-.eq-table th:nth-child(7) { width: 88px; }
-.eq-table td { overflow-wrap: anywhere; }
+/* 固定列宽只防止宽屏拉伸，min-width 等于各列宽度之和，窄屏横向滚动不挤压内容 */
+.eq-table th:nth-child(1) { width: 220px; }
+.eq-table th:nth-child(2) { width: 112px; }
+.eq-table th:nth-child(3) { width: 148px; }
+.eq-table th:nth-child(4) { width: 112px; }
+.eq-table th:nth-child(5) { width: 112px; }
+.eq-table th:nth-child(6) { width: 196px; }
+.eq-table th:nth-child(7) { width: 112px; }
+.eq-table td { overflow-wrap: break-word; word-break: normal; }
 
 .eq-table th {
   text-align: left;
