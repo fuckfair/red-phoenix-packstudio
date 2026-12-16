@@ -1239,7 +1239,7 @@ mod tests {
             .get_version()
             .expect("sidecar should respond with version");
         assert_eq!(info.service, "packstudio-geometry-sidecar");
-        assert_eq!(info.version, "1.0.0");
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(info.protocol_version, 1);
         assert_eq!(info.unit, "mm");
         assert!(info.pid > 0);
