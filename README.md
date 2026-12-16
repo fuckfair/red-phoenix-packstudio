@@ -302,3 +302,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 # 4. Python 几何/排版/作业单/外协包/.rppack 侧车单元测试（CI Job: Python Sidecar Unittest）
 (cd sidecar && .venv/bin/python -m unittest discover -s tests -v)
 ```
+
+## 开源协议
+
+本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE) 开源发布。详见根目录 [LICENSE](./LICENSE) 文件。
