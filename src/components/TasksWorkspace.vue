@@ -3702,7 +3702,13 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+.column-header > div:first-child {
+  flex: 1 1 260px;
+  min-width: 0;
 }
 
 .column-title {
@@ -3720,8 +3726,8 @@ onBeforeUnmount(() => {
 .header-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  flex-shrink: 0;
 }
 
 .filter-bar {

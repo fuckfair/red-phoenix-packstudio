@@ -303,6 +303,6 @@ cargo test --manifest-path src-tauri/Cargo.toml
 (cd sidecar && .venv/bin/python -m unittest discover -s tests -v)
 ```
 
-## 开源协议
+## 许可协议
 
-本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE) 开源发布。详见根目录 [LICENSE](./LICENSE) 文件。
+本项目采用 [PolyForm Noncommercial License 1.0.0](./LICENSE) 协议发布：**仅限非商业用途使用，禁止任何形式的商业使用；如需用于商业用途，请另行联系作者获取商业授权。** 完整条款详见根目录 [LICENSE](./LICENSE) 文件。
