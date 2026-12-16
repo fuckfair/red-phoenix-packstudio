@@ -5,6 +5,7 @@ import ResizableRightPane from "./ResizableRightPane.vue";
 import RulesAssistPanel from "./RulesAssistPanel.vue";
 import RulesCheckDialog from "./RulesCheckDialog.vue";
 import SideViewEditor from "./SideViewEditor.vue";
+import VisualHull3DPreview from "./VisualHull3DPreview.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   autoCalibrateCapturePhoto,
@@ -50,6 +51,7 @@ import {
   type CalibrationPreset,
   type CalibrationPresetInput,
   type CaptureProject,
+  type CaptureViewTab,
   type ContourExtractionResult,
   type DxfExportResult,
   type EquipmentOutputFormat,
@@ -87,7 +89,6 @@ import {
   type SupportBlockMm,
   type SupportBlockShape,
   type TaskStatus,
-  type ThreeViewKind,
 } from "../lib/tauri";
 
 const PREVIEW_MAX_DIM_PX = 1200;
@@ -287,7 +288,7 @@ const copiedExportPath = ref<boolean>(false);
 let copiedPathTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Three-view orthophoto state (top view is primary; front/side provide height-width profiles in mm)
-const activeView = ref<ThreeViewKind>("top");
+const activeView = ref<CaptureViewTab>("top");
 const frontPhotoFilename = ref<string | null>(null);
 const frontPhotoWidthPx = ref<number>(0);
 const frontPhotoHeightPx = ref<number>(0);
@@ -789,6 +790,33 @@ const sideViewStatusText = computed<string>(() => {
   if (sideViewState.value.px_per_mm) return "已标定";
   if (sidePhotoFilename.value) return "待标定";
   return "未导入";
+});
+
+const missingThreeViewsFor3D = computed<string[]>(() => {
+  const missing: string[] = [];
+  if (!contourResult.value?.base_contour.polyline_mm.length || !(pxPerMm.value && pxPerMm.value > 0)) {
+    missing.push("俯视图");
+  }
+  if (
+    !frontViewState.value.contour_result?.base_contour.polyline_mm.length ||
+    !(frontViewState.value.px_per_mm && frontViewState.value.px_per_mm > 0)
+  ) {
+    missing.push("正面图");
+  }
+  if (
+    !sideViewState.value.contour_result?.base_contour.polyline_mm.length ||
+    !(sideViewState.value.px_per_mm && sideViewState.value.px_per_mm > 0)
+  ) {
+    missing.push("侧面图");
+  }
+  return missing;
+});
+
+const threeView3DReady = computed<boolean>(() => missingThreeViewsFor3D.value.length === 0);
+
+const visualHullTabStatusText = computed<string>(() => {
+  if (threeView3DReady.value) return "三视图齐全";
+  return `缺${missingThreeViewsFor3D.value.join("/")}`;
 });
 
 const activeLayerSupportBlocks = computed<SupportBlockMm[]>(() => {
@@ -4227,6 +4255,20 @@ onBeforeUnmount(() => {
             {{ sideViewStatusText }}
           </span>
         </button>
+        <button
+          type="button"
+          role="tab"
+          class="tv-tab"
+          :class="{ active: activeView === 'preview3d' }"
+          :aria-selected="activeView === 'preview3d'"
+          data-testid="tab-visual-hull-3d"
+          @click="activeView = 'preview3d'"
+        >
+          <span>近似 3D 预览</span>
+          <span class="tv-tab-status" :class="{ ok: threeView3DReady }">
+            {{ visualHullTabStatusText }}
+          </span>
+        </button>
       </div>
 
       <div class="tv-boundary-pill" title="三视图取型是照片取型路线的上限；复杂曲面、深空腔、镂空或一级贵重文物请走三维扫描路线。">
@@ -4234,9 +4276,28 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Approximate 3D Visual Hull Preview -->
+    <VisualHull3DPreview
+      v-if="activeView === 'preview3d'"
+      :project-id="activeProjectId"
+      :project-name="projectName"
+      :task-code="boundTask?.task_code ?? ''"
+      :top-has-photo="hasPhoto"
+      :top-px-per-mm="pxPerMm"
+      :top-contour="contourResult"
+      :front-has-photo="Boolean(frontPhotoFilename && frontPhotoWidthPx > 0)"
+      :front-px-per-mm="frontViewState.px_per_mm"
+      :front-contour="frontViewState.contour_result"
+      :side-has-photo="Boolean(sidePhotoFilename && sidePhotoWidthPx > 0)"
+      :side-px-per-mm="sideViewState.px_per_mm"
+      :side-contour="sideViewState.contour_result"
+      :layer-plan="layerPlan"
+      @switch-view="(v) => (activeView = v)"
+    />
+
     <!-- Front / Side View Editor -->
     <SideViewEditor
-      v-if="activeView !== 'top'"
+      v-if="activeView === 'front' || activeView === 'side'"
       :project-id="activeProjectId"
       :view-kind="activeView"
       :photo-filename="activeView === 'front' ? frontPhotoFilename : sidePhotoFilename"
@@ -6037,6 +6098,14 @@ onBeforeUnmount(() => {
               @click="applyMeasuredHeightFromProfile"
             >
               同步测得高度
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              title="基于俯视/正面/侧面轮廓生成视觉外壳近似三维预览（非测量级）"
+              @click="activeView = 'preview3d'"
+            >
+              近似 3D 预览（{{ visualHullTabStatusText }}）
             </button>
           </div>
 

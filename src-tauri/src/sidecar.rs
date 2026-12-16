@@ -144,10 +144,32 @@ impl RunningSidecar {
     }
 
     fn call(&mut self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        self.call_internal(method, params, false, &mut |_, _| {})
+    }
+
+    fn call_with_progress<F>(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        mut on_progress: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(u32, &str),
+    {
+        self.call_internal(method, params, true, &mut on_progress)
+    }
+
+    fn call_internal(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        stream_progress: bool,
+        on_progress: &mut dyn FnMut(u32, &str),
+    ) -> Result<Value, String> {
         let req_id = self.next_id;
         self.next_id += 1;
 
-        let payload = match params {
+        let mut payload = match params {
             Some(p) => json!({
                 "id": req_id,
                 "method": method,
@@ -158,6 +180,11 @@ impl RunningSidecar {
                 "method": method,
             }),
         };
+        if stream_progress {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("stream_progress".to_string(), json!(true));
+            }
+        }
 
         let line = serde_json::to_string(&payload)
             .map_err(|err| format!("failed to serialize sidecar request: {err}"))?;
@@ -168,37 +195,63 @@ impl RunningSidecar {
             .and_then(|_| self.stdin.flush())
             .map_err(|err| format!("failed to write to sidecar stdin: {err}"))?;
 
-        let mut response_line = String::new();
-        let bytes = self
-            .stdout
-            .read_line(&mut response_line)
-            .map_err(|err| format!("failed to read from sidecar stdout: {err}"))?;
+        loop {
+            let mut response_line = String::new();
+            let bytes = self
+                .stdout
+                .read_line(&mut response_line)
+                .map_err(|err| format!("failed to read from sidecar stdout: {err}"))?;
 
-        if bytes == 0 {
-            return Err("Python sidecar closed stdout unexpectedly".to_string());
+            if bytes == 0 {
+                return Err("Python sidecar closed stdout unexpectedly".to_string());
+            }
+
+            let trimmed = response_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let raw_val: Value = serde_json::from_str(trimmed)
+                .map_err(|err| format!("invalid JSON response from sidecar: {err}"))?;
+
+            if raw_val.get("type").and_then(|v| v.as_str()) == Some("progress") {
+                if raw_val.get("id").and_then(|v| v.as_u64()) == Some(req_id) {
+                    let pct = raw_val
+                        .get("percent")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .min(100) as u32;
+                    let stage = raw_val
+                        .get("stage")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    on_progress(pct, stage);
+                }
+                continue;
+            }
+
+            let response: SidecarResponse = serde_json::from_value(raw_val)
+                .map_err(|err| format!("invalid JSON response from sidecar: {err}"))?;
+
+            if response.id != Some(req_id) {
+                return Err(format!(
+                    "sidecar response id mismatch: expected {req_id}, got {:?}",
+                    response.id
+                ));
+            }
+
+            if !response.ok {
+                let err_msg = response
+                    .error
+                    .map(|e| format!("{}: {}", e.code, e.message))
+                    .unwrap_or_else(|| "unknown sidecar error".to_string());
+                return Err(err_msg);
+            }
+
+            return response
+                .result
+                .ok_or_else(|| "sidecar returned ok without result".to_string());
         }
-
-        let response: SidecarResponse = serde_json::from_str(response_line.trim())
-            .map_err(|err| format!("invalid JSON response from sidecar: {err}"))?;
-
-        if response.id != Some(req_id) {
-            return Err(format!(
-                "sidecar response id mismatch: expected {req_id}, got {:?}",
-                response.id
-            ));
-        }
-
-        if !response.ok {
-            let err_msg = response
-                .error
-                .map(|e| format!("{}: {}", e.code, e.message))
-                .unwrap_or_else(|| "unknown sidecar error".to_string());
-            return Err(err_msg);
-        }
-
-        response
-            .result
-            .ok_or_else(|| "sidecar returned ok without result".to_string())
     }
 
     fn shutdown(&mut self) {
@@ -288,6 +341,37 @@ impl SidecarManager {
             .ok_or_else(|| "sidecar process unavailable".to_string())?;
 
         proc.call(method, params)
+    }
+
+    pub fn call_with_progress<F>(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        on_progress: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(u32, &str),
+    {
+        let mut guard = self
+            .inner
+            .process
+            .lock()
+            .map_err(|_| "sidecar mutex poisoned".to_string())?;
+
+        let needs_spawn = match guard.as_mut() {
+            Some(proc) => !proc.is_alive(),
+            None => true,
+        };
+
+        if needs_spawn {
+            *guard = Some(RunningSidecar::spawn(&self.inner.launch_config)?);
+        }
+
+        let proc = guard
+            .as_mut()
+            .ok_or_else(|| "sidecar process unavailable".to_string())?;
+
+        proc.call_with_progress(method, params, on_progress)
     }
 
     pub fn get_version(&self) -> Result<SidecarVersionInfo, String> {
@@ -967,6 +1051,21 @@ impl SidecarManager {
         self.call("generate_loading_work_order_pdf", Some(payload))
     }
 
+    pub fn generate_visual_hull_3d<F>(
+        &self,
+        params: Value,
+        on_progress: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(u32, &str),
+    {
+        self.call_with_progress("generate_visual_hull_3d", Some(params), on_progress)
+    }
+
+    pub fn export_visual_hull_stl(&self, params: Value) -> Result<Value, String> {
+        self.call("export_visual_hull_stl", Some(params))
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {
@@ -1507,6 +1606,67 @@ mod tests {
         assert_eq!(label_res["page_count"].as_u64(), Some(1));
         assert_eq!(label_res["overflow_detected"].as_bool(), Some(false));
         let _ = std::fs::remove_file(&label_pdf_path);
+
+        // Verify three-view visual hull 3D generation with live progress stream + binary STL export
+        let mut progress_steps: Vec<(u32, String)> = Vec::new();
+        let top_circle: Vec<[f64; 2]> = (0..24)
+            .map(|i| {
+                let a = (std::f64::consts::TAU * i as f64) / 24.0;
+                [120.0 + 75.0 * a.cos(), 95.0 + 75.0 * a.sin()]
+            })
+            .collect();
+        let vase_elev = json!([
+            [85.5, 35.0],
+            [154.5, 35.0],
+            [162.0, 55.0],
+            [176.0, 78.0],
+            [188.0, 112.0],
+            [195.0, 155.0],
+            [45.0, 155.0],
+            [52.0, 112.0],
+            [64.0, 78.0],
+            [78.0, 55.0]
+        ]);
+        let hull_res = manager
+            .generate_visual_hull_3d(
+                json!({
+                    "top_polyline_mm": top_circle,
+                    "front_polyline_mm": vase_elev,
+                    "side_polyline_mm": vase_elev,
+                    "voxel_size_mm": 3.0,
+                    "top_px_per_mm": 2.0,
+                    "front_px_per_mm": 2.0,
+                    "side_px_per_mm": 2.0,
+                }),
+                |pct, stage| {
+                    progress_steps.push((pct, stage.to_string()));
+                },
+            )
+            .expect("generate_visual_hull_3d should succeed");
+        assert!(progress_steps.len() >= 3, "expected streamed progress updates");
+        assert_eq!(progress_steps.last().map(|x| x.0), Some(100));
+        assert_eq!(hull_res["bbox_deviation_mm"]["within_threshold"].as_bool(), Some(true));
+        let stl_path = std::env::temp_dir().join(format!(
+            "packstudio_test_hull_{}.stl",
+            std::process::id()
+        ));
+        let stl_res = manager
+            .export_visual_hull_stl(json!({
+                "output_path": stl_path.display().to_string(),
+                "vertices_f32_b64": hull_res["mesh"]["vertices_f32_b64"],
+                "indices_u32_b64": hull_res["mesh"]["indices_u32_b64"],
+                "task_code": "DEMO-PS-V1-VASE",
+            }))
+            .expect("export_visual_hull_stl should succeed");
+        let actual_stl_path = PathBuf::from(stl_res["output_path"].as_str().unwrap());
+        assert!(actual_stl_path.is_file(), "exported STL should exist");
+        assert!(
+            stl_res["filename"]
+                .as_str()
+                .unwrap()
+                .contains("近似模型-三视图生成-非测量级")
+        );
+        let _ = std::fs::remove_file(&actual_stl_path);
 
         manager.shutdown();
     }

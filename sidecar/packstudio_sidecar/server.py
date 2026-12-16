@@ -12,7 +12,7 @@ import json
 import os
 import platform
 import sys
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 
 from . import PROTOCOL_VERSION, SERVICE_NAME, __version__
 from .box_calc import calculate_box_dimensions
@@ -62,6 +62,11 @@ from .rules_engine import (
     plan_nesting_with_remnants,
 )
 from .project_package import export_rppack, unpack_rppack
+from .visual_hull import (
+    DEFAULT_VOXEL_SIZE_MM,
+    export_visual_hull_stl,
+    generate_visual_hull_3d,
+)
 
 
 def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
@@ -82,7 +87,10 @@ def _require_params(request: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
-def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+def handle_request(
+    request: dict[str, Any],
+    emit_progress: Callable[[int, str], None] | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Handle one JSON-RPC-like request object.
 
     Returns ``(response_dict, should_exit)``.
@@ -648,6 +656,45 @@ def handle_request(request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
+        if method == "generate_visual_hull_3d":
+            params = _require_params(request)
+            raw_top_px = params.get("top_px_per_mm")
+            raw_front_px = params.get("front_px_per_mm")
+            raw_side_px = params.get("side_px_per_mm")
+            result = generate_visual_hull_3d(
+                top_polyline_mm=params.get("top_polyline_mm"),
+                front_polyline_mm=params.get("front_polyline_mm"),
+                side_polyline_mm=params.get("side_polyline_mm"),
+                voxel_size_mm=float(params.get("voxel_size_mm", DEFAULT_VOXEL_SIZE_MM)),
+                top_px_per_mm=float(raw_top_px) if raw_top_px is not None else None,
+                front_px_per_mm=float(raw_front_px) if raw_front_px is not None else None,
+                side_px_per_mm=float(raw_side_px) if raw_side_px is not None else None,
+                top_calibrated=params.get("top_calibrated"),
+                front_calibrated=params.get("front_calibrated"),
+                side_calibrated=params.get("side_calibrated"),
+                top_closed=params.get("top_closed"),
+                front_closed=params.get("front_closed"),
+                side_closed=params.get("side_closed"),
+                layer_plan=params.get("layer_plan"),
+                progress_cb=emit_progress,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "export_visual_hull_stl":
+            params = _require_params(request)
+            result = export_visual_hull_stl(
+                output_path=str(params["output_path"]),
+                vertices_f32_b64=params.get("vertices_f32_b64"),
+                indices_u32_b64=params.get("indices_u32_b64"),
+                top_polyline_mm=params.get("top_polyline_mm"),
+                front_polyline_mm=params.get("front_polyline_mm"),
+                side_polyline_mm=params.get("side_polyline_mm"),
+                voxel_size_mm=float(params.get("voxel_size_mm", DEFAULT_VOXEL_SIZE_MM)),
+                project_name=str(params.get("project_name", "")),
+                task_code=str(params.get("task_code", "")),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
     except PermissionError as exc:
         target = getattr(exc, "filename", None)
         detail = f"（{target}）" if target else ""
@@ -707,7 +754,21 @@ def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> in
             response = _error_response(None, "INVALID_JSON", str(exc))
             should_exit = False
         else:
-            response, should_exit = handle_request(payload)
+            req_id = payload.get("id")
+            progress_cb: Callable[[int, str], None] | None = None
+            if payload.get("stream_progress"):
+                def _write_progress(percent: int, stage: str) -> None:
+                    msg = {
+                        "id": req_id,
+                        "type": "progress",
+                        "percent": int(percent),
+                        "stage": str(stage),
+                    }
+                    stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                    stdout.flush()
+
+                progress_cb = _write_progress
+            response, should_exit = handle_request(payload, emit_progress=progress_cb)
 
         stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
         stdout.flush()

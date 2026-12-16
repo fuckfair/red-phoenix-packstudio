@@ -42,7 +42,7 @@ use tasks_db::{
     PackagingTask, SaveTaskBoxDesignPayload, TaskDetail, TaskInput, TrialFittingInput,
     TrialFittingRecord,
 };
-use tauri::{Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Clone)]
@@ -473,6 +473,86 @@ async fn extract_height_profile(
         )
     })
     .await
+}
+
+#[tauri::command]
+async fn generate_visual_hull_3d(
+    app: tauri::AppHandle,
+    payload: Value,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        sidecar.generate_visual_hull_3d(payload, |percent, stage| {
+            let _ = app.emit(
+                "visual-hull-progress",
+                json!({
+                    "percent": percent,
+                    "stage": stage,
+                }),
+            );
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pick_stl_save_path(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    default_filename: String,
+) -> Result<Option<String>, String> {
+    const TAG: &str = "近似模型-三视图生成-非测量级";
+    let base_name = sanitize_default_filename_with_ext(
+        &default_filename,
+        "stl",
+        "packstudio_近似模型-三视图生成-非测量级.stl",
+    );
+    let safe_name = if base_name.contains(TAG) {
+        base_name
+    } else {
+        let stem = base_name
+            .strip_suffix(".stl")
+            .or_else(|| base_name.strip_suffix(".STL"))
+            .unwrap_or(&base_name);
+        format!("{stem}_{TAG}.stl")
+    };
+    let selected = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导出近似三维模型 STL（非测量级）")
+        .set_file_name(&safe_name)
+        .set_can_create_directories(true)
+        .add_filter("STL 三维模型（近似预览）", &["stl"])
+        .blocking_save_file();
+
+    match selected {
+        None => Ok(None),
+        Some(file_path) => {
+            let mut path = file_path
+                .into_path()
+                .map_err(|err| format!("所选保存路径不是有效的本地文件路径: {err}"))?;
+            let has_stl_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("stl"))
+                .unwrap_or(false);
+            if !has_stl_ext {
+                path.set_extension("stl");
+            }
+            Ok(Some(path.display().to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+async fn export_visual_hull_stl(
+    payload: Value,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || sidecar.export_visual_hull_stl(payload)).await
 }
 
 #[tauri::command]
@@ -4341,6 +4421,9 @@ pub fn run() {
             extract_capture_contour,
             extract_view_contour,
             extract_height_profile,
+            generate_visual_hull_3d,
+            pick_stl_save_path,
+            export_visual_hull_stl,
             refit_capture_manual_contour,
             pick_dxf_save_path,
             pick_dxf_export_directory,
