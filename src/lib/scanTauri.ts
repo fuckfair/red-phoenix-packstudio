@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { TaskDetail } from "./tauri";
+import type { LayerPlanResult, TaskDetail } from "./tauri";
 
 export const SCAN_DIM_DEVIATION_WARN_MM = 5.0;
 export const DEFAULT_SCANNER_MODEL = "POP 4";
@@ -216,6 +216,27 @@ export interface ApplyThreePointPoseResponse extends ScanModelWithPreviewRespons
   triangle_area_mm2: number;
   dims_backfilled: boolean;
   task_dims_mm: TaskDimsBackfillSummary | null;
+}
+
+export interface GenerateScanModelLayerPlanInput {
+  task_id: number;
+  model_id?: number | null;
+  material_id?: number | null;
+  sheet_thickness_mm: number;
+  default_offset_mm: number;
+  tolerance_mm?: number;
+}
+
+export interface GenerateScanModelLayerPlanResponse {
+  plan: LayerPlanResult;
+  material_id: number | null;
+  project: unknown;
+}
+
+export async function generateScanModelLayerPlan(
+  input: GenerateScanModelLayerPlanInput
+): Promise<GenerateScanModelLayerPlanResponse> {
+  return invoke<GenerateScanModelLayerPlanResponse>("generate_scan_model_layer_plan", { input });
 }
 
 export interface CreateTaskAndImportScanResponse {

@@ -4561,6 +4561,7 @@ pub fn run() {
             scan_commands::save_scan_model_pose,
             scan_commands::apply_scan_model_three_point_pose,
             scan_commands::reset_scan_model_pose,
+            scan_commands::generate_scan_model_layer_plan,
             scan_commands::set_active_task_scan_model,
             scan_commands::delete_task_scan_model,
             scan_commands::create_task_and_import_scan_model,

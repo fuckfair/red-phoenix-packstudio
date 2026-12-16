@@ -27,7 +27,7 @@ from .contour import (
 )
 
 MAX_LAYER_COUNT = 200
-VALID_SCALE_SOURCES = ("auto_profile", "manual", "default")
+VALID_SCALE_SOURCES = ("auto_profile", "manual", "default", "scan_slice")
 VALID_SUPPORT_SHAPES = ("rect", "circle", "polygon")
 
 

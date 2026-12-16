@@ -336,7 +336,7 @@ export interface MaterialInput {
   unit_price_cny_m2: number | null;
 }
 
-export type LayerScaleSource = "auto_profile" | "manual" | "default";
+export type LayerScaleSource = "auto_profile" | "manual" | "default" | "scan_slice";
 export type SupportBlockShape = "rect" | "circle" | "polygon";
 export type ThreeViewKind = "top" | "front" | "side";
 export type CaptureViewTab = "top" | "front" | "side" | "preview3d" | "scan";
@@ -573,6 +573,13 @@ export interface LayerSliceMm {
   polyline_mm: [number, number][];
   bezier_segments_mm: BezierSegmentMm[];
   support_blocks?: SupportBlockMm[];
+  /** Raw scan-model cross-section outline (before outward gap offset), mm. */
+  section_polyline_mm?: [number, number][] | null;
+  section_bbox_mm?: BoundingBoxMm | null;
+  section_bezier_segments_mm?: BezierSegmentMm[] | null;
+  slice_sample_count?: number;
+  is_multi_component?: boolean;
+  warning?: string | null;
 }
 
 export interface LayerPlanResult {
@@ -588,6 +595,26 @@ export interface LayerPlanResult {
   profile_mode?: "dual_view" | "front_only" | "side_only" | null;
   profile_fallback_reason?: string | null;
   layers: LayerSliceMm[];
+  /** Present when layers were sliced from a posed 3D scan mesh. */
+  slice_source?: "scan_slice" | null;
+  model_filename?: string | null;
+  model_bbox_mm?: {
+    min_x_mm: number;
+    min_y_mm: number;
+    min_z_mm: number;
+    max_x_mm: number;
+    max_y_mm: number;
+    max_z_mm: number;
+    length_x_mm: number;
+    width_y_mm: number;
+    height_z_mm: number;
+  } | null;
+  pose_rotation_deg?: number[] | null;
+  pose_applied?: boolean;
+  cavity_policy?: string | null;
+  multi_component_layers?: number[];
+  multi_component_warning?: boolean;
+  warnings?: string[];
 }
 
 export interface StoredLayerDesign {

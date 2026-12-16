@@ -505,6 +505,52 @@ impl DatabaseState {
         save_capture_project_conn(&conn, input)
     }
 
+    /// Persist a scan-slice generated layer design JSON (and optionally sync the project gap),
+    /// keeping the bound packaging task material/equipment binding in sync with the design.
+    pub fn save_scan_layer_design(
+        &self,
+        project_id: i64,
+        layer_design_json: &str,
+        offset_mm: Option<f64>,
+    ) -> Result<CaptureProject, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        crate::tasks_db::ensure_capture_project_unlocked(&conn, project_id)?;
+        if let Some(offset) = offset_mm {
+            if !offset.is_finite() || offset < 0.0 {
+                return Err("外扩间隙必须为非负毫米数值。".to_string());
+            }
+            conn.execute(
+                "UPDATE capture_projects
+                 SET layer_design_json = ?1,
+                     offset_mm = ?2,
+                     updated_at = datetime('now')
+                 WHERE id = ?3",
+                params![layer_design_json, offset, project_id],
+            )
+            .map_err(|err| format!("failed to save scan layer design: {err}"))?;
+        } else {
+            conn.execute(
+                "UPDATE capture_projects
+                 SET layer_design_json = ?1,
+                     updated_at = datetime('now')
+                 WHERE id = ?2",
+                params![layer_design_json, project_id],
+            )
+            .map_err(|err| format!("failed to save scan layer design: {err}"))?;
+        }
+        crate::tasks_db::sync_task_from_capture_project_conn(
+            &conn,
+            project_id,
+            Some(layer_design_json),
+            None,
+            false,
+        )?;
+        get_capture_project_conn(&conn, project_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_capture_project_auto_calibration(
         &self,

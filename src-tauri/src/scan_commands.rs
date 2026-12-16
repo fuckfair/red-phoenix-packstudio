@@ -1,7 +1,7 @@
 //! Tauri command handlers for 3D scan model import, unit-conversion confirmation,
 //! Three.js preview loading, built-in demo bottle STL import, and watch-folder control.
 
-use crate::db::DatabaseState;
+use crate::db::{CaptureProject, DatabaseState};
 use crate::scan_models_db::{
     backfill_task_dims_conn, delete_scan_model_conn, find_scan_models_by_filename_conn,
     get_scan_model_conn, get_task_dims_mm_conn, list_task_scan_models_conn,
@@ -127,6 +127,27 @@ pub struct ApplyThreePointPoseResponse {
     pub task_dims_mm: Option<Value>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct GenerateScanLayerPlanInput {
+    pub task_id: i64,
+    #[serde(default)]
+    pub model_id: Option<i64>,
+    #[serde(default)]
+    pub material_id: Option<i64>,
+    pub sheet_thickness_mm: f64,
+    #[serde(default)]
+    pub default_offset_mm: f64,
+    #[serde(default = "default_tolerance_mm")]
+    pub tolerance_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GenerateScanLayerPlanResponse {
+    pub plan: Value,
+    pub material_id: Option<i64>,
+    pub project: CaptureProject,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ResetScanModelPoseResponse {
     pub model: TaskScanModel,
@@ -145,6 +166,10 @@ fn default_scale_factor() -> f64 {
 
 fn default_conflict_mode() -> String {
     "new_version".to_string()
+}
+
+fn default_tolerance_mm() -> f64 {
+    0.5
 }
 
 async fn run_blocking<T, F>(f: F) -> Result<T, String>
@@ -866,6 +891,95 @@ pub async fn reset_scan_model_pose(
             inspect,
             dims_restored,
             task_dims_mm,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn generate_scan_model_layer_plan(
+    input: GenerateScanLayerPlanInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<GenerateScanLayerPlanResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let detail = database.get_task_detail(input.task_id)?;
+        if detail.task.is_locked {
+            return Err("当前任务已定稿锁定，不能生成或修改分层设计；请先「新建版本」。".to_string());
+        }
+        let model = match input.model_id {
+            Some(mid) => {
+                let found = database.with_conn(|conn| get_scan_model_conn(conn, mid))?;
+                if found.task_id != input.task_id {
+                    return Err("指定三维模型不属于当前任务，无法用于切片分层。".to_string());
+                }
+                found
+            }
+            None => {
+                let models =
+                    database.with_conn(|conn| list_task_scan_models_conn(conn, input.task_id))?;
+                models
+                    .iter()
+                    .find(|m| m.is_active)
+                    .or_else(|| models.first())
+                    .cloned()
+                    .ok_or_else(|| {
+                        "当前任务尚未导入三维扫描模型，请先在「扫描模型」页导入并摆正模型。"
+                            .to_string()
+                    })?
+            }
+        };
+        let angles = model_pose_angles(&model);
+        let plan = sidecar.generate_scan_model_layer_plan(json!({
+            "file_path": model.stored_path,
+            "scale_factor": model.unit_scale_factor,
+            "pose_rotation_deg": [angles[0], angles[1], angles[2]],
+            "sheet_thickness_mm": input.sheet_thickness_mm,
+            "default_offset_mm": input.default_offset_mm,
+            "tolerance_mm": input.tolerance_mm,
+        }))?;
+        let artifact_height_mm = plan
+            .get("artifact_height_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let sheet_thickness_mm = plan
+            .get("sheet_thickness_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(input.sheet_thickness_mm);
+
+        let existing_mat_id = detail
+            .project
+            .layer_design_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("material_id").and_then(|id| id.as_i64()));
+        let effective_material_id = input
+            .material_id
+            .or(detail.task.material_id)
+            .or(existing_mat_id);
+
+        let layer_design = json!({
+            "artifact_height_mm": artifact_height_mm,
+            "material_id": effective_material_id,
+            "sheet_thickness_mm": sheet_thickness_mm,
+            "export_mode": "multi_layer",
+            "plan": plan.clone(),
+            "selected_layer_index": 1,
+            "show_layer_preview": true,
+        });
+        let layer_design_json = serde_json::to_string(&layer_design)
+            .map_err(|err| format!("序列化扫描切片分层设计失败：{err}"))?;
+        let project = database.save_scan_layer_design(
+            detail.project.id,
+            &layer_design_json,
+            Some(input.default_offset_mm),
+        )?;
+        Ok(GenerateScanLayerPlanResponse {
+            plan,
+            material_id: effective_material_id,
+            project,
         })
     })
     .await

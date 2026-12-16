@@ -43,6 +43,7 @@ import {
   uploadTrialFittingPhoto,
   type BoxCalculationResult,
   type BoxTypeCode,
+  type CaptureViewTab,
   type EquipmentProfile,
   type JobSheetPdfResult,
   type LabelA4Preset,
@@ -70,7 +71,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "db-updated"): void;
-  (e: "open-task-design", task: PackagingTask): void;
+  (e: "open-task-design", task: PackagingTask, viewTab?: CaptureViewTab | null): void;
   (e: "open-batch-nesting", taskIds: number[]): void;
   (e: "open-batch-record", batchId: number): void;
   (e: "select-task", taskId: number | null): void;
@@ -231,6 +232,33 @@ const tasks = ref<PackagingTask[]>([]);
 const materials = ref<MaterialProfile[]>([]);
 const equipmentList = ref<EquipmentProfile[]>([]);
 const selectedDetail = ref<TaskDetail | null>(null);
+
+const selectedLayerDesignThicknessMm = computed<number | null>(() => {
+  const raw = selectedDetail.value?.project.layer_design_json;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      sheet_thickness_mm?: number;
+      plan?: { sheet_thickness_mm?: number } | null;
+    };
+    const val = parsed.plan?.sheet_thickness_mm ?? parsed.sheet_thickness_mm;
+    return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : null;
+  } catch {
+    return null;
+  }
+});
+
+function handleScanLayerPlanGenerated(payload: {
+  response: { plan: { layer_count: number; total_liner_height_mm: number } };
+}): void {
+  if (!selectedDetail.value) return;
+  const plan = payload?.response?.plan;
+  noticeMessage.value = plan
+    ? `已由扫描模型切片生成 ${plan.layer_count} 层分层设计（总高 ${plan.total_liner_height_mm.toFixed(0)} mm），正在打开分层页…`
+    : "已由扫描模型生成分层设计，正在打开分层页…";
+  emit("open-task-design", selectedDetail.value.task, "top");
+  emit("db-updated");
+}
 
 const loading = ref<boolean>(false);
 const saving = ref<boolean>(false);
@@ -2728,8 +2756,12 @@ onBeforeUnmount(() => {
           :task-height-mm="selectedDetail.task.height_mm"
           :is-locked="isSelectedLocked"
           :reload-token="props.focusScanSignal?.token ?? 0"
+          :task-material-id="selectedDetail.task.material_id"
+          :default-offset-mm="selectedDetail.project.offset_mm"
+          :layer-design-thickness-mm="selectedLayerDesignThicknessMm"
           @db-updated="emit('db-updated')"
           @model-updated="loadAll(selectedDetail.task.id)"
+          @layer-plan-generated="handleScanLayerPlanGenerated"
         />
 
         <!-- SUB-TAB 2: Box / Clamshell Dimension Calculator (mm, GB/T 23862) -->

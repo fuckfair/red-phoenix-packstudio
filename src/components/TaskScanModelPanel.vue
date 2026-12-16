@@ -13,6 +13,7 @@ import {
   effectiveModelBbox,
   effectiveModelDims,
   formatScanBytes,
+  generateScanModelLayerPlan,
   importDemoBottleScanModel,
   importTaskScanModel,
   inspectScanModelFile,
@@ -28,6 +29,7 @@ import {
   type ScanModelInspectPayload,
   type ScanModelInspectResponse,
   type ScanModelPoseSuggestion,
+  type GenerateScanModelLayerPlanResponse,
   type ScanPreviewMesh,
   type TaskScanModel,
 } from "../lib/scanTauri";
@@ -36,7 +38,8 @@ import {
   pickDefaultScannerModel,
   resolveScannerModelOptions,
 } from "../lib/scannerEquipment";
-import type { EquipmentProfile } from "../lib/tauri";
+import { listMaterials } from "../lib/tauri";
+import type { EquipmentProfile, LayerPlanResult, MaterialProfile } from "../lib/tauri";
 
 const props = defineProps<{
   taskId: number;
@@ -47,11 +50,18 @@ const props = defineProps<{
   taskHeightMm: number | null;
   isLocked: boolean;
   reloadToken?: number;
+  taskMaterialId?: number | null;
+  defaultOffsetMm?: number | null;
+  layerDesignThicknessMm?: number | null;
 }>();
 
 const emit = defineEmits<{
   (e: "db-updated"): void;
   (e: "model-updated", model?: TaskScanModel): void;
+  (
+    e: "layer-plan-generated",
+    payload: { response: GenerateScanModelLayerPlanResponse; model: TaskScanModel }
+  ): void;
 }>();
 
 const models = ref<TaskScanModel[]>([]);
@@ -78,6 +88,149 @@ const scannerProfiles = ref<EquipmentProfile[]>([]);
 const scannerModelChoices = computed<string[]>(() =>
   resolveScannerModelOptions(scannerProfiles.value, scannerModelInput.value)
 );
+
+// Scan-slice layered design state (all dimensions in mm)
+const sliceMaterials = ref<MaterialProfile[]>([]);
+const sliceMaterialId = ref<number | null>(props.taskMaterialId ?? null);
+const sliceThicknessMm = ref<number>(30);
+const sliceGapMm = ref<number>(
+  props.defaultOffsetMm !== null && props.defaultOffsetMm !== undefined && Number.isFinite(props.defaultOffsetMm)
+    ? Math.max(0, Number(props.defaultOffsetMm))
+    : 2
+);
+const generatingSliceLayers = ref<boolean>(false);
+
+function defaultSliceThicknessForMaterial(material: MaterialProfile | null): number {
+  if (
+    props.layerDesignThicknessMm !== null &&
+    props.layerDesignThicknessMm !== undefined &&
+    Number.isFinite(props.layerDesignThicknessMm) &&
+    props.layerDesignThicknessMm > 0
+  ) {
+    return Number(props.layerDesignThicknessMm);
+  }
+  const specs = material?.thickness_specs_mm ?? [10, 20, 30, 50];
+  if (specs.includes(30)) return 30;
+  if (specs.length > 0) return specs[0];
+  return 30;
+}
+
+function syncSliceDefaults(): void {
+  const list = sliceMaterials.value;
+  const bound = props.taskMaterialId != null ? list.find((m) => m.id === props.taskMaterialId) : null;
+  if (bound) {
+    sliceMaterialId.value = bound.id;
+  } else if (
+    sliceMaterialId.value === null ||
+    !list.some((m) => m.id === sliceMaterialId.value)
+  ) {
+    sliceMaterialId.value = null;
+  }
+  const chosen = list.find((m) => m.id === sliceMaterialId.value) ?? bound ?? null;
+  sliceThicknessMm.value = defaultSliceThicknessForMaterial(chosen);
+  if (
+    props.defaultOffsetMm !== null &&
+    props.defaultOffsetMm !== undefined &&
+    Number.isFinite(props.defaultOffsetMm)
+  ) {
+    sliceGapMm.value = Math.max(0, Number(props.defaultOffsetMm));
+  }
+}
+
+function onSliceMaterialChange(event: Event): void {
+  const raw = (event.target as HTMLSelectElement).value;
+  const nextId = raw === "" ? null : Number(raw);
+  sliceMaterialId.value = nextId !== null && Number.isFinite(nextId) ? nextId : null;
+  const chosen = sliceMaterials.value.find((m) => m.id === sliceMaterialId.value) ?? null;
+  sliceThicknessMm.value = defaultSliceThicknessForMaterial(chosen);
+}
+
+const slicePredictedLayerCount = computed<number>(() => {
+  const m = activeModel.value;
+  if (!m) return 0;
+  const d = effectiveModelDims(m);
+  const h = d.height_z_mm;
+  const t = Number(sliceThicknessMm.value);
+  if (!Number.isFinite(h) || h <= 0 || !Number.isFinite(t) || t <= 0) return 0;
+  return Math.max(1, Math.ceil(h / t - 1e-9));
+});
+
+const sliceThicknessSpecs = computed<number[]>(() => {
+  const mat = sliceMaterials.value.find((m) => m.id === sliceMaterialId.value) ?? null;
+  const specs = mat?.thickness_specs_mm ?? [];
+  return specs.length > 0 ? specs : [10, 20, 30, 50];
+});
+
+async function loadSliceMaterials(): Promise<void> {
+  try {
+    const list = await listMaterials();
+    sliceMaterials.value = Array.isArray(list) ? list : [];
+  } catch {
+    sliceMaterials.value = [];
+  }
+  syncSliceDefaults();
+}
+
+async function handleGenerateScanLayerPlan(): Promise<void> {
+  if (!activeModel.value || props.isLocked || generatingSliceLayers.value) return;
+  const thickness = Number(sliceThicknessMm.value);
+  const gap = Number(sliceGapMm.value);
+  if (!Number.isFinite(thickness) || thickness <= 0) {
+    errorMessage.value = "请选择或输入大于 0 的材料层厚（mm）。";
+    return;
+  }
+  if (!Number.isFinite(gap) || gap < 0 || gap > 200) {
+    errorMessage.value = "请输入 0 到 200 mm 之间的外扩间隙。";
+    return;
+  }
+  const modelId = activeModel.value.id;
+  const modelSnapshot = { ...activeModel.value };
+  generatingSliceLayers.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await runAsyncTask(
+      {
+        key: "scan:layer-plan",
+        label: "正在按摆正模型沿 Z 轴切片并生成分层设计（mm）…",
+        errorTitle: "扫描切片分层设计生成失败",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () =>
+        generateScanModelLayerPlan({
+          task_id: props.taskId,
+          model_id: modelId,
+          material_id: sliceMaterialId.value,
+          sheet_thickness_mm: thickness,
+          default_offset_mm: gap,
+          tolerance_mm: 0.5,
+        })
+    );
+    if (!res) return;
+    const plan: LayerPlanResult = res.plan;
+    const maxLayer =
+      plan.layers.reduce(
+        (best, lyr) =>
+          lyr.bbox_mm.width_mm * lyr.bbox_mm.height_mm >
+          best.bbox_mm.width_mm * best.bbox_mm.height_mm
+            ? lyr
+            : best,
+        plan.layers[0]
+      ) ?? null;
+    const maxText = maxLayer
+      ? `，最大层轮廓 ${maxLayer.bbox_mm.width_mm.toFixed(1)} × ${maxLayer.bbox_mm.height_mm.toFixed(1)} mm（${maxLayer.layer_code}）`
+      : "";
+    noticeMessage.value = `已生成扫描切片分层设计：共 ${plan.layer_count} 层，层高总和 ${plan.total_liner_height_mm.toFixed(0)} mm${maxText}。`;
+    emit("db-updated");
+    emit("layer-plan-generated", { response: res, model: modelSnapshot });
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    generatingSliceLayers.value = false;
+  }
+}
 
 async function loadScannerProfiles(): Promise<void> {
   const profiles = await listScannerEquipment();
@@ -822,12 +975,13 @@ watch(
     suggestionPreview.value = null;
     errorMessage.value = null;
     noticeMessage.value = null;
+    syncSliceDefaults();
     void loadModelsAndActivePreview();
   }
 );
 
 onMounted(() => {
-  void loadScannerProfiles().then(() => loadModelsAndActivePreview());
+  void loadScannerProfiles().then(() => loadSliceMaterials()).then(() => loadModelsAndActivePreview());
 });
 </script>
 
@@ -1522,6 +1676,116 @@ onMounted(() => {
         </div>
       </section>
 
+      <!-- Scan-slice layered design (mm) -->
+      <section
+        v-if="activeModel && !pendingInspect"
+        class="pose-card slice-card"
+        data-testid="scan-slice-card"
+      >
+        <div class="pose-card-head">
+          <h5>生成分层设计（扫描切片，Z 轴为高，单位 mm）</h5>
+          <span class="pill" :class="hasSavedPose ? 'pill-ok' : 'pill-warn'">
+            {{ hasSavedPose ? "按已摆正姿态切片" : "未摆正（按原始方向）" }}
+          </span>
+        </div>
+        <p class="pose-desc">
+          摆正后的模型按所选材料层厚沿 Z 轴切片，每层取该高度区间内模型截面的最大外轮廓（多截面取并集外包）并外扩间隙；
+          轮廓只取外包、不挖内腔；截面多连通域时取并集外轮廓并提示。顶层/底层按现有分层规则加盖层，生成后沿用现有排版、拼板、成本、作业单与 DXF 链路。
+        </p>
+
+        <div class="slice-form-grid">
+          <label class="slice-field">
+            <span>材料档案</span>
+            <select
+              class="scanner-select"
+              data-testid="scan-slice-material-select"
+              :value="sliceMaterialId ?? ''"
+              :disabled="isLocked || generatingSliceLayers"
+              @change="onSliceMaterialChange"
+            >
+              <option value="">沿用任务绑定材料（默认）</option>
+              <option
+                v-for="mat in sliceMaterials"
+                :key="mat.id"
+                :value="mat.id"
+                :disabled="mat.status === 'retired'"
+              >
+                {{ mat.name }}（{{ mat.thickness_specs_mm.join("/") }} mm）
+              </option>
+            </select>
+          </label>
+
+          <label class="slice-field">
+            <span>层厚（板厚）</span>
+            <div class="unit-input unit-input-sm">
+              <input
+                v-model.number="sliceThicknessMm"
+                type="number"
+                min="1"
+                max="500"
+                step="1"
+                data-testid="scan-slice-thickness-input"
+                :disabled="isLocked || generatingSliceLayers"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </label>
+
+          <label class="slice-field">
+            <span>轮廓外扩间隙</span>
+            <div class="unit-input unit-input-sm">
+              <input
+                v-model.number="sliceGapMm"
+                type="number"
+                min="0"
+                max="200"
+                step="1"
+                data-testid="scan-slice-gap-input"
+                :disabled="isLocked || generatingSliceLayers"
+              />
+              <span class="unit-suffix">mm</span>
+            </div>
+          </label>
+        </div>
+
+        <div class="chip-row slice-chip-row">
+          <button
+            v-for="specMm in sliceThicknessSpecs"
+            :key="`slice-thick-${specMm}`"
+            type="button"
+            class="chip-btn"
+            :class="{ active: Math.abs(Number(sliceThicknessMm) - specMm) < 1e-6 }"
+            :disabled="isLocked || generatingSliceLayers"
+            @click="sliceThicknessMm = specMm"
+          >
+            {{ specMm }} mm
+          </button>
+        </div>
+
+        <p class="slice-hint" data-testid="scan-slice-hint">
+          预计层数：{{ slicePredictedLayerCount }} 层（摆正后高度
+          {{ savedUprightDimsText }}
+          ÷ {{ Number(sliceThicknessMm) || 0 }} mm，间隙 +{{ Number(sliceGapMm) || 0 }} mm）。
+        </p>
+
+        <div class="pose-actions">
+          <ActionButton
+            type="button"
+            class="btn btn-primary"
+            data-testid="scan-generate-layer-plan-btn"
+            :loading="generatingSliceLayers"
+            loading-text="切片生成中…"
+            :disabled="isLocked || !activeModel || generatingSliceLayers || Boolean(suggestionPreview) || threePointMode"
+            @click="handleGenerateScanLayerPlan"
+          >
+            生成分层设计
+          </ActionButton>
+          <span class="draft-hint">
+            生成后自动跳转分层页，可逐层查看外扩轮廓并与模型原始截面对比。
+          </span>
+        </div>
+      </section>
+
       <!-- Saved versions list -->
       <section v-if="models.length > 0" class="versions-card">
         <div class="versions-head">任务已存扫描版本（{{ models.length }}）</div>
@@ -1574,7 +1838,8 @@ onMounted(() => {
 .pose-card,
 .compare-card,
 .meta-card,
-.versions-card {
+.versions-card,
+.slice-card {
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 12px;
@@ -2320,3 +2585,86 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 </style>
+
+.slice-form-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) repeat(2, minmax(110px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.slice-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.slice-chip-row {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.slice-hint {
+  margin: 8px 0 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 720px) {
+  .slice-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+.chip-btn {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.chip-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.chip-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.unit-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  padding: 0 8px;
+}
+
+.unit-input input {
+  border: 0;
+  background: transparent;
+  outline: none;
+  width: 100%;
+  min-width: 48px;
+  padding: 6px 0;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.unit-suffix {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
