@@ -1032,7 +1032,9 @@ onMounted(() => {
 <style scoped>
 .settings-page {
   width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
+  margin: 0 auto;
   overflow: auto;
   padding: 20px 24px 32px;
   background: var(--bg-app);

@@ -273,14 +273,15 @@ async function loadWorkspaceData(preserveBatchId?: number | null): Promise<void>
     ]);
     tasks.value = taskList;
     materials.value = matList;
-    equipmentList.value = eqList;
+    const cuttingEquipment = eqList.filter((e) => e.equipment_type !== "scanner");
+    equipmentList.value = cuttingEquipment;
     batches.value = batchList;
 
-    if (selectedEquipmentId.value === null && eqList.length > 0) {
+    if (selectedEquipmentId.value === null && cuttingEquipment.length > 0) {
       const preferred =
-        eqList.find((e) => e.status === "active" && e.equipment_type === "oscillating_knife") ??
-        eqList.find((e) => e.status !== "retired") ??
-        eqList[0];
+        cuttingEquipment.find((e) => e.status === "active" && e.equipment_type === "oscillating_knife") ??
+        cuttingEquipment.find((e) => e.status !== "retired") ??
+        cuttingEquipment[0];
       selectedEquipmentId.value = preferred.id;
     }
 
@@ -1320,8 +1321,11 @@ onMounted(() => {
 <style scoped>
 .batch-layout {
   display: flex;
+  width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
   min-height: 0;
+  margin: 0 auto;
   overflow: hidden;
   background: var(--bg-app);
 }
@@ -1444,9 +1448,31 @@ onMounted(() => {
 .mini-table,
 .data-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--text-base);
 }
+
+.mini-table { min-width: 0; }
+.mini-table th:nth-child(1) { width: 34px; }
+.mini-table th:nth-child(2) { width: 145px; }
+.mini-table th:nth-child(3) { width: auto; }
+.mini-table th:nth-child(4) { width: 88px; }
+.mini-table th:nth-child(5) { width: 150px; }
+.mini-table th:nth-child(6) { width: 86px; }
+.mini-table td,
+.mini-table th { overflow-wrap: anywhere; }
+.main-column .data-table { min-width: 1040px; }
+.main-column .data-table th:nth-child(1) { width: 160px; }
+.main-column .data-table th:nth-child(2) { width: 80px; }
+.main-column .data-table th:nth-child(3) { width: 138px; }
+.main-column .data-table th:nth-child(4) { width: 84px; }
+.main-column .data-table th:nth-child(5) { width: 118px; }
+.main-column .data-table th:nth-child(6) { width: 116px; }
+.main-column .data-table th:nth-child(7) { width: 96px; }
+.main-column .data-table th:nth-child(8) { width: 100px; }
+.main-column .data-table th:nth-child(9) { width: 138px; }
+.main-column .data-table td { overflow-wrap: anywhere; }
 
 .mini-table th,
 .mini-table td,

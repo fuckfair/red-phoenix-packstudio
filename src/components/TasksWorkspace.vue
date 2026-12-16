@@ -1245,7 +1245,8 @@ async function loadAll(preferredTaskId?: number | null): Promise<void> {
     ]);
     tasks.value = taskList;
     materials.value = matList;
-    equipmentList.value = eqList;
+    // Scanner profiles live in the equipment library for scan-model binding, not cutting device binding.
+    equipmentList.value = eqList.filter((e) => e.equipment_type !== "scanner");
     const validIds = new Set(taskList.map((t) => t.id));
     batchSelectedIds.value = batchSelectedIds.value.filter((id) => validIds.has(id));
 
@@ -2067,7 +2068,7 @@ onBeforeUnmount(() => {
     <ResizableRightPane
       storage-key="tasks"
       :title="isCreatingNew ? '新建包装任务' : selectedTask ? `${selectedTask.task_code} · v${selectedTask.version_no}` : '任务详情'"
-      :default-width="480"
+      :default-width="420"
       :min-width="360"
       :max-width="720"
     >
@@ -3682,8 +3683,10 @@ onBeforeUnmount(() => {
 .tasks-layout {
   display: flex;
   width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
   min-height: 0;
+  margin: 0 auto;
   overflow: hidden;
   background: var(--bg-app);
 }
@@ -3816,9 +3819,24 @@ onBeforeUnmount(() => {
 
 .data-table {
   width: 100%;
+  min-width: 1120px;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--text-base);
 }
+
+.data-table th:nth-child(1) { width: 34px; }
+.data-table th:nth-child(2) { width: 176px; }
+.data-table th:nth-child(3) { width: auto; }
+.data-table th:nth-child(4) { width: 124px; }
+.data-table th:nth-child(5) { width: 124px; }
+.data-table th:nth-child(6) { width: 118px; }
+.data-table th:nth-child(7) { width: 80px; }
+.data-table th:nth-child(8) { width: 108px; }
+.data-table th:nth-child(9) { width: 150px; }
+.data-table th:nth-child(10) { width: 72px; }
+.data-table th:nth-child(11) { width: 76px; }
+.data-table td { overflow-wrap: break-word; word-break: normal; }
 
 .data-table th {
   position: sticky;

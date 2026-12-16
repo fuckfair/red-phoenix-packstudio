@@ -319,7 +319,7 @@ onMounted(() => {
           @draft-changed="handleWizardDraftChanged"
           @db-updated="loadDatabaseStatus"
           @open-task="(id) => handleBackToTask(id)"
-          @open-task-design="(task) => handleOpenTaskDesign(task)"
+          @open-task-design="(task, viewTab) => handleOpenTaskDesign(task, viewTab)"
           @open-tab="(tab) => (activeTab = tab)"
         />
         <TasksWorkspace

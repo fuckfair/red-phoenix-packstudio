@@ -404,7 +404,10 @@ onMounted(() => {
 
 <style scoped>
 .reports-layout {
+  width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
+  margin: 0 auto;
   overflow-y: auto;
   padding: 16px 22px 30px;
   display: flex;
@@ -644,9 +647,13 @@ onMounted(() => {
 
 .report-table {
   width: 100%;
+  min-width: 980px;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--text-base);
 }
+
+.report-table td { overflow-wrap: anywhere; }
 
 .report-table th,
 .report-table td {

@@ -12,6 +12,12 @@ import {
   type ScanModelInspectResponse,
   type ScanWatchDetectedEvent,
 } from "../lib/scanTauri";
+import {
+  listScannerEquipment,
+  pickDefaultScannerModel,
+  resolveScannerModelOptions,
+} from "../lib/scannerEquipment";
+import type { EquipmentProfile } from "../lib/tauri";
 
 const props = defineProps<{
   selectedTaskId: number | null;
@@ -30,6 +36,16 @@ const targetMode = ref<"existing" | "new_task">("existing");
 const chosenTaskId = ref<number | null>(null);
 const conflictMode = ref<"overwrite" | "new_version">("overwrite");
 const scannerModel = ref<string>(DEFAULT_SCANNER_MODEL);
+const scannerProfiles = ref<EquipmentProfile[]>([]);
+const scannerModelChoices = computed<string[]>(() =>
+  resolveScannerModelOptions(scannerProfiles.value, scannerModel.value)
+);
+
+async function loadScannerProfiles(): Promise<void> {
+  const profiles = await listScannerEquipment();
+  scannerProfiles.value = profiles;
+  scannerModel.value = pickDefaultScannerModel(profiles, scannerModel.value);
+}
 
 // New task fields
 const newArtifactName = ref<string>("");
@@ -87,7 +103,7 @@ async function prepareForActiveEvent(): Promise<void> {
   selectedScaleFactor.value = 1.0;
   selectedUnitNote.value = "mm (原值)";
   unitChoiceConfirmed.value = false;
-  scannerModel.value = DEFAULT_SCANNER_MODEL;
+  scannerModel.value = pickDefaultScannerModel(scannerProfiles.value, DEFAULT_SCANNER_MODEL);
   newArtifactName.value = deriveArtifactStem(ev.filename);
   newTaskCode.value = generateDefaultTaskCode();
 
@@ -231,6 +247,7 @@ async function handleConfirmImport(): Promise<void> {
 }
 
 onMounted(async () => {
+  void loadScannerProfiles();
   unlistenFn = await listenScanWatchDetected((ev) => {
     // Deduplicate same file_path already queued
     const already = queue.value.some((q) => q.file_path === ev.file_path);
@@ -393,8 +410,16 @@ onBeforeUnmount(() => {
         </div>
 
         <label class="field inline-scanner">
-          <span class="field-label">扫描仪型号</span>
-          <input v-model="scannerModel" type="text" class="text-input scanner-short" />
+          <span class="field-label">绑定扫描仪型号（设备库）</span>
+          <select
+            v-model="scannerModel"
+            class="text-input scanner-short"
+            data-testid="watch-scanner-select"
+          >
+            <option v-for="name in scannerModelChoices" :key="name" :value="name">
+              {{ name }}
+            </option>
+          </select>
         </label>
       </template>
 

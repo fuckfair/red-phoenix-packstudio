@@ -877,7 +877,9 @@ onMounted(() => {
 <style scoped>
 .guide-page {
   width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
+  margin: 0 auto;
   overflow-y: auto;
   background: var(--bg-app);
   padding: 20px 24px 36px;
