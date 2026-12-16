@@ -1066,6 +1066,14 @@ impl SidecarManager {
         self.call("export_visual_hull_stl", Some(params))
     }
 
+    pub fn inspect_scan_model(&self, params: Value) -> Result<Value, String> {
+        self.call("inspect_scan_model", Some(params))
+    }
+
+    pub fn generate_demo_bottle_stl(&self, params: Value) -> Result<Value, String> {
+        self.call("generate_demo_bottle_stl", Some(params))
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {

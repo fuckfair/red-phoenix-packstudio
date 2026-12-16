@@ -6,6 +6,9 @@ mod db;
 mod demo_data;
 mod loading_db;
 mod rules_db;
+mod scan_commands;
+mod scan_models_db;
+mod scan_watcher;
 mod sidecar;
 mod standard_data;
 mod tasks_db;
@@ -4384,6 +4387,7 @@ pub fn run() {
             let photos_dir = resolve_data_subdir(&db_path, "capture_photos");
             let trial_photos_dir = resolve_data_subdir(&db_path, "trial_photos");
             let rppack_staging_dir = resolve_data_subdir(&db_path, "rppack_staging");
+            let scan_models_dir = resolve_data_subdir(&db_path, "scan_models");
             let default_backup_dir = resolve_data_subdir(&db_path, "backups");
             let pre_restore_dir = resolve_data_subdir(&db_path, "pre_restore_backups");
 
@@ -4398,6 +4402,8 @@ pub fn run() {
             let app_version = app.package_info().version.to_string();
             let scheduler =
                 BackupScheduler::start(db_state.clone(), backup_paths.clone(), app_version);
+            let scan_watcher =
+                scan_watcher::ScanWatcherManager::start(app.handle().clone(), db_state.clone());
 
             app.manage(db_state);
             app.manage(AppPaths {
@@ -4405,6 +4411,8 @@ pub fn run() {
                 trial_photos_dir,
                 rppack_staging_dir,
             });
+            app.manage(scan_commands::ScanModelsPaths { scan_models_dir });
+            app.manage(scan_watcher);
             app.manage(backup_paths);
             app.manage(scheduler);
 
@@ -4541,13 +4549,26 @@ pub fn run() {
             pick_rppack_save_path,
             pick_rppack_open_path,
             export_task_rppack,
-            import_task_rppack
+            import_task_rppack,
+            scan_commands::pick_scan_model_file,
+            scan_commands::pick_scan_watch_directory,
+            scan_commands::inspect_scan_model_file,
+            scan_commands::import_task_scan_model,
+            scan_commands::import_demo_bottle_scan_model,
+            scan_commands::list_task_scan_models,
+            scan_commands::load_scan_model_preview,
+            scan_commands::set_active_task_scan_model,
+            scan_commands::delete_task_scan_model,
+            scan_commands::create_task_and_import_scan_model,
+            scan_commands::get_scan_watch_config,
+            scan_commands::save_scan_watch_config
         ])
         .build(tauri::generate_context!())
         .expect("error while building PackStudio Tauri application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            app_handle.state::<scan_watcher::ScanWatcherManager>().shutdown();
             app_handle.state::<BackupScheduler>().shutdown();
             app_handle.state::<SidecarManager>().shutdown();
         }

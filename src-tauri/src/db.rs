@@ -87,6 +87,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0015_remnants_and_rules",
         sql: include_str!("../migrations/0015_remnants_and_rules.sql"),
     },
+    Migration {
+        version: 16,
+        name: "0016_scan_models",
+        sql: include_str!("../migrations/0016_scan_models.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1128,6 +1133,17 @@ impl DatabaseState {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub(crate) fn with_conn<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, String>,
+    {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "database mutex poisoned".to_string())?;
+        f(&mut conn)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
@@ -2646,14 +2662,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 15);
+        assert_eq!(v1, 16);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 15);
+        assert_eq!(v2, 16);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 15);
-        assert_eq!(status.applied_migrations, 15);
+        assert_eq!(status.schema_version, 16);
+        assert_eq!(status.applied_migrations, 16);
         assert!(!status.sqlite_version.is_empty());
 
         let cal_presets = list_calibration_presets_conn(&conn)
@@ -3057,7 +3073,7 @@ mod tests {
         .unwrap();
 
         let ver = run_migrations(&mut conn).expect("upgrade to latest schema should succeed");
-        assert_eq!(ver, 15);
+        assert_eq!(ver, 16);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects

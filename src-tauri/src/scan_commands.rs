@@ -1,0 +1,759 @@
+//! Tauri command handlers for 3D scan model import, unit-conversion confirmation,
+//! Three.js preview loading, built-in demo bottle STL import, and watch-folder control.
+
+use crate::db::DatabaseState;
+use crate::scan_models_db::{
+    delete_scan_model_conn, find_scan_models_by_filename_conn, get_scan_model_conn,
+    get_task_dims_mm_conn, list_task_scan_models_conn, load_scan_watch_settings_conn,
+    save_scan_watch_settings_conn, save_task_scan_model_conn, set_active_scan_model_conn,
+    MatchingScanModelSummary, NewTaskScanModelRecord, TaskScanModel, DEFAULT_SCANNER_MODEL,
+};
+use crate::scan_watcher::{is_supported_scan_filename, ScanWatchConfig, ScanWatcherManager};
+use crate::sidecar::SidecarManager;
+use crate::tasks_db::{TaskDetail, TaskInput};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri_plugin_dialog::DialogExt;
+
+#[derive(Clone)]
+pub struct ScanModelsPaths {
+    pub scan_models_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanModelInspectResponse {
+    pub inspect: Value,
+    pub matching_models: Vec<MatchingScanModelSummary>,
+    pub has_same_name_in_task: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanModelWithPreviewResponse {
+    pub model: TaskScanModel,
+    pub inspect: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateTaskAndImportScanResponse {
+    pub detail: TaskDetail,
+    pub model: TaskScanModel,
+    pub inspect: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportScanModelInput {
+    pub task_id: i64,
+    pub file_path: String,
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f64,
+    #[serde(default)]
+    pub unit_note: String,
+    #[serde(default)]
+    pub scanner_model: String,
+    /// "new_version" (default) or "overwrite"
+    #[serde(default = "default_conflict_mode")]
+    pub conflict_mode: String,
+    #[serde(default)]
+    pub is_demo: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateTaskWithScanInput {
+    pub file_path: String,
+    pub artifact_name: String,
+    pub task_code: String,
+    #[serde(default)]
+    pub artifact_type: String,
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f64,
+    #[serde(default)]
+    pub unit_note: String,
+    #[serde(default)]
+    pub scanner_model: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveScanWatchConfigInput {
+    pub enabled: bool,
+    pub watch_dir: String,
+}
+
+fn default_scale_factor() -> f64 {
+    1.0
+}
+
+fn default_conflict_mode() -> String {
+    "new_version".to_string()
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("三维扫描后台任务异常中断：{err}"))?
+}
+
+fn sanitize_stem(filename: &str) -> String {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scan_model");
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "scan_model".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn cleanup_managed_scan_file(scan_models_dir: &Path, stored_path: &str) {
+    let target = PathBuf::from(stored_path);
+    if target.starts_with(scan_models_dir) && target.is_file() {
+        let _ = fs::remove_file(&target);
+    }
+}
+
+fn format_unit_note(scale_factor: f64, custom_note: &str) -> String {
+    let trimmed = custom_note.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if (scale_factor - 1.0).abs() < 1e-9 {
+        "mm (原值)".to_string()
+    } else if (scale_factor - 1000.0).abs() < 1e-6 {
+        "m → mm (×1000 确认换算)".to_string()
+    } else if (scale_factor - 10.0).abs() < 1e-6 {
+        "cm → mm (×10 确认换算)".to_string()
+    } else if (scale_factor - 25.4).abs() < 1e-6 {
+        "in → mm (×25.4 确认换算)".to_string()
+    } else {
+        format!("自定义换算 (×{scale_factor:.4} → mm)")
+    }
+}
+
+fn extract_f64(val: &Value, key: &str) -> Result<f64, String> {
+    val.get(key)
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| format!("侧车解析结果缺少字段：{key}"))
+}
+
+fn extract_i64(val: &Value, key: &str) -> Result<i64, String> {
+    val.get(key)
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| format!("侧车解析结果缺少整数字段：{key}"))
+}
+
+pub(crate) fn import_scan_model_core(
+    input: &ImportScanModelInput,
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+    scan_paths: &ScanModelsPaths,
+    override_source_filename: Option<&str>,
+) -> Result<ScanModelWithPreviewResponse, String> {
+    let src_path = PathBuf::from(input.file_path.trim());
+    if !src_path.is_file() {
+        return Err(format!("待导入的三维模型文件不存在：{}", src_path.display()));
+    }
+
+    let source_filename = override_source_filename
+        .map(|s| s.to_string())
+        .or_else(|| {
+            src_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "scan_model.stl".to_string());
+
+    let fmt = is_supported_scan_filename(&source_filename)
+        .ok_or_else(|| "仅支持 STL / OBJ / PLY 格式的三维模型文件。".to_string())?;
+
+    let (task_l, task_w, task_h, is_locked) =
+        database.with_conn(|conn| get_task_dims_mm_conn(conn, input.task_id))?;
+    if is_locked {
+        return Err("当前任务已定稿锁定，不能导入新的三维扫描模型；请先「新建版本」后再导入。".to_string());
+    }
+
+    let task_dims = json!({
+        "length_mm": task_l,
+        "width_mm": task_w,
+        "height_mm": task_h,
+    });
+
+    // 1. Parse & inspect via Python sidecar BEFORE copying/committing
+    let inspect = sidecar.inspect_scan_model(json!({
+        "file_path": src_path.display().to_string(),
+        "scale_factor": input.scale_factor,
+        "include_preview": true,
+        "task_dims_mm": task_dims,
+    }))?;
+
+    let raw_bbox = inspect
+        .get("raw_bbox_mm")
+        .ok_or_else(|| "侧车未返回 raw_bbox_mm".to_string())?;
+    let bbox = inspect
+        .get("bbox_mm")
+        .ok_or_else(|| "侧车未返回 bbox_mm".to_string())?;
+
+    // 2. Copy file into managed app data directory (<app_data>/scan_models/)
+    fs::create_dir_all(&scan_paths.scan_models_dir)
+        .map_err(|err| format!("创建三维模型存储目录失败：{err}"))?;
+
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_stem = sanitize_stem(&source_filename);
+    let dest_path = scan_paths
+        .scan_models_dir
+        .join(format!("task_{}_{}_{}.{}", input.task_id, epoch_ms, safe_stem, fmt));
+
+    fs::copy(&src_path, &dest_path)
+        .map_err(|err| format!("复制三维模型至应用数据目录失败：{err}"))?;
+
+    let file_size_bytes = fs::metadata(&dest_path)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
+    let scanner_model = if input.scanner_model.trim().is_empty() {
+        DEFAULT_SCANNER_MODEL.to_string()
+    } else {
+        input.scanner_model.trim().to_string()
+    };
+
+    let record = NewTaskScanModelRecord {
+        task_id: input.task_id,
+        source_filename,
+        source_path: src_path.display().to_string(),
+        stored_path: dest_path.display().to_string(),
+        file_format: fmt.to_string(),
+        file_size_bytes,
+        scanner_model,
+        vertex_count: extract_i64(&inspect, "vertex_count")?,
+        face_count: extract_i64(&inspect, "face_count")?,
+        unit_scale_factor: input.scale_factor,
+        unit_note: format_unit_note(input.scale_factor, &input.unit_note),
+        raw_length_x_mm: extract_f64(raw_bbox, "length_x_mm")?,
+        raw_width_y_mm: extract_f64(raw_bbox, "width_y_mm")?,
+        raw_height_z_mm: extract_f64(raw_bbox, "height_z_mm")?,
+        length_x_mm: extract_f64(bbox, "length_x_mm")?,
+        width_y_mm: extract_f64(bbox, "width_y_mm")?,
+        height_z_mm: extract_f64(bbox, "height_z_mm")?,
+        bbox_min_x_mm: extract_f64(bbox, "min_x_mm")?,
+        bbox_min_y_mm: extract_f64(bbox, "min_y_mm")?,
+        bbox_min_z_mm: extract_f64(bbox, "min_z_mm")?,
+        bbox_max_x_mm: extract_f64(bbox, "max_x_mm")?,
+        bbox_max_y_mm: extract_f64(bbox, "max_y_mm")?,
+        bbox_max_z_mm: extract_f64(bbox, "max_z_mm")?,
+        is_demo: input.is_demo,
+    };
+
+    let conflict_mode = if input.conflict_mode == "overwrite" {
+        "overwrite"
+    } else {
+        "new_version"
+    };
+
+    let save_res = database
+        .with_conn(|conn| save_task_scan_model_conn(conn, &record, conflict_mode));
+
+    let (saved_model, replaced_old_path) = match save_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_file(&dest_path);
+            return Err(err);
+        }
+    };
+
+    if let Some(old_path) = replaced_old_path {
+        cleanup_managed_scan_file(&scan_paths.scan_models_dir, &old_path);
+    }
+
+    Ok(ScanModelWithPreviewResponse {
+        model: saved_model,
+        inspect,
+    })
+}
+
+#[tauri::command]
+pub async fn pick_scan_model_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = run_blocking(move || {
+        Ok(app
+            .dialog()
+            .file()
+            .set_title("选择三维扫描模型文件（STL / OBJ / PLY）")
+            .add_filter("三维扫描模型 (STL / OBJ / PLY)", &["stl", "obj", "ply"])
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.display().to_string()))
+    })
+    .await?;
+    Ok(picked)
+}
+
+#[tauri::command]
+pub async fn pick_scan_watch_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = run_blocking(move || {
+        Ok(app
+            .dialog()
+            .file()
+            .set_title("选择 Revo Scan 导出监听目录")
+            .blocking_pick_folder()
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.display().to_string()))
+    })
+    .await?;
+    Ok(picked)
+}
+
+#[tauri::command]
+pub async fn inspect_scan_model_file(
+    file_path: String,
+    scale_factor: Option<f64>,
+    task_id: Option<i64>,
+    include_preview: Option<bool>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<ScanModelInspectResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let scale = scale_factor.unwrap_or(1.0);
+    let want_preview = include_preview.unwrap_or(true);
+
+    run_blocking(move || {
+        let task_dims = if let Some(tid) = task_id {
+            if let Ok((l, w, h, _)) = database.with_conn(|conn| get_task_dims_mm_conn(conn, tid)) {
+                Some(json!({ "length_mm": l, "width_mm": w, "height_mm": h }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let inspect = sidecar.inspect_scan_model(json!({
+            "file_path": file_path,
+            "scale_factor": scale,
+            "include_preview": want_preview,
+            "task_dims_mm": task_dims,
+        }))?;
+
+        let filename = inspect
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let matching_models = if !filename.is_empty() {
+            database
+                .with_conn(|conn| find_scan_models_by_filename_conn(conn, &filename))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let has_same_name_in_task = task_id
+            .map(|tid| matching_models.iter().any(|m| m.task_id == tid))
+            .unwrap_or(false);
+
+        Ok(ScanModelInspectResponse {
+            inspect,
+            matching_models,
+            has_same_name_in_task,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_task_scan_model(
+    input: ImportScanModelInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    scan_paths: tauri::State<'_, ScanModelsPaths>,
+) -> Result<ScanModelWithPreviewResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let scan_paths = scan_paths.inner().clone();
+    run_blocking(move || import_scan_model_core(&input, &database, &sidecar, &scan_paths, None))
+        .await
+}
+
+#[tauri::command]
+pub async fn import_demo_bottle_scan_model(
+    task_id: i64,
+    conflict_mode: Option<String>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    scan_paths: tauri::State<'_, ScanModelsPaths>,
+) -> Result<ScanModelWithPreviewResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let scan_paths = scan_paths.inner().clone();
+    let mode = conflict_mode.unwrap_or_else(|| "new_version".to_string());
+
+    run_blocking(move || {
+        fs::create_dir_all(&scan_paths.scan_models_dir)
+            .map_err(|err| format!("创建演示模型目录失败：{err}"))?;
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let temp_stl = scan_paths
+            .scan_models_dir
+            .join(format!("_tmp_demo_bottle_{epoch_ms}.stl"));
+
+        let gen = sidecar.generate_demo_bottle_stl(json!({
+            "output_path": temp_stl.display().to_string(),
+        }))?;
+        let preset_name = gen
+            .get("preset_filename")
+            .and_then(|v| v.as_str())
+            .unwrap_or("POP4_演示瓶体_梅瓶.stl")
+            .to_string();
+
+        let input = ImportScanModelInput {
+            task_id,
+            file_path: temp_stl.display().to_string(),
+            scale_factor: 1.0,
+            unit_note: "mm (演示瓶体预置 120×120×240 mm)".to_string(),
+            scanner_model: DEFAULT_SCANNER_MODEL.to_string(),
+            conflict_mode: mode,
+            is_demo: true,
+        };
+        let res = import_scan_model_core(
+            &input,
+            &database,
+            &sidecar,
+            &scan_paths,
+            Some(&preset_name),
+        );
+        let _ = fs::remove_file(&temp_stl);
+        res
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn list_task_scan_models(
+    task_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<Vec<TaskScanModel>, String> {
+    database.with_conn(|conn| list_task_scan_models_conn(conn, task_id))
+}
+
+#[tauri::command]
+pub async fn load_scan_model_preview(
+    model_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<ScanModelWithPreviewResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let model = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
+        let (task_l, task_w, task_h, _) =
+            database.with_conn(|conn| get_task_dims_mm_conn(conn, model.task_id))?;
+        let inspect = sidecar.inspect_scan_model(json!({
+            "file_path": model.stored_path,
+            "scale_factor": model.unit_scale_factor,
+            "include_preview": true,
+            "task_dims_mm": {
+                "length_mm": task_l,
+                "width_mm": task_w,
+                "height_mm": task_h,
+            }
+        }))?;
+        Ok(ScanModelWithPreviewResponse { model, inspect })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn set_active_task_scan_model(
+    task_id: i64,
+    model_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<TaskScanModel, String> {
+    database.with_conn(|conn| set_active_scan_model_conn(conn, task_id, model_id))
+}
+
+#[tauri::command]
+pub fn delete_task_scan_model(
+    model_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    scan_paths: tauri::State<'_, ScanModelsPaths>,
+) -> Result<(), String> {
+    let old_path = database.with_conn(|conn| delete_scan_model_conn(conn, model_id))?;
+    cleanup_managed_scan_file(&scan_paths.scan_models_dir, &old_path);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn create_task_and_import_scan_model(
+    input: CreateTaskWithScanInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    scan_paths: tauri::State<'_, ScanModelsPaths>,
+) -> Result<CreateTaskAndImportScanResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let scan_paths = scan_paths.inner().clone();
+
+    run_blocking(move || {
+        // Pre-inspect first so we fail cleanly (e.g. point-cloud PLY) BEFORE creating a task!
+        let inspect = sidecar.inspect_scan_model(json!({
+            "file_path": input.file_path,
+            "scale_factor": input.scale_factor,
+            "include_preview": false,
+        }))?;
+        let bbox = inspect
+            .get("bbox_mm")
+            .ok_or_else(|| "侧车未返回包围盒尺寸".to_string())?;
+        let lx = extract_f64(bbox, "length_x_mm")?;
+        let wy = extract_f64(bbox, "width_y_mm")?;
+        let hz = extract_f64(bbox, "height_z_mm")?;
+
+        let detail = database.create_task(&TaskInput {
+            artifact_name: input.artifact_name.trim().to_string(),
+            task_code: input.task_code.trim().to_string(),
+            artifact_type: if input.artifact_type.trim().is_empty() {
+                "三维扫描文物".to_string()
+            } else {
+                input.artifact_type.trim().to_string()
+            },
+            length_mm: Some(lx),
+            width_mm: Some(wy),
+            height_mm: Some(hz),
+            weight_g: None,
+            packaging_level: "grade_2".to_string(),
+            status: "draft".to_string(),
+            assignee: String::new(),
+            notes: input.notes.trim().to_string(),
+            orientation_notes: String::new(),
+            orientation_decided_by: String::new(),
+            material_id: None,
+            equipment_id: None,
+        })?;
+
+        let imported = import_scan_model_core(
+            &ImportScanModelInput {
+                task_id: detail.task.id,
+                file_path: input.file_path,
+                scale_factor: input.scale_factor,
+                unit_note: input.unit_note,
+                scanner_model: input.scanner_model,
+                conflict_mode: "new_version".to_string(),
+                is_demo: false,
+            },
+            &database,
+            &sidecar,
+            &scan_paths,
+            None,
+        )?;
+
+        let refreshed_detail = database.get_task_detail(detail.task.id)?;
+        Ok(CreateTaskAndImportScanResponse {
+            detail: refreshed_detail,
+            model: imported.model,
+            inspect: imported.inspect,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn get_scan_watch_config(
+    database: tauri::State<'_, DatabaseState>,
+    watcher: tauri::State<'_, ScanWatcherManager>,
+) -> Result<ScanWatchConfig, String> {
+    let persisted = database.with_conn(|conn| load_scan_watch_settings_conn(conn))?;
+    Ok(watcher.status_config(persisted.enabled, persisted.watch_dir))
+}
+
+#[tauri::command]
+pub fn save_scan_watch_config(
+    input: SaveScanWatchConfigInput,
+    database: tauri::State<'_, DatabaseState>,
+    watcher: tauri::State<'_, ScanWatcherManager>,
+) -> Result<ScanWatchConfig, String> {
+    let trimmed = input.watch_dir.trim();
+    if input.enabled && trimmed.is_empty() {
+        return Err("启用文件夹监听前，请先选择 Revo Scan 导出目录。".to_string());
+    }
+    if input.enabled && !Path::new(trimmed).is_dir() {
+        return Err(format!("所选监听目录不存在或不可访问：{trimmed}"));
+    }
+
+    let persisted =
+        database.with_conn(|conn| save_scan_watch_settings_conn(conn, input.enabled, trimmed))?;
+    watcher.update_config(persisted.enabled, persisted.watch_dir.clone());
+    Ok(watcher.status_config(persisted.enabled, persisted.watch_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidecar::resolve_sidecar_dir;
+
+    #[test]
+    fn acceptance_scan_model_demo_import_unit_check_and_versioning() {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "packstudio_acceptance_pack18_{}_{}",
+            std::process::id(),
+            epoch_ms
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let db_path = root.join("packstudio.db");
+        let database = DatabaseState::open_and_migrate(db_path).expect("open db");
+        let sidecar = SidecarManager::new(resolve_sidecar_dir());
+        let scan_paths = ScanModelsPaths {
+            scan_models_dir: root.join("scan_models"),
+        };
+
+        // 1. Create a task with dimensions 120 x 120 x 240 mm
+        let created = database
+            .create_task(&TaskInput {
+                artifact_name: "青花梅瓶-扫描验收".to_string(),
+                task_code: "RP-SCAN-001".to_string(),
+                artifact_type: "陶瓷器".to_string(),
+                length_mm: Some(120.0),
+                width_mm: Some(120.0),
+                height_mm: Some(240.0),
+                weight_g: Some(1650.0),
+                packaging_level: "grade_1".to_string(),
+                status: "draft".to_string(),
+                assignee: "张工".to_string(),
+                notes: "".to_string(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
+                material_id: None,
+                equipment_id: None,
+            })
+            .expect("create task");
+
+        // 2. Generate built-in synthetic bottle STL & import into task
+        let demo_stl = root.join("POP4_演示瓶体_梅瓶.stl");
+        let gen = sidecar
+            .generate_demo_bottle_stl(json!({ "output_path": demo_stl.display().to_string() }))
+            .expect("generate demo bottle stl");
+        assert!((gen["bbox_mm"]["length_x_mm"].as_f64().unwrap() - 120.0).abs() < 0.05);
+        assert!((gen["bbox_mm"]["width_y_mm"].as_f64().unwrap() - 120.0).abs() < 0.05);
+        assert!((gen["bbox_mm"]["height_z_mm"].as_f64().unwrap() - 240.0).abs() < 0.05);
+
+        let v1 = import_scan_model_core(
+            &ImportScanModelInput {
+                task_id: created.task.id,
+                file_path: demo_stl.display().to_string(),
+                scale_factor: 1.0,
+                unit_note: String::new(),
+                scanner_model: "POP 4".to_string(),
+                conflict_mode: "new_version".to_string(),
+                is_demo: true,
+            },
+            &database,
+            &sidecar,
+            &scan_paths,
+            None,
+        )
+        .expect("import demo stl v1");
+
+        assert_eq!(v1.model.version_no, 1);
+        assert_eq!(v1.model.scanner_model, "POP 4");
+        assert_eq!(v1.model.source_filename, "POP4_演示瓶体_梅瓶.stl");
+        assert!(Path::new(&v1.model.stored_path).is_file());
+        assert!((v1.model.length_x_mm - 120.0).abs() < 0.05);
+        assert!((v1.model.height_z_mm - 240.0).abs() < 0.05);
+
+        // 3. Same-name file update: save as new version (v2), then overwrite v2
+        let v2 = import_scan_model_core(
+            &ImportScanModelInput {
+                task_id: created.task.id,
+                file_path: demo_stl.display().to_string(),
+                scale_factor: 1.0,
+                unit_note: String::new(),
+                scanner_model: "POP 4".to_string(),
+                conflict_mode: "new_version".to_string(),
+                is_demo: true,
+            },
+            &database,
+            &sidecar,
+            &scan_paths,
+            None,
+        )
+        .expect("import same-name as v2");
+        assert_eq!(v2.model.version_no, 2);
+
+        let v2_overwritten = import_scan_model_core(
+            &ImportScanModelInput {
+                task_id: created.task.id,
+                file_path: demo_stl.display().to_string(),
+                scale_factor: 1.0,
+                unit_note: String::new(),
+                scanner_model: "POP 4".to_string(),
+                conflict_mode: "overwrite".to_string(),
+                is_demo: true,
+            },
+            &database,
+            &sidecar,
+            &scan_paths,
+            None,
+        )
+        .expect("overwrite same-name v2");
+        assert_eq!(v2_overwritten.model.version_no, 2);
+        assert_eq!(v2_overwritten.model.id, v2.model.id);
+
+        let list = database
+            .with_conn(|conn| list_task_scan_models_conn(conn, created.task.id))
+            .unwrap();
+        assert_eq!(list.len(), 2);
+
+        // 4. Verify watch settings persistence in app_settings
+        let saved_watch = database
+            .with_conn(|conn| save_scan_watch_settings_conn(conn, true, &root.display().to_string()))
+            .unwrap();
+        assert!(saved_watch.enabled);
+        let reloaded_watch = database
+            .with_conn(|conn| load_scan_watch_settings_conn(conn))
+            .unwrap();
+        assert!(reloaded_watch.enabled);
+        assert_eq!(reloaded_watch.watch_dir, root.display().to_string());
+
+        // 5. Verify point-cloud PLY rejection message mentions Revo Scan
+        let pc_ply = root.join("raw_cloud.ply");
+        fs::write(
+            &pc_ply,
+            "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nend_header\n0 0 0\n1 0 0\n0 1 0\n",
+        )
+        .unwrap();
+        let err = sidecar
+            .inspect_scan_model(json!({ "file_path": pc_ply.display().to_string() }))
+            .expect_err("point cloud PLY must be rejected");
+        assert!(err.contains("Revo Scan"));
+
+        sidecar.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

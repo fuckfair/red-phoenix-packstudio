@@ -62,6 +62,15 @@ from .rules_engine import (
     plan_nesting_with_remnants,
 )
 from .project_package import export_rppack, unpack_rppack
+from .scan_model import (
+    DEFAULT_MAX_PREVIEW_TRIANGLES,
+    DEMO_BOTTLE_HEIGHT_Z_MM,
+    DEMO_BOTTLE_LENGTH_X_MM,
+    DEMO_BOTTLE_WIDTH_Y_MM,
+    ScanModelError,
+    generate_demo_bottle_stl,
+    inspect_scan_model,
+)
 from .visual_hull import (
     DEFAULT_VOXEL_SIZE_MM,
     export_visual_hull_stl,
@@ -695,6 +704,32 @@ def handle_request(
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
+        if method == "inspect_scan_model":
+            params = _require_params(request)
+            result = inspect_scan_model(
+                file_path=str(params["file_path"]),
+                scale_factor=float(params.get("scale_factor", 1.0)),
+                include_preview=bool(params.get("include_preview", True)),
+                max_preview_triangles=int(
+                    params.get("max_preview_triangles", DEFAULT_MAX_PREVIEW_TRIANGLES)
+                ),
+                task_dims_mm=params.get("task_dims_mm"),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "generate_demo_bottle_stl":
+            params = _require_params(request)
+            result = generate_demo_bottle_stl(
+                output_path=str(params["output_path"]),
+                length_x_mm=float(params.get("length_x_mm", DEMO_BOTTLE_LENGTH_X_MM)),
+                width_y_mm=float(params.get("width_y_mm", DEMO_BOTTLE_WIDTH_Y_MM)),
+                height_z_mm=float(params.get("height_z_mm", DEMO_BOTTLE_HEIGHT_Z_MM)),
+                radial_segments=int(params.get("radial_segments", 64)),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+    except ScanModelError as exc:
+        return (_error_response(req_id, exc.code, exc.message), False)
     except PermissionError as exc:
         target = getattr(exc, "filename", None)
         detail = f"（{target}）" if target else ""
