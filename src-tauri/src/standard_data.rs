@@ -624,9 +624,9 @@ pub fn reset_to_standard_defaults_conn(
     let (m, e, c, p) = ensure_standard_defaults_conn(&tx)?;
     save_thresholds_conn(&tx, &default_thresholds())?;
 
-    // Clear stale session task/project pointers
+    // Clear stale session task/project/wizard pointers
     let _ = tx.execute(
-        "DELETE FROM app_settings WHERE key IN ('session.selected_task_id', 'session.active_capture_project_id', 'session.task_draft_json')",
+        "DELETE FROM app_settings WHERE key IN ('session.selected_task_id', 'session.active_capture_project_id', 'session.task_draft_json', 'session.wizard_draft_json')",
         [],
     );
 

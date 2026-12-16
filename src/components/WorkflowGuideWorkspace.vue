@@ -1,8 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { listTasks, type PackagingTask } from "../lib/tauri";
+import {
+  listLoadingPlans,
+  listNestingBatches,
+  listTasks,
+  type CaptureViewTab,
+  type LoadingPlanSummary,
+  type NestingBatchSummary,
+  type PackagingTask,
+} from "../lib/tauri";
 
 type GuideTargetTab =
+  | "wizard"
   | "tasks"
   | "capture"
   | "batch_nesting"
@@ -11,6 +20,8 @@ type GuideTargetTab =
   | "materials"
   | "equipment"
   | "settings";
+
+type TaskSubTab = "info" | "box" | "trials" | "audit";
 
 interface GuideStep {
   num: number;
@@ -26,16 +37,70 @@ interface GuideStep {
   demoTaskCode?: string;
   demoTaskHint?: string;
   openDesign?: boolean;
+  designViewTab?: CaptureViewTab;
+  taskSubTab?: TaskSubTab;
+  recallDemoBatch?: boolean;
+  recallDemoPlan?: boolean;
+  secondaryAuditCode?: string;
+  secondaryAuditLabel?: string;
   actionLabel: string;
 }
 
+interface DemoCaseMeta {
+  code: string;
+  typeLabel: string;
+  title: string;
+  highlight: string;
+  failureFixBadge?: string;
+}
+
+const DEMO_CASES: DemoCaseMeta[] = [
+  {
+    code: "DEMO-PS-V1-FLAT",
+    typeLabel: "平面书画",
+    title: "【演示】平面书画样张",
+    highlight: "10 mm 单层薄垫 · 囊匣平放 · 含三视图与试装记录",
+  },
+  {
+    code: "DEMO-PS-V1-BOWL",
+    typeLabel: "低矮瓷器",
+    title: "【演示】低矮瓷器样件",
+    highlight: "20 mm × 2 层浅腹随型 · 含双次试装与修正留痕",
+    failureFixBadge: "失败→修正：间隙 5.0 mm 过松 → 改 3.0 mm",
+  },
+  {
+    code: "DEMO-PS-V1-VASE",
+    typeLabel: "瓶体",
+    title: "【演示】三视图瓶体样件",
+    highlight: "俯/正/侧三视图 · 30 mm × 4 层上小下大 + 近似 3D",
+  },
+  {
+    code: "DEMO-PS-V1-ORNAMENT",
+    typeLabel: "异形摆件",
+    title: "【演示】异形摆件样件",
+    highlight: "30 mm × 3 层 + L2 凸耳支撑块 · 已定稿锁定",
+    failureFixBadge: "失败→修正：轮廓漏边 142.0 mm → 人工补全 160.0 mm",
+  },
+  {
+    code: "DEMO-PS-V1-DING",
+    typeLabel: "青铜大件",
+    title: "【演示】大件青铜鼎样件",
+    highlight: "50 mm 高密 EVA · 超台面分板 · 航空箱专运已装箱",
+    failureFixBadge: "失败→修正：自动标定 3/4 缺角 → 手动钢尺 0.80 px/mm",
+  },
+];
+
 const emit = defineEmits<{
   (e: "open-tab", tab: GuideTargetTab): void;
-  (e: "open-task", taskId: number): void;
-  (e: "open-task-design", task: PackagingTask): void;
+  (e: "open-task", taskId: number, subTab?: TaskSubTab | null): void;
+  (e: "open-task-design", task: PackagingTask, viewTab?: CaptureViewTab | null): void;
+  (e: "open-batch-record", batchId: number): void;
+  (e: "open-loading-plan", planId: number): void;
 }>();
 
 const tasks = ref<PackagingTask[]>([]);
+const batches = ref<NestingBatchSummary[]>([]);
+const loadingPlans = ref<LoadingPlanSummary[]>([]);
 const loadingTasks = ref<boolean>(false);
 const activeStepId = ref<string>("create-task");
 const notice = ref<string | null>(null);
@@ -87,6 +152,7 @@ const STEPS: GuideStep[] = [
     demoTaskCode: "DEMO-PS-V1-VASE",
     demoTaskHint: "演示任务：三视图瓶体样件（含俯/正/侧三图与上小下大缩放）",
     openDesign: true,
+    designViewTab: "front",
     actionLabel: "打开三视图瓶体实操",
   },
   {
@@ -108,10 +174,13 @@ const STEPS: GuideStep[] = [
       "高件器物未开高度补偿导致槽口偏大（近大远小透视误差）。",
     ],
     targetTab: "capture",
-    demoTaskCode: "DEMO-PS-V1-VASE",
-    demoTaskHint: "演示任务：三视图瓶体样件",
+    demoTaskCode: "DEMO-PS-V1-DING",
+    demoTaskHint: "演示任务：青铜大件（含自动 ArUco 缺角失败 → 手动钢尺标定修正记录）",
     openDesign: true,
-    actionLabel: "打开标定面板实操",
+    designViewTab: "top",
+    secondaryAuditCode: "DEMO-PS-V1-DING",
+    secondaryAuditLabel: "查看标定失败→修正前后数值",
+    actionLabel: "打开青铜大件标定实操",
   },
   {
     num: 4,
@@ -133,8 +202,11 @@ const STEPS: GuideStep[] = [
     ],
     targetTab: "capture",
     demoTaskCode: "DEMO-PS-V1-ORNAMENT",
-    demoTaskHint: "演示任务：异形摆件样件",
+    demoTaskHint: "演示任务：异形摆件（含轮廓漏边 142.0 mm → 人工修正 160.0 mm 记录）",
     openDesign: true,
+    designViewTab: "top",
+    secondaryAuditCode: "DEMO-PS-V1-ORNAMENT",
+    secondaryAuditLabel: "查看轮廓漏边→修正前后数值",
     actionLabel: "打开异形轮廓实操",
   },
   {
@@ -157,9 +229,10 @@ const STEPS: GuideStep[] = [
     ],
     targetTab: "capture",
     demoTaskCode: "DEMO-PS-V1-VASE",
-    demoTaskHint: "演示任务：三视图瓶体样件（4 层上小下大）",
+    demoTaskHint: "演示任务：三视图瓶体样件（4 层上小下大 + 近似 3D）",
     openDesign: true,
-    actionLabel: "查看瓶体上小下大分层",
+    designViewTab: "preview3d",
+    actionLabel: "查看瓶体分层与近似 3D",
   },
   {
     num: 6,
@@ -181,8 +254,9 @@ const STEPS: GuideStep[] = [
       "未保存拼板批次：只有点击「保存生产批次」后，耗材成本才会写入任务与月度成本报表。",
     ],
     targetTab: "batch_nesting",
-    demoTaskHint: "演示数据含 2 个拼板批次（当月 + 上月）与 2 块可用余料",
-    actionLabel: "去「拼板批次」查看演示批次",
+    recallDemoBatch: true,
+    demoTaskHint: "演示数据含 2 个拼板批次（覆盖 5 案例，当月 + 上月）与 2 块可用余料",
+    actionLabel: "打开演示拼板批次实操",
   },
   {
     num: 7,
@@ -204,8 +278,9 @@ const STEPS: GuideStep[] = [
     ],
     targetTab: "tasks",
     demoTaskCode: "DEMO-PS-V1-ORNAMENT",
+    taskSubTab: "box",
     demoTaskHint: "演示任务：异形摆件样件（含完整 GB/T 23862 计算公式）",
-    actionLabel: "去「任务」查看箱体计算",
+    actionLabel: "打开演示箱体计算页",
   },
   {
     num: 8,
@@ -226,8 +301,9 @@ const STEPS: GuideStep[] = [
     ],
     targetTab: "tasks",
     demoTaskCode: "DEMO-PS-V1-ORNAMENT",
-    demoTaskHint: "演示任务：异形摆件样件",
-    actionLabel: "去「任务」体验标签打印",
+    taskSubTab: "box",
+    demoTaskHint: "演示任务：异形摆件样件（包装单元尺寸与标签字段齐备）",
+    actionLabel: "打开演示标签与箱体页",
   },
   {
     num: 9,
@@ -248,8 +324,9 @@ const STEPS: GuideStep[] = [
       "超尺寸箱件会被明确列在「未装入清单」并给建议，绝不静默丢件。",
     ],
     targetTab: "crate_loading",
-    demoTaskHint: "演示数据含 2 个多件多层装载单（含严禁倒置与不可堆叠件）",
-    actionLabel: "去「外箱装载」体验 2D/3D 视图",
+    recallDemoPlan: true,
+    demoTaskHint: "演示数据含 2 个多件多层装载单（覆盖全部 5 案例，含严禁倒置与不可堆叠件）",
+    actionLabel: "打开演示装载单（2D/3D）",
   },
   {
     num: 10,
@@ -294,8 +371,11 @@ const STEPS: GuideStep[] = [
     ],
     targetTab: "tasks",
     demoTaskCode: "DEMO-PS-V1-BOWL",
-    demoTaskHint: "演示任务：低矮瓷器样件（待试装，已含 1 条试装记录）",
-    actionLabel: "查看待试装演示任务",
+    taskSubTab: "trials",
+    demoTaskHint: "演示任务：低矮瓷器（含失败→修正记录：间隙 5.0 mm 过松改 3.0 mm 复测通过）",
+    secondaryAuditCode: "DEMO-PS-V1-BOWL",
+    secondaryAuditLabel: "查看 5.0 mm→3.0 mm 修正留痕",
+    actionLabel: "打开试装与间隙修正实操",
   },
   {
     num: 12,
@@ -316,8 +396,9 @@ const STEPS: GuideStep[] = [
     ],
     targetTab: "tasks",
     demoTaskCode: "DEMO-PS-V1-DING",
-    demoTaskHint: "演示任务：大件青铜鼎样件（已定稿并已装箱锁定）",
-    actionLabel: "查看已定稿/已装箱任务",
+    taskSubTab: "audit",
+    demoTaskHint: "演示任务：大件青铜鼎样件（已定稿并已装箱锁定，含完整留痕）",
+    actionLabel: "打开定稿与留痕页",
   },
   {
     num: 13,
@@ -357,7 +438,14 @@ const demoTaskCount = computed<number>(
 async function refreshTasks(): Promise<void> {
   loadingTasks.value = true;
   try {
-    tasks.value = await listTasks();
+    const [taskList, batchList, planList] = await Promise.all([
+      listTasks(),
+      listNestingBatches().catch(() => [] as NestingBatchSummary[]),
+      listLoadingPlans().catch(() => [] as LoadingPlanSummary[]),
+    ]);
+    tasks.value = taskList;
+    batches.value = batchList;
+    loadingPlans.value = planList;
   } catch {
     // Non-fatal; guide still renders
   } finally {
@@ -365,15 +453,48 @@ async function refreshTasks(): Promise<void> {
   }
 }
 
+function openDemoCase(
+  taskCode: string,
+  target: { mode: "task"; subTab: TaskSubTab } | { mode: "design"; viewTab: CaptureViewTab }
+): void {
+  notice.value = null;
+  const matched = tasks.value.find((t) => t.task_code === taskCode);
+  if (!matched) {
+    notice.value = `尚未导入演示任务（${taskCode}），请先点右上角去「设置与关于」一键导入演示数据。`;
+    emit("open-tab", target.mode === "design" ? "capture" : "tasks");
+    return;
+  }
+  if (target.mode === "design") {
+    emit("open-task-design", matched, target.viewTab);
+  } else {
+    emit("open-task", matched.id, target.subTab);
+  }
+}
+
 function jumpToStep(step: GuideStep): void {
   notice.value = null;
+  if (step.recallDemoBatch) {
+    const demoBatch = batches.value.find((b) => b.batch_name.startsWith("【演示】")) ?? batches.value[0];
+    if (demoBatch) {
+      emit("open-batch-record", demoBatch.id);
+      return;
+    }
+  }
+  if (step.recallDemoPlan) {
+    const demoPlan =
+      loadingPlans.value.find((p) => p.plan_name.startsWith("【演示】")) ?? loadingPlans.value[0];
+    if (demoPlan) {
+      emit("open-loading-plan", demoPlan.id);
+      return;
+    }
+  }
   if (step.demoTaskCode) {
     const matched = tasks.value.find((t) => t.task_code === step.demoTaskCode);
     if (matched) {
       if (step.openDesign) {
-        emit("open-task-design", matched);
+        emit("open-task-design", matched, step.designViewTab ?? "top");
       } else {
-        emit("open-task", matched.id);
+        emit("open-task", matched.id, step.taskSubTab ?? "info");
       }
       return;
     }
@@ -421,6 +542,13 @@ onMounted(() => {
                   : `当前演示任务 ${demoTaskCount} 个`
             }}
           </span>
+          <button
+            type="button"
+            class="btn-primary"
+            @click="emit('open-tab', 'wizard')"
+          >
+            新人用「新建向导」一条线走到底 →
+          </button>
           <button
             type="button"
             class="btn-secondary"
@@ -476,6 +604,16 @@ onMounted(() => {
               @click="goNext"
             >
               下一步 →
+            </button>
+            <button
+              v-if="activeStep.secondaryAuditCode"
+              type="button"
+              class="btn-secondary"
+              @click="
+                openDemoCase(activeStep.secondaryAuditCode!, { mode: 'task', subTab: 'audit' })
+              "
+            >
+              {{ activeStep.secondaryAuditLabel || "查看修正前后留痕" }}
             </button>
             <button
               type="button"
@@ -638,6 +776,68 @@ onMounted(() => {
               </ul>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- 5 artifact type demo cases live comparison matrix -->
+      <section class="overview-card" data-testid="guide-demo-cases-matrix">
+        <div class="overview-head">
+          <h3>5 大器物类型全流程演示案例（点击直达实际页面对照学习）</h3>
+        </div>
+        <div class="demo-cases-grid">
+          <article
+            v-for="item in DEMO_CASES"
+            :key="item.code"
+            class="demo-case-card"
+            :data-testid="`guide-case-${item.code}`"
+          >
+            <div class="case-head">
+              <span class="case-type-pill">{{ item.typeLabel }}</span>
+              <span class="case-code">{{ item.code }}</span>
+            </div>
+            <strong class="case-title">{{ item.title }}</strong>
+            <p class="case-highlight">{{ item.highlight }}</p>
+            <div v-if="item.failureFixBadge" class="case-fix-badge">
+              {{ item.failureFixBadge }}
+            </div>
+            <div class="case-actions">
+              <button
+                type="button"
+                class="case-link-btn"
+                @click="openDemoCase(item.code, { mode: 'design', viewTab: 'top' })"
+              >
+                取型/轮廓
+              </button>
+              <button
+                type="button"
+                class="case-link-btn"
+                @click="openDemoCase(item.code, { mode: 'design', viewTab: 'preview3d' })"
+              >
+                近似 3D
+              </button>
+              <button
+                type="button"
+                class="case-link-btn"
+                @click="openDemoCase(item.code, { mode: 'task', subTab: 'box' })"
+              >
+                箱体计算
+              </button>
+              <button
+                type="button"
+                class="case-link-btn"
+                @click="openDemoCase(item.code, { mode: 'task', subTab: 'trials' })"
+              >
+                试装记录
+              </button>
+              <button
+                type="button"
+                class="case-link-btn case-link-audit"
+                @click="openDemoCase(item.code, { mode: 'task', subTab: 'audit' })"
+              >
+                修正留痕
+              </button>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -1058,5 +1258,93 @@ onMounted(() => {
 .btn-secondary:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.demo-cases-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 10px;
+}
+
+.demo-case-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: #fafbfc;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.case-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.case-type-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.case-code {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.case-title {
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.case-highlight {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.case-fix-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+}
+
+.case-actions {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.case-link-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.case-link-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.case-link-audit {
+  border-color: #fdba74;
+  background: #fff7ed;
+  color: #9a3412;
 }
 </style>

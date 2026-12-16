@@ -12,9 +12,9 @@ import { expect, test, type Page } from "@playwright/test";
  */
 async function installTauriMock(
   page: Page,
-  options: { disableWebGL?: boolean } = {}
+  options: { disableWebGL?: boolean; failAutoCalibration?: boolean } = {}
 ): Promise<void> {
-  await page.addInitScript(({ disableWebGL }) => {
+  await page.addInitScript(({ disableWebGL, failAutoCalibration }) => {
     if (disableWebGL) {
       const origGetContext = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function (
@@ -235,8 +235,14 @@ async function installTauriMock(
     let materials = createStandardMaterials();
     let equipment = createStandardEquipment();
     let crates = createStandardCrates();
-    let tasks: Record<string, unknown>[] = [];
-    let projects: Record<string, unknown>[] = [];
+    const persistedTasks = window.sessionStorage.getItem("__ps_e2e_tasks__");
+    const persistedProjects = window.sessionStorage.getItem("__ps_e2e_projects__");
+    let tasks: Record<string, unknown>[] = persistedTasks ? JSON.parse(persistedTasks) : [];
+    let projects: Record<string, unknown>[] = persistedProjects ? JSON.parse(persistedProjects) : [];
+    function syncMockStorage(): void {
+      window.sessionStorage.setItem("__ps_e2e_tasks__", JSON.stringify(tasks));
+      window.sessionStorage.setItem("__ps_e2e_projects__", JSON.stringify(projects));
+    }
     let batches: Record<string, unknown>[] = [];
     let remnants: Record<string, unknown>[] = [];
     let loadingPlans: Record<string, unknown>[] = [];
@@ -244,15 +250,17 @@ async function installTauriMock(
     const backups: Record<string, unknown>[] = [];
     const invokedCommands: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 
-    let nextTaskId = 1;
-    let nextProjectId = 1;
+    let nextTaskId = tasks.reduce((m, t) => Math.max(m, Number(t.id || 0)), 0) + 1;
+    let nextProjectId = projects.reduce((m, p) => Math.max(m, Number(p.id || 0)), 0) + 1;
     let demoImported = false;
 
+    const storedWizardDraft = window.sessionStorage.getItem("__ps_e2e_wizard_draft__");
     const session: Record<string, unknown> = {
-      active_tab: "tasks",
+      active_tab: "wizard",
       selected_task_id: null,
       active_capture_project_id: null,
       task_draft_json: null,
+      wizard_draft_json: storedWizardDraft || null,
     };
 
     function makeProject(
@@ -594,27 +602,133 @@ async function installTauriMock(
                 {
                   id: 1,
                   task_id: task.id,
-                  fit_rating: "slightly_tight",
-                  gap_adjustment_mm: 1.5,
-                  applied_to_design: false,
-                  notes: "【演示】试装口沿略紧，建议外扩 +1.5 mm",
+                  recorded_at: now,
+                  fit_rating: "too_loose",
+                  gap_adjustment_mm: -2.0,
+                  notes:
+                    "【演示·失败记录】首次试装按 5.0 mm 间隙切样偏松晃动，建议收紧至 3.0 mm（-2.0 mm）。",
+                  operator: "演示账号",
                   photo_path: null,
                   photo_filename: null,
-                  recorded_by: "演示质检员",
+                  created_at: now,
+                },
+                {
+                  id: 2,
+                  task_id: task.id,
+                  recorded_at: now,
+                  fit_rating: "good",
+                  gap_adjustment_mm: 0.0,
+                  notes: "【演示·修正后复测】间隙改为 3.0 mm 后复测贴合稳固无晃动。",
+                  operator: "演示账号",
+                  photo_path: null,
+                  photo_filename: null,
                   created_at: now,
                 },
               ]
-            : [],
-        audit_logs: [
-          {
-            id: 1,
-            task_id: task.id,
-            action: "created",
-            actor: String(task.assignee || "测试员"),
-            detail: "创建包装设计任务",
-            created_at: now,
-          },
-        ],
+            : String(task.task_code || "").startsWith("DEMO-PS-V1-")
+              ? [
+                  {
+                    id: 10 + Number(task.id),
+                    task_id: task.id,
+                    recorded_at: now,
+                    fit_rating: task.task_code === "DEMO-PS-V1-VASE" ? "slightly_tight" : "good",
+                    gap_adjustment_mm: task.task_code === "DEMO-PS-V1-VASE" ? 1.0 : 0.0,
+                    notes: `【演示】${String(task.artifact_name)}试装记录`,
+                    operator: "演示账号",
+                    photo_path: null,
+                    photo_filename: null,
+                    created_at: now,
+                  },
+                ]
+              : [],
+        audit_logs: (() => {
+          const logs: Record<string, unknown>[] = [
+            {
+              id: 1,
+              task_id: task.id,
+              action: "created",
+              actor: String(task.assignee || "测试员"),
+              material_name: "",
+              material_status: "",
+              reason: "创建包装设计任务",
+              details_json: null,
+              created_at: now,
+            },
+          ];
+          if (task.task_code === "DEMO-PS-V1-BOWL") {
+            logs.unshift({
+              id: 201,
+              task_id: task.id,
+              action: "trial_gap_applied",
+              actor: "演示账号",
+              material_name: "无酸 EPE 珍珠棉",
+              material_status: "active",
+              reason: "失败修正：首件试装间隙 5.0 mm 过松晃动 → 调整 -2.0 mm 改为 3.0 mm",
+              details_json: JSON.stringify({
+                failure_fix: true,
+                failure_stage: "试装间隙过松",
+                before_label: "修正前间隙",
+                before_value: "5.0 mm（试装过松晃动）",
+                after_label: "修正后间隙",
+                after_value: "3.0 mm（复测贴合良好）",
+                delta_label: "修正差值",
+                delta_value: "-2.0 mm",
+                previous_offset_mm: 5.0,
+                gap_adjustment_mm: -2.0,
+                new_offset_mm: 3.0,
+                fix_summary: "根据首件试装反馈将全局外扩间隙从 5.0 mm 收紧至 3.0 mm",
+              }),
+              created_at: now,
+            });
+          } else if (task.task_code === "DEMO-PS-V1-ORNAMENT") {
+            logs.unshift({
+              id: 202,
+              task_id: task.id,
+              action: "contour_manual_fixed",
+              actor: "演示账号",
+              material_name: "无酸 EPE 珍珠棉",
+              material_status: "active",
+              reason: "失败修正：自动轮廓识别漏掉右侧凸耳（宽 142.0 mm）→ 人工补点修正至 160.0 mm",
+              details_json: JSON.stringify({
+                failure_fix: true,
+                failure_stage: "自动轮廓识别漏边",
+                before_label: "自动识别（漏右侧凸耳）",
+                before_value: "宽 142.0 mm · 面积 11280 mm² · 5 顶点",
+                after_label: "人工拖点修正后",
+                after_value: "宽 160.0 mm · 面积 12684 mm² · 6 顶点",
+                delta_label: "轮廓补全变化",
+                delta_value: "宽度 +18.0 mm · 面积 +1404 mm²",
+                before_bbox_width_mm: 142.0,
+                after_bbox_width_mm: 160.0,
+                fix_summary: "人工补点拉回右侧反光漏边并校验外扩 4.0 mm 安全间隙",
+              }),
+              created_at: now,
+            });
+          } else if (task.task_code === "DEMO-PS-V1-DING") {
+            logs.unshift({
+              id: 203,
+              task_id: task.id,
+              action: "calibration_fallback_fixed",
+              actor: "演示账号",
+              material_name: "无酸 EVA 泡棉",
+              material_status: "active",
+              reason: "失败修正：自动 ArUco 标定缺角（3/4 标记）→ 切换手动两点钢尺标定（0.80 px/mm）",
+              details_json: JSON.stringify({
+                failure_fix: true,
+                failure_stage: "自动标定缺角失败",
+                before_label: "首次自动 ArUco 标定",
+                before_value: "检出 3/4 标记（缺 ID=2）· 标定失败",
+                after_label: "改手动两点钢尺标定",
+                after_value: "100.0 mm = 80.0 px · 0.80 px/mm",
+                delta_label: "修正结果",
+                delta_value: "460.0 × 360.0 mm 外廓恢复精度",
+                fix_summary: "改用钢尺两点标定后完成轮廓提取与 50 mm EVA 分板",
+              }),
+              created_at: now,
+            });
+          }
+          return logs;
+        })(),
       };
     }
 
@@ -967,12 +1081,12 @@ async function installTauriMock(
           outer: [250, 160, 48],
           inner: [240, 150, 38],
           isVase: false,
-          trialCount: 0,
+          trialCount: 1,
         },
         {
           code: "DEMO-PS-V1-VASE",
           name: "【演示】三视图瓶体样件",
-          type: "立体器物",
+          type: "瓶体",
           status: "designing",
           l: 168,
           w: 168,
@@ -982,7 +1096,7 @@ async function installTauriMock(
           outer: [420, 360, 320],
           inner: [400, 340, 300],
           isVase: true,
-          trialCount: 0,
+          trialCount: 1,
         },
         {
           code: "DEMO-PS-V1-BOWL",
@@ -996,8 +1110,8 @@ async function installTauriMock(
           boxJson: legacyPartialBoxJson,
           outer: [190, 146, 80],
           inner: [180, 136, 70],
-          isVase: false,
-          trialCount: 1,
+          isVase: true,
+          trialCount: 2,
         },
         {
           code: "DEMO-PS-V1-ORNAMENT",
@@ -1011,13 +1125,13 @@ async function installTauriMock(
           boxJson: fullBoxJson,
           outer: [320, 260, 200],
           inner: [300, 240, 180],
-          isVase: false,
+          isVase: true,
           trialCount: 1,
         },
         {
           code: "DEMO-PS-V1-DING",
           name: "【演示】大件青铜鼎样件",
-          type: "大件青铜器",
+          type: "青铜大件",
           status: "packed",
           l: 480,
           w: 420,
@@ -1026,7 +1140,7 @@ async function installTauriMock(
           boxJson: fullBoxJson,
           outer: [560, 520, 480],
           inner: [540, 500, 460],
-          isVase: false,
+          isVase: true,
           trialCount: 1,
         },
       ];
@@ -1296,8 +1410,12 @@ async function installTauriMock(
     w.__PACKSTUDIO_E2E_COMMANDS__ = invokedCommands;
     w.__TAURI_INTERNALS__ = {
       transformCallback: () => 0,
-      invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
-        invokedCommands.push({ cmd, args });
+      invoke: async (
+        cmd: string,
+        args: Record<string, unknown> = {},
+        opts?: { headers?: Record<string, string> }
+      ) => {
+        invokedCommands.push({ cmd, args: args && typeof args === "object" ? args : {} });
         switch (cmd) {
           case "get_app_info":
             return {
@@ -1341,6 +1459,518 @@ async function installTauriMock(
           case "save_task_draft":
             session.task_draft_json = args.draftJson ?? null;
             return null;
+          case "save_wizard_draft":
+            session.wizard_draft_json = args.draftJson ?? null;
+            if (args.draftJson) {
+              window.sessionStorage.setItem("__ps_e2e_wizard_draft__", String(args.draftJson));
+            } else {
+              window.sessionStorage.removeItem("__ps_e2e_wizard_draft__");
+            }
+            syncMockStorage();
+            return null;
+          case "update_task": {
+            const found = tasks.find((t) => t.id === args.id);
+            const input = (args.input ?? {}) as Record<string, unknown>;
+            if (found) {
+              Object.assign(found, input, { updated_at: now });
+              return makeTaskDetail(found);
+            }
+            throw new Error(`Task not found: ${String(args.id)}`);
+          }
+          case "save_task_box_design": {
+            const input = (args.input ?? {}) as Record<string, unknown>;
+            const found = tasks.find((t) => t.id === input.task_id);
+            if (found) {
+              const l0 = Number(input.liner_length_mm || 200);
+              const w0 = Number(input.liner_width_mm || 150);
+              const h0 = Number(input.liner_height_mm || 120);
+              const bs = Number(input.side_buffer_mm || 20);
+              const bv = Number(input.vertical_buffer_mm ?? bs);
+              const wt = Number(input.wall_thickness_mm || 10);
+              Object.assign(found, {
+                unit_inner_length_mm: l0 + 2 * bs,
+                unit_inner_width_mm: w0 + 2 * bs,
+                unit_inner_height_mm: h0 + 2 * bv,
+                unit_outer_length_mm: l0 + 2 * bs + 2 * wt,
+                unit_outer_width_mm: w0 + 2 * bs + 2 * wt,
+                unit_outer_height_mm: h0 + 2 * bv + 2 * wt,
+                box_type: String(input.selected_box_type || "clamshell_case"),
+                has_box_design: true,
+                updated_at: now,
+              });
+              return makeTaskDetail(found);
+            }
+            throw new Error(`Task not found: ${String(input.task_id)}`);
+          }
+          case "import_capture_photo": {
+            const pid = Number(opts?.headers?.["x-project-id"] || 1);
+            const fname = decodeURIComponent(opts?.headers?.["x-photo-filename"] || "top.png");
+            const proj = projects.find((p) => p.id === pid) ?? makeProject(pid, "向导项目");
+            Object.assign(proj, {
+              photo_path: `/tmp/${fname}`,
+              photo_filename: fname,
+              photo_width_px: 480,
+              photo_height_px: 360,
+            });
+            return {
+              project: proj,
+              inspect: {
+                width_px: 480,
+                height_px: 360,
+                suggested_threshold: 128,
+                suggested_foreground_mode: "dark",
+              },
+            };
+          }
+          case "import_capture_view_photo": {
+            const pid = Number(opts?.headers?.["x-project-id"] || 1);
+            const viewKind = opts?.headers?.["x-view-kind"] || "front";
+            const fname = decodeURIComponent(opts?.headers?.["x-photo-filename"] || `${viewKind}.png`);
+            const proj = projects.find((p) => p.id === pid) ?? makeProject(pid, "向导项目");
+            if (viewKind === "front") {
+              Object.assign(proj, {
+                front_photo_path: `/tmp/${fname}`,
+                front_photo_filename: fname,
+                front_photo_width_px: 480,
+                front_photo_height_px: 360,
+              });
+            } else {
+              Object.assign(proj, {
+                side_photo_path: `/tmp/${fname}`,
+                side_photo_filename: fname,
+                side_photo_width_px: 480,
+                side_photo_height_px: 360,
+              });
+            }
+            return {
+              project: proj,
+              inspect: {
+                width_px: 480,
+                height_px: 360,
+                suggested_threshold: 128,
+                suggested_foreground_mode: "dark",
+              },
+            };
+          }
+          case "auto_calibrate_capture_photo": {
+            const pid = Number(args.projectId || 1);
+            const proj = projects.find((p) => p.id === pid) ?? makeProject(pid, "向导项目");
+            if (failAutoCalibration) {
+              return {
+                project: proj,
+                calibration: {
+                  success: false,
+                  failure_reason: "未完整检出四角 ArUco 标记（检出 2/4），请改用手动两点标定。",
+                  unit: "mm",
+                  aruco_dict: "DICT_4X4_50",
+                  board_preset: String(args.boardPreset || "A3"),
+                  marker_center_dx_mm: Number(args.markerCenterDxMm || 600),
+                  marker_center_dy_mm: Number(args.markerCenterDyMm || 400),
+                  detected_marker_ids: [0, 1],
+                  missing_marker_ids: [2, 3],
+                  detected_markers: [],
+                  quality: {
+                    passed: false,
+                    blur: { passed: true, laplacian_var: 120, threshold: 50 },
+                    glare: { passed: true, overexposed_ratio: 0.01, threshold: 0.15, luma_threshold: 245 },
+                    markers: { passed: false, detected_count: 2, required_count: 4, detected_ids: [0, 1], missing_ids: [2, 3] },
+                    issues: [],
+                  },
+                  rectified_image_path: null,
+                  rectified_width_px: null,
+                  rectified_height_px: null,
+                  px_per_mm: null,
+                  mm_per_px: null,
+                  homography_matrix: null,
+                  reprojection_error_px: null,
+                  inspect: null,
+                },
+              };
+            }
+            Object.assign(proj, { px_per_mm: 2.0, calibration_mode: "auto" });
+            return {
+              project: proj,
+              calibration: {
+                success: true,
+                failure_reason: null,
+                unit: "mm",
+                aruco_dict: "DICT_4X4_50",
+                board_preset: String(args.boardPreset || "A3"),
+                marker_center_dx_mm: Number(args.markerCenterDxMm || 600),
+                marker_center_dy_mm: Number(args.markerCenterDyMm || 400),
+                detected_marker_ids: [0, 1, 2, 3],
+                missing_marker_ids: [],
+                detected_markers: [],
+                quality: {
+                  passed: true,
+                  blur: { passed: true, laplacian_var: 180, threshold: 50 },
+                  glare: { passed: true, overexposed_ratio: 0.01, threshold: 0.15, luma_threshold: 245 },
+                  markers: { passed: true, detected_count: 4, required_count: 4, detected_ids: [0, 1, 2, 3], missing_ids: [] },
+                  issues: [],
+                },
+                rectified_image_path: null,
+                rectified_width_px: 480,
+                rectified_height_px: 360,
+                px_per_mm: 2.0,
+                mm_per_px: 0.5,
+                homography_matrix: null,
+                reprojection_error_px: 0.25,
+                inspect: null,
+              },
+            };
+          }
+          case "calibrate_capture_scale": {
+            const p1 = (args.point1Px as [number, number]) || [40, 310];
+            const p2 = (args.point2Px as [number, number]) || [240, 310];
+            const actualLen = Number(args.actualLengthMm || 100);
+            const dist = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) || 200;
+            const pxPerMm = dist / actualLen;
+            return {
+              pixel_distance_px: dist,
+              actual_length_mm: actualLen,
+              px_per_mm: pxPerMm,
+              mm_per_px: 1 / pxPerMm,
+            };
+          }
+          case "extract_capture_contour":
+          case "extract_view_contour": {
+            const off = Number(args.offsetMm ?? 4);
+            const basePoly: [number, number][] = [
+              [45, 35],
+              [195, 35],
+              [195, 155],
+              [45, 155],
+            ];
+            const offPoly: [number, number][] = [
+              [45 - off, 35 - off],
+              [195 + off, 35 - off],
+              [195 + off, 155 + off],
+              [45 - off, 155 + off],
+            ];
+            return {
+              unit: "mm",
+              image_width_px: 480,
+              image_height_px: 360,
+              image_width_mm: 240,
+              image_height_mm: 180,
+              px_per_mm: Number(args.pxPerMm || 2.0),
+              base_px_per_mm: Number(args.pxPerMm || 2.0),
+              height_compensation: null,
+              threshold: Number(args.threshold || 128),
+              foreground_mode: String(args.foregroundMode || "auto"),
+              resolved_foreground_mode: "dark",
+              candidate_contour_count: 1,
+              offset_mm: off,
+              tolerance_mm: Number(args.toleranceMm || 0.5),
+              is_manual_edited: false,
+              base_contour: {
+                raw_point_count: 4,
+                simplified_point_count: 4,
+                max_error_mm: 0,
+                area_mm2: 18000,
+                perimeter_mm: 540,
+                bbox_mm: {
+                  min_x_mm: 45,
+                  min_y_mm: 35,
+                  max_x_mm: 195,
+                  max_y_mm: 155,
+                  width_mm: 150,
+                  height_mm: 120,
+                },
+                obb_mm: { length_mm: 150, width_mm: 120, angle_deg: 0, corners_mm: basePoly },
+                polyline_mm: basePoly,
+                control_points_mm: basePoly,
+                bezier_segments_mm: [],
+              },
+              offset_contour: {
+                raw_point_count: 4,
+                simplified_point_count: 4,
+                max_error_mm: 0,
+                area_mm2: (150 + 2 * off) * (120 + 2 * off),
+                perimeter_mm: 2 * (150 + 120 + 4 * off),
+                bbox_mm: {
+                  min_x_mm: 45 - off,
+                  min_y_mm: 35 - off,
+                  max_x_mm: 195 + off,
+                  max_y_mm: 155 + off,
+                  width_mm: 150 + 2 * off,
+                  height_mm: 120 + 2 * off,
+                },
+                obb_mm: {
+                  length_mm: 150 + 2 * off,
+                  width_mm: 120 + 2 * off,
+                  angle_deg: 0,
+                  corners_mm: offPoly,
+                },
+                polyline_mm: offPoly,
+                control_points_mm: offPoly,
+                bezier_segments_mm: [],
+              },
+            };
+          }
+          case "extract_height_profile": {
+            const h = Number(args.artifactHeightMm || 120);
+            const t = Number(args.sheetThicknessMm || 30);
+            const cnt = Math.max(1, Math.ceil(h / t));
+            const scales = Array.from({ length: cnt }, (_, idx) => {
+              const s = Math.max(0.5, Number((1 - idx * 0.12).toFixed(2)));
+              return {
+                layer_index: idx + 1,
+                layer_code: `L${idx + 1}`,
+                z_start_mm: idx * t,
+                z_end_mm: (idx + 1) * t,
+                height_ratio_start: idx / cnt,
+                height_ratio_end: (idx + 1) / cnt,
+                front_width_mm: 150 * s,
+                side_width_mm: 150 * s,
+                scale_x_ratio: s,
+                scale_y_ratio: s,
+                scale_ratio: s,
+                scale_source: "auto_profile",
+              };
+            });
+            return {
+              success: true,
+              fallback_to_manual: false,
+              failure_reason: null,
+              unit: "mm",
+              mode: "dual_view",
+              artifact_height_mm: h,
+              sheet_thickness_mm: t,
+              layer_count: cnt,
+              front_height_mm: h,
+              front_max_width_mm: 150,
+              side_height_mm: h,
+              side_max_width_mm: 150,
+              measured_height_mm: h,
+              warnings: [],
+              front_profile_samples: [],
+              side_profile_samples: [],
+              layer_scales: scales,
+            };
+          }
+          case "generate_layer_plan": {
+            const h = Number(args.artifactHeightMm || 120);
+            const t = Number(args.sheetThicknessMm || 30);
+            const off = Number(args.defaultOffsetMm ?? 4);
+            const cnt = Math.max(1, Math.ceil(h / t));
+            const scales = (args.profileLayerScales as Array<{ scale_ratio: number }> | null) ?? null;
+            const layers = Array.from({ length: cnt }, (_, idx) => {
+              const ratio = scales?.[idx]?.scale_ratio ?? 1.0;
+              const w = Math.round((150 * ratio + 2 * off) * 10) / 10;
+              const d = Math.round((120 * ratio + 2 * off) * 10) / 10;
+              const poly: [number, number][] = [
+                [0, 0],
+                [w, 0],
+                [w, d],
+                [0, d],
+              ];
+              return {
+                layer_index: idx + 1,
+                layer_code: `L${idx + 1}`,
+                z_start_mm: idx * t,
+                z_end_mm: (idx + 1) * t,
+                thickness_mm: t,
+                scale_ratio: ratio,
+                scale_x_ratio: ratio,
+                scale_y_ratio: ratio,
+                scale_source: scales ? "auto_profile" : "default",
+                offset_mm: off,
+                bbox_mm: {
+                  min_x_mm: 0,
+                  min_y_mm: 0,
+                  max_x_mm: w,
+                  max_y_mm: d,
+                  width_mm: w,
+                  height_mm: d,
+                },
+                area_mm2: Math.round(w * d),
+                perimeter_mm: Math.round(2 * (w + d)),
+                raw_vertex_count: 4,
+                polyline_mm: poly,
+                bezier_segments_mm: [],
+                support_blocks: [],
+              };
+            });
+            return {
+              unit: "mm",
+              artifact_height_mm: h,
+              sheet_thickness_mm: t,
+              layer_count: cnt,
+              total_liner_height_mm: cnt * t,
+              height_excess_mm: cnt * t - h,
+              default_offset_mm: off,
+              tolerance_mm: Number(args.toleranceMm || 0.5),
+              layers,
+            };
+          }
+          case "nest_layers": {
+            const layers = (args.layers as Array<Record<string, unknown>>) || [];
+            const sl = Number(args.sheetLengthMm || 1200);
+            const sw = Number(args.sheetWidthMm || 1000);
+            const margin = Number(args.marginMm || 10);
+            const gap = Number(args.partGapMm || 10);
+            let x = margin;
+            const y = margin;
+            let usedArea = 0;
+            const parts = layers.map((lyr, idx) => {
+              const bb = (lyr.bbox_mm as { width_mm: number; height_mm: number }) || {
+                width_mm: 160,
+                height_mm: 130,
+              };
+              const pw = bb.width_mm;
+              const ph = bb.height_mm;
+              const px = x;
+              x += pw + gap;
+              usedArea += pw * ph;
+              return {
+                layer_index: idx + 1,
+                layer_code: String(lyr.layer_code || `L${idx + 1}`),
+                sheet_index: 1,
+                x_mm: px,
+                y_mm: y,
+                placed_width_mm: pw,
+                placed_height_mm: ph,
+                rotation_deg: 0,
+                thickness_mm: Number(lyr.thickness_mm || 30),
+                offset_mm: Number(lyr.offset_mm || 4),
+                scale_ratio: Number(lyr.scale_ratio || 1),
+                z_start_mm: Number(lyr.z_start_mm || 0),
+                z_end_mm: Number(lyr.z_end_mm || 30),
+                area_mm2: pw * ph,
+                perimeter_mm: 2 * (pw + ph),
+                bbox_mm: {
+                  min_x_mm: px,
+                  min_y_mm: y,
+                  max_x_mm: px + pw,
+                  max_y_mm: y + ph,
+                  width_mm: pw,
+                  height_mm: ph,
+                },
+                placed_polyline_mm: [
+                  [px, y],
+                  [px + pw, y],
+                  [px + pw, y + ph],
+                  [px, y + ph],
+                ],
+              };
+            });
+            const sheetArea = sl * sw;
+            const util = Math.round((usedArea / sheetArea) * 1000) / 10;
+            return {
+              unit: "mm",
+              sheet_length_mm: sl,
+              sheet_width_mm: sw,
+              margin_mm: margin,
+              part_gap_mm: gap,
+              kerf_mm: Number(args.kerfMm || 0.2),
+              effective_gap_mm: gap,
+              allow_rotation: true,
+              total_layers: layers.length,
+              placed_count: layers.length,
+              unplaced_count: 0,
+              sheet_count: 1,
+              split_required: false,
+              has_unplaced: false,
+              total_sheet_area_mm2: sheetArea,
+              total_contour_area_mm2: usedArea,
+              total_bbox_area_mm2: usedArea,
+              overall_utilization_pct: util,
+              overall_bbox_utilization_pct: util,
+              collision_check: {
+                passed: true,
+                overlap_pair_count: 0,
+                out_of_bounds_count: 0,
+                min_clearance_mm: gap,
+              },
+              messages: [],
+              unplaced_layers: [],
+              sheets: [
+                {
+                  sheet_index: 1,
+                  sheet_code: "S1",
+                  sheet_length_mm: sl,
+                  sheet_width_mm: sw,
+                  sheet_area_mm2: sheetArea,
+                  part_count: parts.length,
+                  used_contour_area_mm2: usedArea,
+                  used_bbox_area_mm2: usedArea,
+                  utilization_pct: util,
+                  bbox_utilization_pct: util,
+                  collision_check: {
+                    passed: true,
+                    overlap_pair_count: 0,
+                    out_of_bounds_count: 0,
+                    min_clearance_mm: gap,
+                  },
+                  parts,
+                },
+              ],
+            };
+          }
+          case "get_nesting_batch_detail": {
+            const found = batches.find((b) => b.id === Number(args.batchId)) ?? batches[0];
+            return {
+              batch: found,
+              result_json: JSON.stringify({
+                unit: "mm",
+                cost_scope: "material_only",
+                cost_scope_note: "仅材料费",
+                sheet_length_mm: 2000,
+                sheet_width_mm: 1200,
+                margin_mm: 10,
+                part_gap_mm: 10,
+                kerf_mm: 0.2,
+                effective_gap_mm: 10,
+                allow_rotation: true,
+                task_count: 3,
+                group_count: 1,
+                total_sheet_count: 2,
+                total_placed_count: 6,
+                total_unplaced_count: 0,
+                has_unplaced: false,
+                total_allocated_area_mm2: 960000,
+                total_allocated_area_m2: 0.96,
+                total_contour_area_mm2: 680000,
+                total_bbox_area_mm2: 710000,
+                total_material_cost_cny: 84.48,
+                overall_utilization_pct: 70.8,
+                overall_bbox_utilization_pct: 74.2,
+                comparison: {
+                  batch_total_sheets: 2,
+                  single_task_total_sheets: 3,
+                  sheets_saved: 1,
+                  batch_overall_utilization_pct: 70.8,
+                  single_task_overall_utilization_pct: 52.0,
+                  utilization_gain_pct: 18.8,
+                  batch_overall_bbox_utilization_pct: 74.2,
+                  single_task_overall_bbox_utilization_pct: 55.0,
+                  bbox_utilization_gain_pct: 19.2,
+                  single_task_total_area_mm2: 1440000,
+                  single_task_total_area_m2: 1.44,
+                  sheet_area_saved_mm2: 480000,
+                  sheet_area_saved_m2: 0.48,
+                  single_task_total_material_cost_cny: 126.72,
+                  material_cost_saved_cny: 42.24,
+                },
+                collision_check: {
+                  passed: true,
+                  overlap_pair_count: 0,
+                  out_of_bounds_count: 0,
+                  min_clearance_mm: 10,
+                },
+                has_unfinalized_tasks: false,
+                unfinalized_tasks: [],
+                has_unpriced_materials: false,
+                warnings: [],
+                messages: [],
+                unplaced_parts: [],
+                groups: [],
+                task_allocations: [],
+              }),
+              tasks: [],
+            };
+          }
           case "list_tasks":
             return [...tasks];
           case "get_task_detail": {
@@ -1419,6 +2049,7 @@ async function installTauriMock(
               updated_at: now,
             };
             tasks.unshift(created);
+            syncMockStorage();
             return makeTaskDetail(created);
           }
           case "list_materials":
@@ -1449,6 +2080,7 @@ async function installTauriMock(
             const found = projects.find((p) => p.id === input.id);
             if (found) {
               Object.assign(found, input, { updated_at: now });
+              syncMockStorage();
               return found;
             }
             return makeProject(Number(input.id || 1), String(input.name || "默认取型项目"));
@@ -1787,6 +2419,7 @@ async function installTauriMock(
 }
 
 const ALL_TABS: Array<{ label: string; expectedHeading: RegExp }> = [
+  { label: "新建向导", expectedHeading: /新建包装任务向导/ },
   { label: "任务", expectedHeading: /包装设计任务/ },
   { label: "取型", expectedHeading: /标定与透视校正/ },
   { label: "拼板批次", expectedHeading: /多任务拼板排版与耗材分摊|生产批次详情/ },
@@ -2058,6 +2691,202 @@ test("Three-view approximate 3D visual hull preview: missing-view prompt, bottle
   await expect(page.getByTestId("vh-stl-export-receipt")).toContainText(
     "近似模型-三视图生成-非测量级.stl"
   );
+
+  expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
+  expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);
+});
+
+test("Newcomer wizard end-to-end: default entry, zero advanced settings & zero parameter inputs, reaches job sheet PDF", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(`${err.name}: ${err.message}`);
+  });
+
+  await installTauriMock(page);
+  await page.goto("/");
+
+  // Default entry must be 「新建向导」
+  await expect(page.getByRole("tab", { name: "新建向导", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+  await expect(page.getByTestId("wizard-step-1")).toBeVisible();
+
+  // Step 1: pick artifact type (瓶体) — zero inputs
+  await expect(page.locator("[data-testid='wizard-step-1'] input[type='text'], [data-testid='wizard-step-1'] input[type='number']")).toHaveCount(0);
+  await page.getByTestId("wizard-type-vase").click();
+  await expect(page.getByTestId("wizard-step-1")).toContainText("无酸 EPE 珍珠棉");
+  await expect(page.getByTestId("wizard-step-1")).toContainText("30 mm");
+  await page.getByTestId("wizard-next-step1").click();
+
+  // Step 2: 3-view prompt & sample photo import — zero text/number inputs
+  await expect(page.getByTestId("wizard-step-2")).toBeVisible();
+  await expect(page.getByTestId("wizard-view-card-top")).toContainText("必传");
+  await expect(page.getByTestId("wizard-view-card-front")).toContainText("必传");
+  await expect(page.getByTestId("wizard-view-card-side")).toContainText("必传");
+  await page.getByTestId("wizard-load-sample-photos").click();
+  await expect(page.getByTestId("wizard-next-step2")).toBeEnabled();
+  await page.getByTestId("wizard-next-step2").click();
+
+  // Step 3: auto calibration & contour extraction succeeds without manual panel or inputs
+  await expect(page.getByTestId("wizard-step-3")).toBeVisible();
+  await expect(page.getByTestId("wizard-calib-success")).toBeVisible();
+  await expect(page.getByTestId("wizard-manual-fix-panel")).toHaveCount(0);
+  await expect(page.getByTestId("wizard-advanced-body")).toHaveCount(0);
+  await page.getByTestId("wizard-next-step3").click();
+
+  // Step 4: automatic layering & nesting
+  await expect(page.getByTestId("wizard-step-4")).toBeVisible();
+  await expect(page.getByTestId("wizard-step-4")).toContainText("零重叠零越界校验通过");
+  await page.getByTestId("wizard-next-step4").click();
+
+  // Step 5: preview confirmation (approx 3D + box dims + material usage) with Advanced Settings collapsed
+  await expect(page.getByTestId("wizard-step-5")).toBeVisible();
+  await expect(page.getByTestId("wizard-preview-3d")).toContainText("近似三维预览");
+  await expect(page.getByTestId("wizard-preview-box")).toContainText("GB/T 23862");
+  await expect(page.getByTestId("wizard-preview-material")).toContainText("无酸 EPE 珍珠棉");
+  await expect(page.getByTestId("wizard-advanced-body")).toHaveCount(0);
+  await page.getByTestId("wizard-next-step5").click();
+
+  // Step 6: generate job sheet PDF
+  await expect(page.getByTestId("wizard-step-6")).toBeVisible();
+  await page.getByTestId("wizard-generate-jobsheet-btn").click();
+  await expect(page.getByTestId("wizard-jobsheet-receipt")).toContainText(
+    "packstudio-e2e-jobsheet.pdf"
+  );
+
+  expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
+  expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);
+});
+
+test("Wizard advanced settings live preview, mid-way draft save/resume, and auto-calibration failure manual fallback", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(`${err.name}: ${err.message}`);
+  });
+
+  // Start with auto-calibration failure enabled to verify manual correction appears ONLY on failure
+  await installTauriMock(page, { failAutoCalibration: true });
+  await page.goto("/");
+
+  await page.getByTestId("wizard-type-flat_painting").click();
+  await page.getByTestId("wizard-next-step1").click();
+  await page.getByTestId("wizard-load-sample-photos").click();
+  await page.getByTestId("wizard-next-step2").click();
+
+  // Step 3 must display manual fix panel on auto-calibration failure
+  await expect(page.getByTestId("wizard-manual-fix-panel")).toBeVisible();
+  const stage = page.locator(".stage-canvas-wrap");
+  const box = await stage.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.click(box!.x + box!.width * 0.15, box!.y + box!.height * 0.85);
+  await page.mouse.click(box!.x + box!.width * 0.65, box!.y + box!.height * 0.85);
+  await page.getByTestId("wizard-apply-manual-calib").click();
+  await expect(page.getByTestId("wizard-calib-success")).toBeVisible();
+
+  await page.getByTestId("wizard-next-step3").click();
+  await page.getByTestId("wizard-next-step4").click();
+  await expect(page.getByTestId("wizard-step-5")).toBeVisible();
+
+  // Expand Advanced Settings and verify live preview update on box outer dimensions
+  const beforeOuter = await page.getByTestId("wizard-box-outer-dims").textContent();
+  await page.getByTestId("wizard-advanced-toggle").click();
+  await expect(page.getByTestId("wizard-advanced-body")).toBeVisible();
+  await page.getByTestId("adv-side-buffer-mm").fill("45");
+  await expect(page.getByTestId("wizard-box-outer-dims")).not.toHaveText(beforeOuter || "");
+
+  // Save draft mid-way and exit to Tasks, then reload and resume draft
+  await page.getByTestId("wizard-save-draft-btn").click();
+  await expect(page.getByRole("tab", { name: "任务", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+
+  await page.reload();
+  await expect(page.getByTestId("wizard-draft-banner")).toBeVisible();
+  await page.getByTestId("wizard-resume-draft-btn").click();
+  await expect(page.getByTestId("wizard-step-5")).toBeVisible();
+
+  expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
+  expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);
+});
+
+test("Enriched 5 demo cases failure-to-fix records & workflow guide direct case deep links", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(`${err.name}: ${err.message}`);
+  });
+
+  await installTauriMock(page);
+  await page.goto("/");
+
+  // Import demo dataset
+  await page.getByRole("tab", { name: "设置与关于", exact: true }).click();
+  await page.getByRole("button", { name: "导入演示数据（保留现有任务）" }).click();
+  await expect(page.locator("main")).toContainText("已导入完整流程演示数据");
+
+  // Open Workflow Guide and verify 5-case matrix + direct deep links
+  await page.getByRole("tab", { name: "使用流程", exact: true }).click();
+  await expect(page.getByTestId("guide-demo-cases-matrix")).toBeVisible();
+  for (const code of [
+    "DEMO-PS-V1-FLAT",
+    "DEMO-PS-V1-BOWL",
+    "DEMO-PS-V1-VASE",
+    "DEMO-PS-V1-ORNAMENT",
+    "DEMO-PS-V1-DING",
+  ]) {
+    await expect(page.getByTestId(`guide-case-${code}`)).toBeVisible();
+  }
+
+  // Case 1 failure->fix: BOWL gap 5.0 mm -> 3.0 mm
+  await page
+    .getByTestId("guide-case-DEMO-PS-V1-BOWL")
+    .getByRole("button", { name: "试装记录" })
+    .click();
+  await expect(page.getByRole("tab", { name: "任务", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+  await expect(page.getByTestId("trials-failure-fix-summary")).toContainText("5.0 mm");
+  await expect(page.getByTestId("trials-failure-fix-summary")).toContainText("3.0 mm");
+  await expect(page.getByTestId("trials-failure-fix-summary")).toContainText("-2.0 mm");
+
+  // Case 2 failure->fix: ORNAMENT contour missed edge 142.0 mm -> 160.0 mm
+  await page.getByRole("tab", { name: "使用流程", exact: true }).click();
+  await page
+    .getByTestId("guide-case-DEMO-PS-V1-ORNAMENT")
+    .getByRole("button", { name: "修正留痕" })
+    .click();
+  await expect(page.getByTestId("task-failure-fix-summary")).toContainText("142.0 mm");
+  await expect(page.getByTestId("task-failure-fix-summary")).toContainText("160.0 mm");
+
+  // Step 9 deep link directly recalls demo crate loading plan
+  await page.getByRole("tab", { name: "使用流程", exact: true }).click();
+  await page.locator(".flow-chip", { hasText: "外箱装载" }).click();
+  await page.getByRole("button", { name: /打开演示装载单/ }).first().click();
+  await expect(page.getByRole("tab", { name: "外箱装载", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+  await expect(page.locator("svg.floor-svg")).toBeVisible();
 
   expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
   expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);

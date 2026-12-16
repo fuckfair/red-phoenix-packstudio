@@ -8,6 +8,7 @@ import CrateLoadingWorkspace from "./components/CrateLoadingWorkspace.vue";
 import EquipmentWorkspace from "./components/EquipmentWorkspace.vue";
 import GlobalFeedbackOverlay from "./components/GlobalFeedbackOverlay.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
+import NewTaskWizardWorkspace from "./components/NewTaskWizardWorkspace.vue";
 import SettingsWorkspace from "./components/SettingsWorkspace.vue";
 import TasksWorkspace from "./components/TasksWorkspace.vue";
 import WorkflowGuideWorkspace from "./components/WorkflowGuideWorkspace.vue";
@@ -18,12 +19,14 @@ import {
   fetchWorkspaceSession,
   saveWorkspaceSession,
   type AppRuntimeInfo,
+  type CaptureViewTab,
   type DatabaseStatus,
   type PackagingTask,
   type SidecarVersionInfo,
 } from "./lib/tauri";
 
 type TabKey =
+  | "wizard"
   | "tasks"
   | "capture"
   | "batch_nesting"
@@ -34,12 +37,15 @@ type TabKey =
   | "guide"
   | "settings";
 
+type TaskSubTab = "info" | "box" | "trials" | "audit";
+
 interface TabItem {
   key: TabKey;
   label: string;
 }
 
 const tabs: TabItem[] = [
+  { key: "wizard", label: "新建向导" },
   { key: "tasks", label: "任务" },
   { key: "capture", label: "取型" },
   { key: "batch_nesting", label: "拼板批次" },
@@ -51,12 +57,16 @@ const tabs: TabItem[] = [
   { key: "settings", label: "设置与关于" },
 ];
 
-const activeTab = ref<TabKey>("tasks");
+const activeTab = ref<TabKey>("wizard");
 const selectedTaskId = ref<number | null>(null);
+const activeTaskSubTab = ref<TaskSubTab | null>(null);
 const activeCaptureProjectId = ref<number | null>(null);
+const activeCaptureViewTab = ref<CaptureViewTab | null>(null);
 const recoveredTaskDraftJson = ref<string | null>(null);
+const recoveredWizardDraftJson = ref<string | null>(null);
 const pendingBatchTaskIds = ref<number[]>([]);
 const activeBatchRecallId = ref<number | null>(null);
+const activeLoadingPlanId = ref<number | null>(null);
 const activeReportMonth = ref<string | null>(null);
 const sessionReady = ref<boolean>(false);
 const restoreEpoch = ref<number>(0);
@@ -76,19 +86,22 @@ function persistSession(): void {
     selected_task_id: selectedTaskId.value,
     active_capture_project_id: activeCaptureProjectId.value,
     task_draft_json: recoveredTaskDraftJson.value,
+    wizard_draft_json: recoveredWizardDraftJson.value,
   }).catch(() => {
     // Non-fatal; next state transition will retry
   });
 }
 
-function handleOpenTaskDesign(task: PackagingTask): void {
+function handleOpenTaskDesign(task: PackagingTask, viewTab?: CaptureViewTab | null): void {
   selectedTaskId.value = task.id;
   activeCaptureProjectId.value = task.capture_project_id;
+  activeCaptureViewTab.value = viewTab ?? null;
   activeTab.value = "capture";
 }
 
-function handleBackToTask(taskId: number): void {
+function handleBackToTask(taskId: number, subTab?: TaskSubTab | null): void {
   selectedTaskId.value = taskId;
+  activeTaskSubTab.value = subTab ?? null;
   activeTab.value = "tasks";
 }
 
@@ -101,6 +114,11 @@ function handleOpenBatchNesting(taskIds: number[]): void {
 function handleOpenBatchRecord(batchId: number): void {
   activeBatchRecallId.value = batchId;
   activeTab.value = "batch_nesting";
+}
+
+function handleOpenLoadingPlan(planId: number): void {
+  activeLoadingPlanId.value = planId;
+  activeTab.value = "crate_loading";
 }
 
 function handleOpenReports(month: string): void {
@@ -121,12 +139,20 @@ function handleTaskDraftChanged(draftJson: string | null): void {
   recoveredTaskDraftJson.value = draftJson;
 }
 
+function handleWizardDraftChanged(draftJson: string | null): void {
+  recoveredWizardDraftJson.value = draftJson;
+}
+
 function handleDataRestored(): void {
   selectedTaskId.value = null;
+  activeTaskSubTab.value = null;
   activeCaptureProjectId.value = null;
+  activeCaptureViewTab.value = null;
   recoveredTaskDraftJson.value = null;
+  recoveredWizardDraftJson.value = null;
   pendingBatchTaskIds.value = [];
   activeBatchRecallId.value = null;
+  activeLoadingPlanId.value = null;
   activeReportMonth.value = null;
   restoreEpoch.value += 1;
   void loadDatabaseStatus();
@@ -171,6 +197,7 @@ async function restoreWorkspaceSession(): Promise<void> {
     selectedTaskId.value = session.selected_task_id;
     activeCaptureProjectId.value = session.active_capture_project_id;
     recoveredTaskDraftJson.value = session.task_draft_json;
+    recoveredWizardDraftJson.value = session.wizard_draft_json ?? null;
   } catch {
     // Fallback to defaults if session table unavailable
   } finally {
@@ -256,24 +283,37 @@ onMounted(() => {
       role="tabpanel"
     >
       <template v-if="sessionReady">
+        <NewTaskWizardWorkspace
+          v-if="activeTab === 'wizard'"
+          :key="`wizard-${restoreEpoch}`"
+          :initial-draft-json="recoveredWizardDraftJson"
+          @draft-changed="handleWizardDraftChanged"
+          @db-updated="loadDatabaseStatus"
+          @open-task="(id) => handleBackToTask(id)"
+          @open-task-design="(task) => handleOpenTaskDesign(task)"
+          @open-tab="(tab) => (activeTab = tab)"
+        />
         <TasksWorkspace
-          v-if="activeTab === 'tasks'"
+          v-else-if="activeTab === 'tasks'"
           :key="`tasks-${restoreEpoch}`"
           :selected-task-id="selectedTaskId"
           :initial-draft-json="recoveredTaskDraftJson"
+          :initial-sub-tab="activeTaskSubTab"
           @select-task="(id) => (selectedTaskId = id)"
-          @open-task-design="handleOpenTaskDesign"
+          @open-task-design="(task) => handleOpenTaskDesign(task)"
           @open-batch-nesting="handleOpenBatchNesting"
           @open-batch-record="handleOpenBatchRecord"
           @draft-changed="handleTaskDraftChanged"
+          @open-wizard="activeTab = 'wizard'"
           @db-updated="loadDatabaseStatus"
         />
         <CaptureWorkspace
           v-else-if="activeTab === 'capture'"
           :key="`capture-${restoreEpoch}`"
           :initial-project-id="activeCaptureProjectId"
+          :initial-view-tab="activeCaptureViewTab"
           @project-selected="handleCaptureProjectSelected"
-          @back-to-task="handleBackToTask"
+          @back-to-task="(id) => handleBackToTask(id)"
           @task-version-created="handleTaskVersionCreated"
           @db-updated="loadDatabaseStatus"
         />
@@ -282,21 +322,22 @@ onMounted(() => {
           :key="`batch-${restoreEpoch}`"
           :initial-task-ids="pendingBatchTaskIds"
           :initial-batch-id="activeBatchRecallId"
-          @open-task="handleBackToTask"
+          @open-task="(id) => handleBackToTask(id)"
           @open-reports="handleOpenReports"
           @db-updated="loadDatabaseStatus"
         />
         <CrateLoadingWorkspace
           v-else-if="activeTab === 'crate_loading'"
           :key="`crate-${restoreEpoch}`"
-          @open-task="handleBackToTask"
+          :initial-plan-id="activeLoadingPlanId"
+          @open-task="(id) => handleBackToTask(id)"
           @db-updated="loadDatabaseStatus"
         />
         <CostReportWorkspace
           v-else-if="activeTab === 'reports'"
           :key="`reports-${restoreEpoch}`"
           :initial-month="activeReportMonth"
-          @open-task="handleBackToTask"
+          @open-task="(id) => handleBackToTask(id)"
           @open-batch="handleOpenBatchRecord"
         />
         <MaterialsWorkspace
@@ -313,8 +354,10 @@ onMounted(() => {
           v-else-if="activeTab === 'guide'"
           :key="`guide-${restoreEpoch}`"
           @open-tab="(tab) => (activeTab = tab)"
-          @open-task="handleBackToTask"
-          @open-task-design="handleOpenTaskDesign"
+          @open-task="(id, subTab) => handleBackToTask(id, subTab)"
+          @open-task-design="(task, viewTab) => handleOpenTaskDesign(task, viewTab)"
+          @open-batch-record="handleOpenBatchRecord"
+          @open-loading-plan="handleOpenLoadingPlan"
         />
         <SettingsWorkspace
           v-else-if="activeTab === 'settings'"
@@ -367,8 +410,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
+  gap: 8px;
+  padding: 9px 12px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   min-width: 0;
@@ -446,9 +489,9 @@ onMounted(() => {
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  padding: 5px 8px;
+  padding: 5px 7px;
   border-radius: 7px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
@@ -476,13 +519,13 @@ onMounted(() => {
 
 .badge {
   display: inline-block;
-  padding: 4px 10px;
+  padding: 4px 8px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
-  max-width: 240px;
+  max-width: 190px;
   overflow: hidden;
   text-overflow: ellipsis;
 }

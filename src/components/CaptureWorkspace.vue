@@ -189,6 +189,7 @@ function makeDefaultSideViewState(): SideViewStateStored {
 
 const props = defineProps<{
   initialProjectId?: number | null;
+  initialViewTab?: CaptureViewTab | null;
 }>();
 
 const emit = defineEmits<{
@@ -4149,10 +4150,22 @@ async function initProjects(): Promise<void> {
         ? list.find((p) => p.id === props.initialProjectId)
         : null;
     await hydrateProject(preferred ?? list[0]);
+    if (props.initialViewTab) {
+      activeView.value = props.initialViewTab;
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
   }
 }
+
+watch(
+  () => props.initialViewTab,
+  (nextView) => {
+    if (nextView) {
+      activeView.value = nextView;
+    }
+  }
+);
 
 watch(
   () => props.initialProjectId,
