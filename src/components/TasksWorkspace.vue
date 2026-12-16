@@ -126,6 +126,9 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   rules_yellow_acknowledged_export: "黄色项确认后导出",
   scan_model_imported: "导入三维扫描模型",
   scan_model_overwritten: "覆盖三维扫描模型",
+  scan_pose_saved: "确认扫描模型摆正姿态",
+  scan_pose_reset: "重置扫描模型姿态",
+  scan_dims_backfilled: "摆正后尺寸回填任务",
 };
 
 interface ParsedFailureFix {

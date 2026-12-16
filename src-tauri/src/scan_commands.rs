@@ -3,8 +3,9 @@
 
 use crate::db::DatabaseState;
 use crate::scan_models_db::{
-    delete_scan_model_conn, find_scan_models_by_filename_conn, get_scan_model_conn,
-    get_task_dims_mm_conn, list_task_scan_models_conn, load_scan_watch_settings_conn,
+    backfill_task_dims_conn, delete_scan_model_conn, find_scan_models_by_filename_conn,
+    get_scan_model_conn, get_task_dims_mm_conn, list_task_scan_models_conn,
+    load_scan_watch_settings_conn, reset_scan_model_pose_conn, save_scan_model_pose_conn,
     save_scan_watch_settings_conn, save_task_scan_model_conn, set_active_scan_model_conn,
     MatchingScanModelSummary, NewTaskScanModelRecord, TaskScanModel, DEFAULT_SCANNER_MODEL,
 };
@@ -83,6 +84,61 @@ pub struct SaveScanWatchConfigInput {
     pub watch_dir: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveScanModelPoseInput {
+    pub model_id: i64,
+    #[serde(default)]
+    pub rotation_x_deg: f64,
+    #[serde(default)]
+    pub rotation_y_deg: f64,
+    #[serde(default)]
+    pub rotation_z_deg: f64,
+    /// "auto" (confirmed auto suggestion) or "manual"
+    pub source: String,
+    #[serde(default = "default_true")]
+    pub backfill_task_dims: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveScanModelPoseResponse {
+    pub model: TaskScanModel,
+    pub inspect: Value,
+    pub dims_backfilled: bool,
+    pub task_dims_mm: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApplyThreePointPoseInput {
+    pub model_id: i64,
+    #[serde(default)]
+    pub points_mm: Vec<Vec<f64>>,
+    #[serde(default = "default_true")]
+    pub backfill_task_dims: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyThreePointPoseResponse {
+    pub model: TaskScanModel,
+    pub inspect: Value,
+    pub angles_deg: Value,
+    pub plane_normal_current: Value,
+    pub triangle_area_mm2: f64,
+    pub dims_backfilled: bool,
+    pub task_dims_mm: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResetScanModelPoseResponse {
+    pub model: TaskScanModel,
+    pub inspect: Value,
+    pub dims_restored: bool,
+    pub task_dims_mm: Option<Value>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn default_scale_factor() -> f64 {
     1.0
 }
@@ -159,6 +215,40 @@ fn extract_i64(val: &Value, key: &str) -> Result<i64, String> {
     val.get(key)
         .and_then(|v| v.as_i64())
         .ok_or_else(|| format!("侧车解析结果缺少整数字段：{key}"))
+}
+
+fn model_pose_angles(model: &TaskScanModel) -> [f64; 3] {
+    if model.pose_source == "none" {
+        [0.0, 0.0, 0.0]
+    } else {
+        [
+            model.pose_rotation_x_deg,
+            model.pose_rotation_y_deg,
+            model.pose_rotation_z_deg,
+        ]
+    }
+}
+
+fn build_loaded_inspect(
+    model: &TaskScanModel,
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+) -> Result<Value, String> {
+    let (task_l, task_w, task_h, _) =
+        database.with_conn(|conn| get_task_dims_mm_conn(conn, model.task_id))?;
+    let angles = model_pose_angles(model);
+    let inspect = sidecar.inspect_scan_model(json!({
+        "file_path": model.stored_path,
+        "scale_factor": model.unit_scale_factor,
+        "include_preview": true,
+        "task_dims_mm": {
+            "length_mm": task_l,
+            "width_mm": task_w,
+            "height_mm": task_h,
+        },
+        "pose_rotation_deg": [angles[0], angles[1], angles[2]],
+    }))?;
+    Ok(inspect)
 }
 
 pub(crate) fn import_scan_model_core(
@@ -469,19 +559,314 @@ pub async fn load_scan_model_preview(
     let sidecar = sidecar.inner().clone();
     run_blocking(move || {
         let model = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
-        let (task_l, task_w, task_h, _) =
-            database.with_conn(|conn| get_task_dims_mm_conn(conn, model.task_id))?;
-        let inspect = sidecar.inspect_scan_model(json!({
+        let inspect = build_loaded_inspect(&model, &database, &sidecar)?;
+        Ok(ScanModelWithPreviewResponse { model, inspect })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn suggest_scan_model_pose(
+    model_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let model = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
+        let suggestion = sidecar.suggest_scan_model_pose(json!({
             "file_path": model.stored_path,
             "scale_factor": model.unit_scale_factor,
             "include_preview": true,
+        }))?;
+        Ok(suggestion)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_scan_model_pose(
+    input: SaveScanModelPoseInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<SaveScanModelPoseResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let model = database.with_conn(|conn| get_scan_model_conn(conn, input.model_id))?;
+        let (task_l, task_w, task_h, is_locked) =
+            database.with_conn(|conn| get_task_dims_mm_conn(conn, model.task_id))?;
+        if is_locked {
+            return Err("当前任务已定稿锁定，不能修改扫描模型姿态；请先「新建版本」。".to_string());
+        }
+        let source = input.source.trim().to_ascii_lowercase();
+        if source != "auto" && source != "manual" {
+            return Err(format!("不支持的姿态来源：{}（仅支持 auto / manual）", input.source));
+        }
+        let angles = [input.rotation_x_deg, input.rotation_y_deg, input.rotation_z_deg];
+        for (val, label) in [
+            (angles[0], "X 轴角度"),
+            (angles[1], "Y 轴角度"),
+            (angles[2], "Z 轴角度"),
+        ] {
+            if !val.is_finite() || val.abs() > 3600.0 {
+                return Err(format!("{label}必须为 ±3600° 以内的有限数值"));
+            }
+        }
+        // Authoritative bounding box computed with the exact shared pose transform.
+        let view = sidecar.inspect_scan_model(json!({
+            "file_path": model.stored_path,
+            "scale_factor": model.unit_scale_factor,
+            "include_preview": false,
             "task_dims_mm": {
                 "length_mm": task_l,
                 "width_mm": task_w,
                 "height_mm": task_h,
-            }
+            },
+            "pose_rotation_deg": [angles[0], angles[1], angles[2]],
         }))?;
-        Ok(ScanModelWithPreviewResponse { model, inspect })
+        let bbox = view
+            .get("bbox_mm")
+            .ok_or_else(|| "侧车未返回摆正后包围盒".to_string())?;
+        let upright_l = extract_f64(bbox, "length_x_mm")?;
+        let upright_w = extract_f64(bbox, "width_y_mm")?;
+        let upright_h = extract_f64(bbox, "height_z_mm")?;
+
+        let saved_model = database.with_conn(|conn| {
+            save_scan_model_pose_conn(
+                conn,
+                model.id,
+                angles[0],
+                angles[1],
+                angles[2],
+                &source,
+                upright_l,
+                upright_w,
+                upright_h,
+                "",
+            )
+        })?;
+
+        let mut dims_backfilled = false;
+        let mut task_dims_mm: Option<Value> = None;
+        if input.backfill_task_dims {
+            let detail = database.with_conn(|conn| {
+                backfill_task_dims_conn(
+                    conn,
+                    saved_model.task_id,
+                    saved_model.id,
+                    upright_l,
+                    upright_w,
+                    upright_h,
+                    "",
+                    "摆正后尺寸回填任务",
+                )
+            })?;
+            dims_backfilled = true;
+            task_dims_mm = Some(json!({
+                "length_mm": detail.task.length_mm,
+                "width_mm": detail.task.width_mm,
+                "height_mm": detail.task.height_mm,
+                "model_mm": {
+                    "length_x_mm": upright_l,
+                    "width_y_mm": upright_w,
+                    "height_z_mm": upright_h,
+                }
+            }));
+        }
+        let refreshed = database.with_conn(|conn| get_scan_model_conn(conn, input.model_id))?;
+        let inspect = build_loaded_inspect(&refreshed, &database, &sidecar)?;
+        Ok(SaveScanModelPoseResponse {
+            model: refreshed,
+            inspect,
+            dims_backfilled,
+            task_dims_mm,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_scan_model_three_point_pose(
+    input: ApplyThreePointPoseInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<ApplyThreePointPoseResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        if input.points_mm.len() != 3 {
+            return Err("三点定底面必须提供恰好 3 个点。".to_string());
+        }
+        let model = database.with_conn(|conn| get_scan_model_conn(conn, input.model_id))?;
+        let (_, _, _, is_locked) =
+            database.with_conn(|conn| get_task_dims_mm_conn(conn, model.task_id))?;
+        if is_locked {
+            return Err("当前任务已定稿锁定，不能修改扫描模型姿态；请先「新建版本」。".to_string());
+        }
+        let current_angles = model_pose_angles(&model);
+        let computed = sidecar.pose_from_three_points(json!({
+            "file_path": model.stored_path,
+            "scale_factor": model.unit_scale_factor,
+            "points_mm": input.points_mm,
+            "current_pose_rotation_deg": [current_angles[0], current_angles[1], current_angles[2]],
+            "include_preview": false,
+        }))?;
+        let angles_arr = computed
+            .get("angles_deg")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "侧车未返回三点定底面姿态角度".to_string())?;
+        if angles_arr.len() != 3 {
+            return Err("侧车返回的姿态角度格式无效。".to_string());
+        }
+        let rx = angles_arr[0]
+            .as_f64()
+            .ok_or_else(|| "三点定底面 X 角度无效".to_string())?;
+        let ry = angles_arr[1]
+            .as_f64()
+            .ok_or_else(|| "三点定底面 Y 角度无效".to_string())?;
+        let rz = angles_arr[2]
+            .as_f64()
+            .ok_or_else(|| "三点定底面 Z 角度无效".to_string())?;
+        let bbox = computed
+            .get("after_bbox_mm")
+            .ok_or_else(|| "侧车未返回三点定底面摆正后包围盒".to_string())?;
+        let upright_l = extract_f64(bbox, "length_x_mm")?;
+        let upright_w = extract_f64(bbox, "width_y_mm")?;
+        let upright_h = extract_f64(bbox, "height_z_mm")?;
+        let plane_normal_current = computed
+            .get("plane_normal_current")
+            .cloned()
+            .unwrap_or(json!([]));
+        let triangle_area_mm2 = computed
+            .get("triangle_area_mm2")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+
+        let saved_model = database.with_conn(|conn| {
+            save_scan_model_pose_conn(
+                conn,
+                model.id,
+                rx,
+                ry,
+                rz,
+                "manual",
+                upright_l,
+                upright_w,
+                upright_h,
+                "",
+            )
+        })?;
+
+        let mut dims_backfilled = false;
+        let mut task_dims_mm: Option<Value> = None;
+        if input.backfill_task_dims {
+            let detail = database.with_conn(|conn| {
+                backfill_task_dims_conn(
+                    conn,
+                    saved_model.task_id,
+                    saved_model.id,
+                    upright_l,
+                    upright_w,
+                    upright_h,
+                    "",
+                    "三点定底面扶正后尺寸回填任务",
+                )
+            })?;
+            dims_backfilled = true;
+            task_dims_mm = Some(json!({
+                "length_mm": detail.task.length_mm,
+                "width_mm": detail.task.width_mm,
+                "height_mm": detail.task.height_mm,
+                "model_mm": {
+                    "length_x_mm": upright_l,
+                    "width_y_mm": upright_w,
+                    "height_z_mm": upright_h,
+                }
+            }));
+        }
+        let refreshed = database.with_conn(|conn| get_scan_model_conn(conn, input.model_id))?;
+        let inspect = build_loaded_inspect(&refreshed, &database, &sidecar)?;
+        Ok(ApplyThreePointPoseResponse {
+            model: refreshed,
+            inspect,
+            angles_deg: json!([rx, ry, rz]),
+            plane_normal_current,
+            triangle_area_mm2,
+            dims_backfilled,
+            task_dims_mm,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_scan_model_pose(
+    model_id: i64,
+    actor: Option<String>,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<ResetScanModelPoseResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let actor_str = actor.unwrap_or_default();
+    run_blocking(move || {
+        let model = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
+        let (_, _, _, is_locked) =
+            database.with_conn(|conn| get_task_dims_mm_conn(conn, model.task_id))?;
+        if is_locked {
+            return Err("当前任务已定稿锁定，不能重置扫描模型姿态；请先「新建版本」。".to_string());
+        }
+        let (_new_model, dims_restored, task_dims_mm) = database.with_conn(|conn| {
+            let (old_model, new_model) =
+                reset_scan_model_pose_conn(conn, model_id, &actor_str)?;
+            let mut dims_restored = false;
+            let mut task_dims_mm: Option<Value> = None;
+            if old_model.pose_source != "none" {
+                if let (Some(ul), Some(uw), Some(uh)) = (
+                    old_model.upright_length_mm,
+                    old_model.upright_width_mm,
+                    old_model.upright_height_mm,
+                ) {
+                    if let Ok((tl, tw, th, _)) = get_task_dims_mm_conn(conn, old_model.task_id) {
+                        let matches = |current: Option<f64>, expected: f64| {
+                            current
+                                .map(|v| (v - expected).abs() <= 0.5)
+                                .unwrap_or(false)
+                        };
+                        if matches(tl, ul) && matches(tw, uw) && matches(th, uh) {
+                            if let Ok(detail) = backfill_task_dims_conn(
+                                conn,
+                                old_model.task_id,
+                                old_model.id,
+                                old_model.length_x_mm,
+                                old_model.width_y_mm,
+                                old_model.height_z_mm,
+                                &actor_str,
+                                "重置姿态恢复原始包围盒尺寸",
+                            ) {
+                                dims_restored = true;
+                                task_dims_mm = Some(json!({
+                                    "length_mm": detail.task.length_mm,
+                                    "width_mm": detail.task.width_mm,
+                                    "height_mm": detail.task.height_mm,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((new_model, dims_restored, task_dims_mm))
+        })?;
+        let refreshed = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
+        let inspect = build_loaded_inspect(&refreshed, &database, &sidecar)?;
+        Ok(ResetScanModelPoseResponse {
+            model: refreshed,
+            inspect,
+            dims_restored,
+            task_dims_mm,
+        })
     })
     .await
 }
@@ -752,6 +1137,185 @@ mod tests {
             .inspect_scan_model(json!({ "file_path": pc_ply.display().to_string() }))
             .expect_err("point cloud PLY must be rejected");
         assert!(err.contains("Revo Scan"));
+
+        sidecar.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_model_pose_is_non_destructive_and_reset_restores_dims() {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "packstudio_scan_pose_{}_{}",
+            std::process::id(),
+            epoch_ms
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("packstudio.db");
+        let database = DatabaseState::open_and_migrate(db_path).expect("open db");
+        let sidecar = SidecarManager::new(resolve_sidecar_dir());
+        let scan_paths = ScanModelsPaths {
+            scan_models_dir: root.join("scan_models"),
+        };
+        let created = database
+            .create_task(&TaskInput {
+                artifact_name: "异形摆件-姿态测试".to_string(),
+                task_code: "RP-POSE-001".to_string(),
+                artifact_type: "摆件".to_string(),
+                length_mm: Some(120.0),
+                width_mm: Some(120.0),
+                height_mm: Some(240.0),
+                weight_g: None,
+                packaging_level: "grade_2".to_string(),
+                status: "draft".to_string(),
+                assignee: "张工".to_string(),
+                notes: String::new(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
+                material_id: None,
+                equipment_id: None,
+            })
+            .expect("create task");
+
+        let demo_stl = root.join("demo_pose.stl");
+        sidecar
+            .generate_demo_bottle_stl(json!({ "output_path": demo_stl.display().to_string() }))
+            .expect("generate stl");
+        let imported = import_scan_model_core(
+            &ImportScanModelInput {
+                task_id: created.task.id,
+                file_path: demo_stl.display().to_string(),
+                scale_factor: 1.0,
+                unit_note: String::new(),
+                scanner_model: "POP 4".to_string(),
+                conflict_mode: "new_version".to_string(),
+                is_demo: false,
+            },
+            &database,
+            &sidecar,
+            &scan_paths,
+            None,
+        )
+        .expect("import");
+        let model = imported.model;
+        assert_eq!(model.pose_source, "none");
+        assert!(model.upright_length_mm.is_none());
+        assert!(model.pose_confirmed_at.is_none());
+        let stored_bytes = fs::read(&model.stored_path).expect("read stored file");
+
+        // Auto suggestion is read-only: no DB pose/dims changes.
+        let suggestion = sidecar
+            .suggest_scan_model_pose(json!({
+                "file_path": model.stored_path,
+                "scale_factor": model.unit_scale_factor,
+                "include_preview": false,
+            }))
+            .expect("suggest");
+        assert!(suggestion["angles_deg"].is_array());
+        let after_suggest = database
+            .with_conn(|conn| get_scan_model_conn(conn, model.id))
+            .unwrap();
+        assert_eq!(after_suggest.pose_source, "none");
+        assert!(after_suggest.pose_confirmed_at.is_none());
+        let (tl, _tw, th, _) = database
+            .with_conn(|conn| get_task_dims_mm_conn(conn, created.task.id))
+            .unwrap();
+        assert!((tl.unwrap() - 120.0).abs() < 0.05);
+        assert!((th.unwrap() - 240.0).abs() < 0.05);
+
+        // Save manual pose Y=25° -> rotation stored in DB, task dims backfilled, file untouched.
+        let posed_view = sidecar
+            .inspect_scan_model(json!({
+                "file_path": model.stored_path,
+                "scale_factor": model.unit_scale_factor,
+                "include_preview": false,
+                "pose_rotation_deg": [0.0, 25.0, 0.0],
+            }))
+            .expect("pose view");
+        let posed_bbox = &posed_view["bbox_mm"];
+        let ul = posed_bbox["length_x_mm"].as_f64().unwrap();
+        let uw = posed_bbox["width_y_mm"].as_f64().unwrap();
+        let uh = posed_bbox["height_z_mm"].as_f64().unwrap();
+        assert!(ul > 130.0);
+        let saved = database
+            .with_conn(|conn| {
+                save_scan_model_pose_conn(
+                    conn, model.id, 0.0, 25.0, 0.0, "manual", ul, uw, uh, "张工",
+                )
+            })
+            .expect("save pose");
+        assert_eq!(saved.pose_source, "manual");
+        assert!((saved.pose_rotation_y_deg - 25.0).abs() < 1e-6);
+        assert!(saved.pose_confirmed_at.is_some());
+        assert!((saved.upright_length_mm.unwrap() - ul).abs() < 0.01);
+        let detail = database
+            .with_conn(|conn| {
+                backfill_task_dims_conn(
+                    conn,
+                    saved.task_id,
+                    saved.id,
+                    ul,
+                    uw,
+                    uh,
+                    "张工",
+                    "摆正后尺寸回填任务",
+                )
+            })
+            .expect("backfill");
+        assert!((detail.task.length_mm.unwrap() - ul).abs() < 0.01);
+        assert_eq!(fs::read(&saved.stored_path).unwrap(), stored_bytes);
+        let inspect = build_loaded_inspect(&saved, &database, &sidecar).expect("load inspect");
+        assert_eq!(inspect["pose_applied"].as_bool(), Some(true));
+        assert!((inspect["bbox_mm"]["length_x_mm"].as_f64().unwrap() - ul).abs() < 0.2);
+
+        // Sidecar three-point base plane computation: pick 3 points on the flat bottle base.
+        let three_pt = sidecar
+            .pose_from_three_points(json!({
+                "file_path": model.stored_path,
+                "scale_factor": 1.0,
+                "points_mm": [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [-20.0, 0.0, 0.0]],
+                "current_pose_rotation_deg": [0.0, 0.0, 0.0],
+                "include_preview": false,
+            }))
+            .expect("three point pose");
+        assert!(
+            (three_pt["after_bbox_mm"]["height_z_mm"].as_f64().unwrap() - 240.0).abs() < 1.0
+        );
+        assert_eq!(three_pt["method"].as_str(), Some("three_point_plane"));
+
+        // Reset pose -> pose cleared, bbox back to raw, task dims restored, file untouched.
+        let (old_model, reset_model) = database
+            .with_conn(|conn| reset_scan_model_pose_conn(conn, model.id, "张工"))
+            .expect("reset pose");
+        assert_eq!(old_model.pose_source, "manual");
+        assert_eq!(reset_model.pose_source, "none");
+        assert_eq!(reset_model.pose_rotation_y_deg, 0.0);
+        assert!(reset_model.upright_length_mm.is_none());
+        assert!(reset_model.pose_confirmed_at.is_none());
+        assert_eq!(fs::read(&reset_model.stored_path).unwrap(), stored_bytes);
+        let restored_detail = database
+            .with_conn(|conn| {
+                backfill_task_dims_conn(
+                    conn,
+                    reset_model.task_id,
+                    reset_model.id,
+                    reset_model.length_x_mm,
+                    reset_model.width_y_mm,
+                    reset_model.height_z_mm,
+                    "张工",
+                    "重置姿态恢复原始包围盒尺寸",
+                )
+            })
+            .expect("restore dims");
+        assert!((restored_detail.task.length_mm.unwrap() - 120.0).abs() < 0.05);
+        assert!((restored_detail.task.height_mm.unwrap() - 240.0).abs() < 0.05);
+        let reset_inspect =
+            build_loaded_inspect(&reset_model, &database, &sidecar).expect("reset inspect");
+        assert_eq!(reset_inspect["pose_applied"].as_bool(), Some(false));
+        assert!((reset_inspect["bbox_mm"]["length_x_mm"].as_f64().unwrap() - 120.0).abs() < 0.2);
 
         sidecar.shutdown();
         let _ = fs::remove_dir_all(&root);

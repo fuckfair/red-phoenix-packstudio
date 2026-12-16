@@ -144,6 +144,60 @@ async function installScanTauriMock(page: Page): Promise<void> {
         );
       }
 
+      if (
+        filePath.endsWith("ornament_tilted.stl") ||
+        filePath.endsWith("bowl_squat.stl") ||
+        filePath.endsWith("irregular_figurine.stl")
+      ) {
+        const isBowl = filePath.endsWith("bowl_squat.stl");
+        const isFigurine = filePath.endsWith("irregular_figurine.stl");
+        const rawDims = isBowl
+          ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
+          : isFigurine
+            ? { length_x_mm: 170.0, width_y_mm: 130.0, height_z_mm: 150.0 }
+            : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
+        const bbox = {
+          min_x_mm: -rawDims.length_x_mm / 2,
+          min_y_mm: -rawDims.width_y_mm / 2,
+          min_z_mm: 0,
+          max_x_mm: rawDims.length_x_mm / 2,
+          max_y_mm: rawDims.width_y_mm / 2,
+          max_z_mm: rawDims.height_z_mm,
+          ...rawDims,
+        };
+        return {
+          unit: "mm",
+          file_path: filePath,
+          filename: isBowl
+            ? "bowl_squat.stl"
+            : isFigurine
+              ? "irregular_figurine.stl"
+              : "ornament_tilted.stl",
+          file_format: "stl",
+          format_variant: "stl_binary",
+          file_size_bytes: 140016,
+          vertex_count: 1500,
+          face_count: 2800,
+          scale_factor: scaleFactor,
+          raw_bbox_mm: bbox,
+          scaled_raw_bbox_mm: bbox,
+          bbox_mm: bbox,
+          pose_rotation_deg: [0, 0, 0],
+          pose_applied: false,
+          unit_check: {
+            status: "ok",
+            severity: "ok",
+            suspected_unit: "mm",
+            suggested_scale_factor: 1.0,
+            reason_code: "OK_MM",
+            title: "单位校验正常（毫米 mm）",
+            message: `包围盒尺寸 ${rawDims.length_x_mm.toFixed(1)} × ${rawDims.width_y_mm.toFixed(1)} × ${rawDims.height_z_mm.toFixed(1)} mm 处于合理毫米范围内。`,
+            options: [],
+          },
+          preview_mesh: makePreviewMesh(rawDims.length_x_mm, rawDims.width_y_mm, rawDims.height_z_mm),
+        };
+      }
+
       if (filePath.endsWith("meter_vase.stl")) {
         const raw = {
           min_x_mm: -0.06,
@@ -249,6 +303,161 @@ async function installScanTauriMock(page: Page): Promise<void> {
           options: [],
         },
         preview_mesh: makePreviewMesh(lx, wy, hz),
+      };
+    }
+
+    function makeSuggestionForModel(found: Record<string, unknown>) {
+      const sourcePath = String(found.source_path || "");
+      const isBowl = sourcePath.endsWith("bowl_squat.stl");
+      const isFigurine = sourcePath.endsWith("irregular_figurine.stl");
+      const rawDims = isBowl
+        ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
+        : isFigurine
+          ? { length_x_mm: 170.0, width_y_mm: 130.0, height_z_mm: 150.0 }
+          : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
+      const afterDims = isBowl
+        ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
+        : isFigurine
+          ? { length_x_mm: 160.0, width_y_mm: 125.0, height_z_mm: 155.0 }
+          : { length_x_mm: 120.0, width_y_mm: 90.0, height_z_mm: 170.0 };
+      const mkBbox = (d: { length_x_mm: number; width_y_mm: number; height_z_mm: number }) => ({
+        min_x_mm: -d.length_x_mm / 2,
+        min_y_mm: -d.width_y_mm / 2,
+        min_z_mm: 0,
+        max_x_mm: d.length_x_mm / 2,
+        max_y_mm: d.width_y_mm / 2,
+        max_z_mm: d.height_z_mm,
+        ...d,
+      });
+      const beforeVol = rawDims.length_x_mm * rawDims.width_y_mm * rawDims.height_z_mm;
+      const afterVol = afterDims.length_x_mm * afterDims.width_y_mm * afterDims.height_z_mm;
+      const reduction = ((beforeVol - afterVol) / beforeVol) * 100;
+      const angles = isBowl
+        ? [0.0, 0.0, 0.0]
+        : isFigurine
+          ? [18.0, -9.5, 4.0]
+          : [12.5, -8.0, 25.0];
+      return {
+        unit: "mm",
+        file_path: sourcePath,
+        filename: String(found.source_filename),
+        scale_factor: Number(found.unit_scale_factor ?? 1.0),
+        angles_deg: angles,
+        rotation_matrix: [
+          [1, 0, 0],
+          [0, 1, 0],
+          [0, 0, 1],
+        ],
+        before_bbox_mm: mkBbox(rawDims),
+        after_bbox_mm: mkBbox(afterDims),
+        bbox_change: {
+          volume_before_mm3: beforeVol,
+          volume_after_mm3: afterVol,
+          volume_reduction_percent: Number(reduction.toFixed(2)),
+        },
+        confidence: isBowl || isFigurine ? "low" : "high",
+        confidence_label: isBowl || isFigurine ? "低置信度" : "高置信度",
+        is_squat_wide: isBowl,
+        requires_manual_confirmation: isBowl || isFigurine,
+        notes: isBowl
+          ? [
+              "检测到矮宽器物：最小主轴尺寸 60.0 mm 明显小于次大主轴 180.0 mm（类似碗/盘）。已降低置信度，不会将器物立起，请人工确认后采用或手动微调。",
+              "建议姿态仅在确认后写入数据库；取消不会修改模型姿态或任务尺寸。",
+            ]
+          : isFigurine
+            ? [
+                "未检测到明确底面支撑平面且三向尺寸接近，主轴朝向不确定，置信度低，请人工确认或改用三点定底面。",
+                "建议姿态仅在确认后写入数据库；取消不会修改模型姿态或任务尺寸。",
+              ]
+            : [
+                "检测到明显底面支撑平面（面积约 3200 mm²，平面拟合残差 0.05 mm）。已按 PCA 主轴分析并将底面法线对齐 -Z（Z 轴为高）。",
+                "建议姿态仅在确认后写入数据库；取消不会修改模型姿态或任务尺寸。",
+              ],
+        method: isBowl
+          ? "pca_principal_axis_fallback_squat"
+          : isFigurine
+            ? "pca_principal_axis_fallback"
+            : "pca_principal_axis+bottom_plane_fit",
+        base_plane: {
+          detected: !isFigurine,
+          area_mm2: isBowl ? 6051 : isFigurine ? 0 : 3200,
+          area_ratio: isBowl ? 0.09 : isFigurine ? 0 : 0.045,
+          rms_mm: isFigurine ? null : 0.05,
+          normal: isFigurine ? null : [0, 0, -1],
+        },
+        principal_extents_mm: isBowl
+          ? { major: 180, middle: 180, minor: 60 }
+          : isFigurine
+            ? { major: 150, middle: 140, minor: 130 }
+            : { major: 170, middle: 120, minor: 90 },
+        preview_mesh: makePreviewMesh(afterDims.length_x_mm, afterDims.width_y_mm, afterDims.height_z_mm),
+        persisted: false,
+      };
+    }
+
+    function makePosedInspectForRecord(found: Record<string, unknown>) {
+      const sourcePath = String(found.source_path || "");
+      const isBowl = sourcePath.endsWith("bowl_squat.stl");
+      const isFigurine = sourcePath.endsWith("irregular_figurine.stl");
+      const isSpecial =
+        sourcePath.endsWith("ornament_tilted.stl") || isBowl || isFigurine;
+      if (!isSpecial) {
+        return buildInspectForPath(sourcePath, Number(found.unit_scale_factor ?? 1));
+      }
+      const rawDims = isBowl
+        ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
+        : isFigurine
+          ? { length_x_mm: 170.0, width_y_mm: 130.0, height_z_mm: 150.0 }
+          : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
+      const mkBbox = (d: { length_x_mm: number; width_y_mm: number; height_z_mm: number }) => ({
+        min_x_mm: -d.length_x_mm / 2,
+        min_y_mm: -d.width_y_mm / 2,
+        min_z_mm: 0,
+        max_x_mm: d.length_x_mm / 2,
+        max_y_mm: d.width_y_mm / 2,
+        max_z_mm: d.height_z_mm,
+        ...d,
+      });
+      const hasPose = String(found.pose_source || "none") !== "none";
+      const posedDims = hasPose
+        ? {
+            length_x_mm: Number(found.upright_length_mm ?? rawDims.length_x_mm),
+            width_y_mm: Number(found.upright_width_mm ?? rawDims.width_y_mm),
+            height_z_mm: Number(found.upright_height_mm ?? rawDims.height_z_mm),
+          }
+        : rawDims;
+      return {
+        unit: "mm",
+        file_path: sourcePath,
+        filename: String(found.source_filename),
+        file_format: "stl",
+        format_variant: "stl_binary",
+        file_size_bytes: 140016,
+        vertex_count: 1500,
+        face_count: 2800,
+        scale_factor: Number(found.unit_scale_factor ?? 1.0),
+        raw_bbox_mm: mkBbox(rawDims),
+        raw_scaled_bbox_mm: mkBbox(rawDims),
+        bbox_mm: mkBbox(posedDims),
+        pose_rotation_deg: hasPose
+          ? [
+              Number(found.pose_rotation_x_deg ?? 0),
+              Number(found.pose_rotation_y_deg ?? 0),
+              Number(found.pose_rotation_z_deg ?? 0),
+            ]
+          : [0, 0, 0],
+        pose_applied: hasPose,
+        unit_check: {
+          status: "ok",
+          severity: "ok",
+          suspected_unit: "mm",
+          suggested_scale_factor: 1.0,
+          reason_code: "OK_MM",
+          title: "单位校验正常（毫米 mm）",
+          message: `包围盒尺寸 ${rawDims.length_x_mm} × ${rawDims.width_y_mm} × ${rawDims.height_z_mm} mm 处于合理毫米范围内。`,
+          options: [],
+        },
+        preview_mesh: makePreviewMesh(posedDims.length_x_mm, posedDims.width_y_mm, posedDims.height_z_mm),
       };
     }
 
@@ -471,6 +680,64 @@ async function installScanTauriMock(page: Page): Promise<void> {
             const fp = String(inp.file_path || "");
             const sf = Number(inp.scale_factor ?? 1.0);
             const conflictMode = String(inp.conflict_mode || "new_version");
+            if (
+              fp.endsWith("ornament_tilted.stl") ||
+              fp.endsWith("bowl_squat.stl") ||
+              fp.endsWith("irregular_figurine.stl")
+            ) {
+              const isBowl = fp.endsWith("bowl_squat.stl");
+              const isFigurine = fp.endsWith("irregular_figurine.stl");
+              for (const m of scanModels) {
+                if (m.task_id === taskId) m.is_active = false;
+              }
+              const ver = scanModels.filter((m) => m.task_id === taskId).length + 1;
+              const inspect = buildInspectForPath(fp, sf);
+              const rec = {
+                id: nextModelId++,
+                task_id: taskId,
+                version_no: ver,
+                is_active: true,
+                source_filename: isBowl
+                  ? "bowl_squat.stl"
+                  : isFigurine
+                    ? "irregular_figurine.stl"
+                    : "ornament_tilted.stl",
+                source_path: fp,
+                stored_path: `/mock/app_data/scan_models/task_${taskId}_v${ver}_${isBowl ? "bowl" : isFigurine ? "figurine" : "ornament"}.stl`,
+                file_format: "stl",
+                file_size_bytes: inspect.file_size_bytes,
+                scanner_model: String(inp.scanner_model || "POP 4"),
+                vertex_count: inspect.vertex_count,
+                face_count: inspect.face_count,
+                unit_scale_factor: sf,
+                unit_note: String(inp.unit_note || "mm (原值)"),
+                raw_length_x_mm: inspect.raw_bbox_mm.length_x_mm,
+                raw_width_y_mm: inspect.raw_bbox_mm.width_y_mm,
+                raw_height_z_mm: inspect.raw_bbox_mm.height_z_mm,
+                length_x_mm: inspect.bbox_mm.length_x_mm,
+                width_y_mm: inspect.bbox_mm.width_y_mm,
+                height_z_mm: inspect.bbox_mm.height_z_mm,
+                bbox_min_x_mm: inspect.bbox_mm.min_x_mm,
+                bbox_min_y_mm: inspect.bbox_mm.min_y_mm,
+                bbox_min_z_mm: inspect.bbox_mm.min_z_mm,
+                bbox_max_x_mm: inspect.bbox_mm.max_x_mm,
+                bbox_max_y_mm: inspect.bbox_mm.max_y_mm,
+                bbox_max_z_mm: inspect.bbox_mm.max_z_mm,
+                pose_rotation_x_deg: 0,
+                pose_rotation_y_deg: 0,
+                pose_rotation_z_deg: 0,
+                pose_source: "none",
+                upright_length_mm: null,
+                upright_width_mm: null,
+                upright_height_mm: null,
+                pose_confirmed_at: null,
+                is_demo: false,
+                imported_at: now,
+                updated_at: now,
+              };
+              scanModels.push(rec);
+              return { model: rec, inspect };
+            }
             const inspect = buildInspectForPath(fp, sf);
             for (const m of scanModels) {
               if (m.task_id === taskId) m.is_active = false;
@@ -532,17 +799,190 @@ async function installScanTauriMock(page: Page): Promise<void> {
             const taskId = Number(args.taskId);
             return scanModels
               .filter((m) => m.task_id === taskId)
-              .sort((a, b) => Number(b.version_no) - Number(a.version_no));
+              .sort((a, b) => Number(b.version_no) - Number(a.version_no))
+              .map((m) => ({ ...m }));
           }
           case "load_scan_model_preview": {
             const modelId = Number(args.modelId);
             const found = scanModels.find((m) => m.id === modelId);
             if (!found) throw new Error("model not found");
-            const inspect = buildInspectForPath(
-              String(found.source_path),
-              Number(found.unit_scale_factor)
-            );
-            return { model: found, inspect };
+            const inspect = makePosedInspectForRecord(found);
+            return { model: { ...found }, inspect };
+          }
+          case "suggest_scan_model_pose": {
+            const modelId = Number(args.modelId);
+            const found = scanModels.find((m) => m.id === modelId);
+            if (!found) throw new Error("model not found");
+            return makeSuggestionForModel(found);
+          }
+          case "save_scan_model_pose": {
+            const inp = (args.input as Record<string, unknown>) || {};
+            const modelId = Number(inp.model_id);
+            const found = scanModels.find((m) => m.id === modelId);
+            if (!found) throw new Error("model not found");
+            const angles: [number, number, number] = [
+              Number(inp.rotation_x_deg ?? 0),
+              Number(inp.rotation_y_deg ?? 0),
+              Number(inp.rotation_z_deg ?? 0),
+            ];
+            const source = String(inp.source || "manual");
+            const sourcePath = String(found.source_path || "");
+            const isBowl = sourcePath.endsWith("bowl_squat.stl");
+            const isFigurine = sourcePath.endsWith("irregular_figurine.stl");
+            const rawDims = isBowl
+              ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
+              : isFigurine
+                ? { length_x_mm: 170.0, width_y_mm: 130.0, height_z_mm: 150.0 }
+                : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
+            const isZero = angles.every((a) => Math.abs(a) < 1e-6);
+            let uprightDims = rawDims;
+            if (!isZero) {
+              if (isBowl) {
+                uprightDims = { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 };
+              } else if (source === "auto") {
+                uprightDims = { length_x_mm: 120.0, width_y_mm: 90.0, height_z_mm: 170.0 };
+              } else {
+                uprightDims = { length_x_mm: 130.0, width_y_mm: 100.0, height_z_mm: 175.0 };
+              }
+            }
+            found.pose_rotation_x_deg = angles[0];
+            found.pose_rotation_y_deg = angles[1];
+            found.pose_rotation_z_deg = angles[2];
+            found.pose_source = source;
+            found.upright_length_mm = uprightDims.length_x_mm;
+            found.upright_width_mm = uprightDims.width_y_mm;
+            found.upright_height_mm = uprightDims.height_z_mm;
+            found.pose_confirmed_at = now;
+            found.updated_at = now;
+            const backfill = inp.backfill_task_dims !== false;
+            const targetTask = tasks.find((t) => t.id === found.task_id);
+            if (backfill && targetTask) {
+              targetTask.length_mm = uprightDims.length_x_mm;
+              targetTask.width_mm = uprightDims.width_y_mm;
+              targetTask.height_mm = uprightDims.height_z_mm;
+            }
+            return {
+              model: { ...found },
+              inspect: makePosedInspectForRecord(found),
+              dims_backfilled: backfill,
+              task_dims_mm: backfill
+                ? {
+                    length_mm: uprightDims.length_x_mm,
+                    width_mm: uprightDims.width_y_mm,
+                    height_mm: uprightDims.height_z_mm,
+                    model_mm: {
+                      length_x_mm: uprightDims.length_x_mm,
+                      width_y_mm: uprightDims.width_y_mm,
+                      height_z_mm: uprightDims.height_z_mm,
+                    },
+                  }
+                : null,
+            };
+          }
+          case "apply_scan_model_three_point_pose": {
+            const inp = (args.input as Record<string, unknown>) || {};
+            const modelId = Number(inp.model_id);
+            const found = scanModels.find((m) => m.id === modelId);
+            if (!found) throw new Error("model not found");
+            const pts = (inp.points_mm as Array<[number, number, number]>) || [];
+            if (pts.length !== 3) throw new Error("三点定底面必须提供恰好 3 个点。");
+            (window as unknown as Record<string, unknown>).__lastThreePointPoints = pts;
+            const sourcePath = String(found.source_path || "");
+            const isBowl = sourcePath.endsWith("bowl_squat.stl");
+            const isFigurine = sourcePath.endsWith("irregular_figurine.stl");
+            const uprightDims = isBowl
+              ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
+              : isFigurine
+                ? { length_x_mm: 110.0, width_y_mm: 80.0, height_z_mm: 185.0 }
+                : { length_x_mm: 120.0, width_y_mm: 90.0, height_z_mm: 170.0 };
+            const angles: [number, number, number] = isFigurine
+              ? [-33.2, 21.4, 57.8]
+              : [0.0, 0.0, 0.0];
+            found.pose_rotation_x_deg = angles[0];
+            found.pose_rotation_y_deg = angles[1];
+            found.pose_rotation_z_deg = angles[2];
+            found.pose_source = "manual";
+            found.upright_length_mm = uprightDims.length_x_mm;
+            found.upright_width_mm = uprightDims.width_y_mm;
+            found.upright_height_mm = uprightDims.height_z_mm;
+            found.pose_confirmed_at = now;
+            found.updated_at = now;
+            const backfill = inp.backfill_task_dims !== false;
+            const targetTask = tasks.find((t) => t.id === found.task_id);
+            if (backfill && targetTask) {
+              targetTask.length_mm = uprightDims.length_x_mm;
+              targetTask.width_mm = uprightDims.width_y_mm;
+              targetTask.height_mm = uprightDims.height_z_mm;
+            }
+            return {
+              model: { ...found },
+              inspect: makePosedInspectForRecord(found),
+              angles_deg: angles,
+              plane_normal_current: [0.12, -0.08, -0.9896],
+              triangle_area_mm2: 1420.5,
+              dims_backfilled: backfill,
+              task_dims_mm: backfill
+                ? {
+                    length_mm: uprightDims.length_x_mm,
+                    width_mm: uprightDims.width_y_mm,
+                    height_mm: uprightDims.height_z_mm,
+                    model_mm: {
+                      length_x_mm: uprightDims.length_x_mm,
+                      width_y_mm: uprightDims.width_y_mm,
+                      height_z_mm: uprightDims.height_z_mm,
+                    },
+                  }
+                : null,
+            };
+          }
+          case "reset_scan_model_pose": {
+            const modelId = Number(args.modelId);
+            const found = scanModels.find((m) => m.id === modelId);
+            if (!found) throw new Error("model not found");
+            const hadPose = String(found.pose_source || "none") !== "none";
+            const oldDims = hadPose
+              ? {
+                  length_mm: Number(found.upright_length_mm ?? 0),
+                  width_mm: Number(found.upright_width_mm ?? 0),
+                  height_mm: Number(found.upright_height_mm ?? 0),
+                }
+              : null;
+            found.pose_rotation_x_deg = 0;
+            found.pose_rotation_y_deg = 0;
+            found.pose_rotation_z_deg = 0;
+            found.pose_source = "none";
+            found.upright_length_mm = null;
+            found.upright_width_mm = null;
+            found.upright_height_mm = null;
+            found.pose_confirmed_at = null;
+            found.updated_at = now;
+            let dimsRestored = false;
+            const targetTask = tasks.find((t) => t.id === found.task_id);
+            if (
+              hadPose &&
+              oldDims &&
+              targetTask &&
+              Math.abs(Number(targetTask.length_mm) - oldDims.length_mm) <= 0.5 &&
+              Math.abs(Number(targetTask.width_mm) - oldDims.width_mm) <= 0.5 &&
+              Math.abs(Number(targetTask.height_mm) - oldDims.height_mm) <= 0.5
+            ) {
+              targetTask.length_mm = Number(found.length_x_mm);
+              targetTask.width_mm = Number(found.width_y_mm);
+              targetTask.height_mm = Number(found.height_z_mm);
+              dimsRestored = true;
+            }
+            return {
+              model: { ...found },
+              inspect: makePosedInspectForRecord(found),
+              dims_restored: dimsRestored,
+              task_dims_mm: dimsRestored
+                ? {
+                    length_mm: found.length_x_mm,
+                    width_mm: found.width_y_mm,
+                    height_mm: found.height_z_mm,
+                  }
+                : null,
+            };
           }
           case "create_task_and_import_scan_model": {
             const inp = (args.input as Record<string, unknown>) || {};
@@ -726,6 +1166,236 @@ test("3D Scan Import acceptance: demo bottle STL, >5mm warning, unit anomaly con
   await expect(page.getByTestId("watch-conflict-choice")).toContainText("另存为新版本");
   await page.getByRole("button", { name: "覆盖导入到任务" }).click();
   await expect(page.getByTestId("scan-watch-modal")).toBeHidden();
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Scan model pose slice: auto suggestion preview, cancel no backfill, confirm backfill, manual 90 flip, reset restore, and squat bowl low confidence", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(`${err.name}: ${err.message}`));
+
+  await installScanTauriMock(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "三维扫描", exact: true }).click();
+  await expect(page.getByTestId("task-scan-panel")).toBeVisible();
+
+  // 1. Import tilted irregular ornament: raw orientation kept, no silent upright/backfill.
+  await page.evaluate(() => {
+    (window as unknown as { __setMockPickedScanFile: (p: string) => void }).__setMockPickedScanFile(
+      "/mock/revo/ornament_tilted.stl"
+    );
+  });
+  await page.getByRole("button", { name: "导入 STL / OBJ / PLY" }).click();
+  await expect(page.getByTestId("scan-pending-import")).toContainText("ornament_tilted.stl");
+  await page.getByRole("button", { name: /确认导入并存入任务/ }).click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("ornament_tilted.stl");
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(1)).toHaveText("180.0");
+  // Task dims were not backfilled on import.
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(2)).toHaveText("120.0");
+
+  // 2. Auto upright is suggestion-only: preview before/after bbox + confidence.
+  await page.getByTestId("scan-auto-upright-btn").click();
+  const suggestion = page.getByTestId("scan-pose-suggestion");
+  await expect(suggestion).toBeVisible();
+  await expect(page.getByTestId("scan-pose-confidence")).toContainText("高置信度");
+  await expect(page.getByTestId("scan-suggestion-before")).toContainText(
+    "180.0 × 150.0 × 160.0 mm"
+  );
+  await expect(page.getByTestId("scan-suggestion-after")).toContainText(
+    "120.0 × 90.0 × 170.0 mm"
+  );
+  await expect(page.getByTestId("scan-suggestion-shrink")).toContainText("包围盒体积缩小");
+  await expect(page.getByTestId("scan-suggestion-angles")).toContainText("X 12.5° / Y -8.0° / Z 25.0°");
+  await expect(page.getByTestId("scan-suggestion-notes")).toContainText("仅在确认后写入数据库");
+  // Still not saved while previewing.
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(2)).toHaveText("120.0");
+
+  // 3. Cancel suggestion -> no DB change, no backfill.
+  await page.getByTestId("scan-cancel-suggestion-btn").click();
+  await expect(suggestion).toHaveCount(0);
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已取消自动摆正建议");
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(1)).toHaveText("180.0");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(2)).toHaveText("120.0");
+
+  // 4. Auto upright -> confirm -> saves pose and backfills task dims.
+  await page.getByTestId("scan-auto-upright-btn").click();
+  await expect(suggestion).toBeVisible();
+  await page.getByTestId("scan-confirm-suggestion-btn").click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已确认自动摆正姿态");
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已回填任务");
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("自动建议（已确认）");
+  await expect(page.getByTestId("scan-meta-upright-dims")).toContainText(
+    "120.0 × 90.0 × 170.0 mm"
+  );
+  await expect(page.getByTestId("scan-meta-pose-angles")).toContainText(
+    "X 12.5° / Y -8.0° / Z 25.0°"
+  );
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(1)).toHaveText("120.0");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(2)).toHaveText("120.0");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(1)).toHaveText("170.0");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(2)).toHaveText("170.0");
+  await expect(page.getByTestId("scan-dim-warn-pill")).toHaveCount(0);
+
+  // 5. Manual fine-tune: 90° flip shortcut updates preview live, save writes manual source.
+  await page.getByTestId("scan-flip-x-plus").click();
+  await expect(page.getByTestId("scan-pose-dirty-hint")).toBeVisible();
+  await expect(page.getByTestId("scan-angle-x")).toHaveValue("102.5");
+  await page.getByTestId("scan-save-manual-pose-btn").click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已保存手动姿态");
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已回填任务");
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("手动微调");
+  await expect(page.getByTestId("scan-meta-pose-angles")).toContainText("X 102.5°");
+  await expect(page.getByTestId("scan-meta-upright-dims")).toContainText(
+    "130.0 × 100.0 × 175.0 mm"
+  );
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(1)).toHaveText("130.0");
+
+  // 6. Reset pose -> pose cleared, bbox restored to raw, task dims restored (matched old upright dims).
+  await page.getByTestId("scan-reset-pose-btn").click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已重置姿态为原始导入方向");
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("任务尺寸已恢复");
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
+  await expect(page.getByTestId("scan-meta-upright-dims")).toContainText("未摆正");
+  await expect(page.getByTestId("scan-meta-pose-angles")).toContainText("X 0.0° / Y 0.0° / Z 0.0°");
+  await expect(page.getByTestId("scan-angle-x")).toHaveValue("0");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(1)).toHaveText("180.0");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(2)).toHaveText("180.0");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(1)).toHaveText("160.0");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(2)).toHaveText("160.0");
+
+  // 7. Squat bowl model: low confidence warning, stays flat (height 60, not stood up).
+  await page.evaluate(() => {
+    (window as unknown as { __setMockPickedScanFile: (p: string) => void }).__setMockPickedScanFile(
+      "/mock/revo/bowl_squat.stl"
+    );
+  });
+  await page.getByRole("button", { name: "导入 STL / OBJ / PLY" }).click();
+  await expect(page.getByTestId("scan-pending-import")).toContainText("bowl_squat.stl");
+  await page.getByRole("button", { name: /确认导入并存入任务/ }).click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("bowl_squat.stl");
+  await page.getByTestId("scan-auto-upright-btn").click();
+  await expect(page.getByTestId("scan-pose-suggestion")).toBeVisible();
+  await expect(page.getByTestId("scan-pose-confidence")).toContainText("低置信度");
+  const squatWarning = page.getByTestId("scan-squat-warning");
+  await expect(squatWarning).toBeVisible();
+  await expect(squatWarning).toContainText("矮宽器物");
+  await expect(squatWarning).toContainText("人工确认");
+  await expect(page.getByTestId("scan-suggestion-before")).toContainText(
+    "180.0 × 180.0 × 60.0 mm"
+  );
+  await expect(page.getByTestId("scan-suggestion-after")).toContainText(
+    "180.0 × 180.0 × 60.0 mm"
+  );
+  // Cancel leaves bowl pose/raw data untouched.
+  await page.getByTestId("scan-cancel-suggestion-btn").click();
+  await expect(page.getByTestId("scan-pose-suggestion")).toHaveCount(0);
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Three-point base plane pose: low-confidence auto suggests three-point, pick 3 points uprights irregular figurine with matching height", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(`${err.name}: ${err.message}`));
+
+  await installScanTauriMock(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "三维扫描", exact: true }).click();
+  await expect(page.getByTestId("task-scan-panel")).toBeVisible();
+
+  // Import irregular figurine (raw tilted AABB 170×130×150 mm), no silent pose/backfill.
+  await page.evaluate(() => {
+    (window as unknown as { __setMockPickedScanFile: (p: string) => void }).__setMockPickedScanFile(
+      "/mock/revo/irregular_figurine.stl"
+    );
+  });
+  await page.getByRole("button", { name: "导入 STL / OBJ / PLY" }).click();
+  await expect(page.getByTestId("scan-pending-import")).toContainText("irregular_figurine.stl");
+  await page.getByRole("button", { name: /确认导入并存入任务/ }).click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("irregular_figurine.stl");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(1)).toHaveText("170.0");
+
+  // Auto suggestion retained, low confidence -> guides user to three-point method by default.
+  await page.getByTestId("scan-auto-upright-btn").click();
+  await expect(page.getByTestId("scan-pose-suggestion")).toBeVisible();
+  await expect(page.getByTestId("scan-pose-confidence")).toContainText("低置信度");
+  await expect(page.getByTestId("scan-three-point-guidance")).toBeVisible();
+  await expect(page.getByTestId("scan-three-point-guidance")).toContainText("建议改用「三点定底面」");
+  await expect(page.getByTestId("scan-suggestion-three-point-btn")).toContainText("改用三点定底面");
+  await expect(page.getByTestId("scan-confirm-suggestion-btn")).toContainText("需人工确认");
+
+  // Follow guidance -> enters three-point picking mode without saving anything yet.
+  await page.getByTestId("scan-suggestion-three-point-btn").click();
+  await expect(page.getByTestId("scan-pose-suggestion")).toHaveCount(0);
+  await expect(page.getByTestId("scan-three-point-panel")).toBeVisible();
+  await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 0 / 3");
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
+
+  // Pick 3 points on the model surface in the 3D viewer canvas.
+  const canvas = page.getByTestId("scan-3d-canvas");
+  await expect(canvas).toBeVisible();
+  await canvas.scrollIntoViewIfNeeded();
+  const box = await canvas.boundingBox();
+  expect(box).not.toBeNull();
+  if (!box) return;
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  await page.mouse.click(cx, cy);
+  await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 1 / 3");
+  await expect(page.getByTestId("scan-picked-points")).toContainText("点 1");
+  await page.mouse.click(cx + 24, cy + 12);
+  await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 2 / 3");
+  await page.mouse.click(cx - 22, cy + 14);
+
+  // 3rd point auto-fits plane normal, uprights and backfills task dims (height matches physical 185 mm).
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已按三点定底面扶正");
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已回填任务");
+  await expect(page.getByTestId("scan-three-point-panel")).toHaveCount(0);
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("手动微调");
+  await expect(page.getByTestId("scan-meta-upright-dims")).toContainText(
+    "110.0 × 80.0 × 185.0 mm"
+  );
+  await expect(page.getByTestId("scan-meta-pose-angles")).toContainText(
+    "X -33.2° / Y 21.4° / Z 57.8°"
+  );
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(1)).toHaveText("110.0");
+  await expect(page.getByTestId("scan-dim-row-length").locator("td").nth(2)).toHaveText("110.0");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(1)).toHaveText("185.0");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(2)).toHaveText("185.0");
+  await expect(page.getByTestId("scan-dim-warn-pill")).toHaveCount(0);
+
+  const picked = await page.evaluate(
+    () => (window as unknown as { __lastThreePointPoints?: number[][] }).__lastThreePointPoints
+  );
+  expect(Array.isArray(picked)).toBe(true);
+  expect(picked?.length).toBe(3);
+  for (const p of picked ?? []) {
+    expect(p.length).toBe(3);
+    for (const v of p) expect(Number.isFinite(v)).toBe(true);
+  }
+
+  // Reset restores raw orientation and task raw dims (matched prior upright dims).
+  await page.getByTestId("scan-reset-pose-btn").click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已重置姿态为原始导入方向");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(1)).toHaveText("150.0");
+  await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(2)).toHaveText("150.0");
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);

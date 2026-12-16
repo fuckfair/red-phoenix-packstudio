@@ -1074,6 +1074,14 @@ impl SidecarManager {
         self.call("generate_demo_bottle_stl", Some(params))
     }
 
+    pub fn suggest_scan_model_pose(&self, params: Value) -> Result<Value, String> {
+        self.call("suggest_scan_model_pose", Some(params))
+    }
+
+    pub fn pose_from_three_points(&self, params: Value) -> Result<Value, String> {
+        self.call("pose_from_three_points", Some(params))
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {

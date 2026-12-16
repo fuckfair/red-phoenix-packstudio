@@ -62,6 +62,7 @@ from .rules_engine import (
     plan_nesting_with_remnants,
 )
 from .project_package import export_rppack, unpack_rppack
+from .mesh_pose import pose_from_three_points, suggest_scan_model_pose
 from .scan_model import (
     DEFAULT_MAX_PREVIEW_TRIANGLES,
     DEMO_BOTTLE_HEIGHT_Z_MM,
@@ -706,6 +707,8 @@ def handle_request(
 
         if method == "inspect_scan_model":
             params = _require_params(request)
+            raw_pose = params.get("pose_rotation_deg")
+            pose_rotation = raw_pose if isinstance(raw_pose, list) else None
             result = inspect_scan_model(
                 file_path=str(params["file_path"]),
                 scale_factor=float(params.get("scale_factor", 1.0)),
@@ -714,6 +717,35 @@ def handle_request(
                     params.get("max_preview_triangles", DEFAULT_MAX_PREVIEW_TRIANGLES)
                 ),
                 task_dims_mm=params.get("task_dims_mm"),
+                pose_rotation_deg=pose_rotation,
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "suggest_scan_model_pose":
+            params = _require_params(request)
+            result = suggest_scan_model_pose(
+                file_path=str(params.get("file_path") or params.get("path")),
+                scale_factor=float(params.get("scale_factor", 1.0)),
+                include_preview=bool(params.get("include_preview", True)),
+                max_preview_triangles=int(
+                    params.get("max_preview_triangles", DEFAULT_MAX_PREVIEW_TRIANGLES)
+                ),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "pose_from_three_points":
+            params = _require_params(request)
+            raw_cur = params.get("current_pose_rotation_deg")
+            current_rotation = raw_cur if isinstance(raw_cur, list) else [0.0, 0.0, 0.0]
+            result = pose_from_three_points(
+                file_path=str(params.get("file_path") or params.get("source_path")),
+                points_mm=params.get("points_mm") or [],
+                current_pose_rotation_deg=current_rotation,
+                scale_factor=float(params.get("scale_factor", 1.0)),
+                include_preview=bool(params.get("include_preview", True)),
+                max_preview_triangles=int(
+                    params.get("max_preview_triangles", DEFAULT_MAX_PREVIEW_TRIANGLES)
+                ),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

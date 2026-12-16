@@ -2,7 +2,12 @@
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import type { ScanModelBboxMm, ScanPreviewMesh } from "../lib/scanTauri";
+import {
+  computePoseDeltaMatrix,
+  type Matrix3,
+  type ScanModelBboxMm,
+  type ScanPreviewMesh,
+} from "../lib/scanTauri";
 
 type RenderMode = "solid" | "wireframe" | "solid_wireframe";
 
@@ -10,6 +15,16 @@ const props = defineProps<{
   previewMesh: ScanPreviewMesh | null;
   bboxMm: ScanModelBboxMm | null;
   modelLabel?: string;
+  /** Draft model pose (XYZ degrees); preview mesh already includes saved pose. */
+  rotationDeg?: [number, number, number];
+  savedRotationDeg?: [number, number, number];
+  /** Three-point base selection mode: click model surface to pick points (mm). */
+  pickMode?: boolean;
+  pickPoints?: [number, number, number][];
+}>();
+
+const emit = defineEmits<{
+  (e: "pick", point: [number, number, number]): void;
 }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
@@ -25,6 +40,9 @@ let controls: OrbitControls | null = null;
 let contentGroup: THREE.Group | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let rafId: number | null = null;
+let pickTargets: THREE.Mesh[] = [];
+let pickDownPos: { x: number; y: number } | null = null;
+let pickCleanup: Array<() => void> = [];
 
 function decodeFloat32Base64(b64: string): Float32Array {
   const binary = window.atob(b64);
@@ -151,14 +169,95 @@ function buildGeometryFromPreview(mesh: ScanPreviewMesh): THREE.BufferGeometry {
   const rawVerts = decodeFloat32Base64(mesh.vertices_f32_b64);
   const rawIndices = decodeUint32Base64(mesh.indices_u32_b64);
 
-  // PackStudio (X, Y, Z_up) -> Three.js (X, Z_up, Y)
+  // Preview mesh already contains the saved pose. Apply delta rotation for live draft angles.
+  // While picking three-point base markers, always use the saved-pose frame so
+  // clicked coordinates match backend current-pose coordinates.
+  const draft: [number, number, number] = props.pickMode
+    ? [0, 0, 0]
+    : (props.rotationDeg ?? [0, 0, 0]);
+  const saved: [number, number, number] = props.pickMode
+    ? [0, 0, 0]
+    : (props.savedRotationDeg ?? [0, 0, 0]);
+  const m: Matrix3 = computePoseDeltaMatrix(draft, saved);
+  const isIdentityDelta =
+    Math.abs(m[0] - 1) < 1e-9 &&
+    Math.abs(m[4] - 1) < 1e-9 &&
+    Math.abs(m[8] - 1) < 1e-9 &&
+    Math.abs(m[1]) < 1e-9 &&
+    Math.abs(m[2]) < 1e-9 &&
+    Math.abs(m[3]) < 1e-9 &&
+    Math.abs(m[5]) < 1e-9 &&
+    Math.abs(m[6]) < 1e-9 &&
+    Math.abs(m[7]) < 1e-9;
+
   const vCount = rawVerts.length / 3;
+  let workingVerts: Float32Array;
+  if (isIdentityDelta) {
+    workingVerts = rawVerts;
+  } else {
+    // Rotate around bbox center then recenter XY / base Z=0 (same as sidecar transform).
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < vCount; i++) {
+      const x = rawVerts[i * 3];
+      const y = rawVerts[i * 3 + 1];
+      const z = rawVerts[i * 3 + 2];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const cx = 0.5 * (minX + maxX);
+    const cy = 0.5 * (minY + maxY);
+    const cz = 0.5 * (minZ + maxZ);
+    const rotated = new Float32Array(rawVerts.length);
+    minX = Infinity;
+    minY = Infinity;
+    minZ = Infinity;
+    maxX = -Infinity;
+    maxY = -Infinity;
+    maxZ = -Infinity;
+    for (let i = 0; i < vCount; i++) {
+      const x = rawVerts[i * 3] - cx;
+      const y = rawVerts[i * 3 + 1] - cy;
+      const z = rawVerts[i * 3 + 2] - cz;
+      const rx = m[0] * x + m[1] * y + m[2] * z;
+      const ry = m[3] * x + m[4] * y + m[5] * z;
+      const rz = m[6] * x + m[7] * y + m[8] * z;
+      rotated[i * 3] = rx;
+      rotated[i * 3 + 1] = ry;
+      rotated[i * 3 + 2] = rz;
+      if (rx < minX) minX = rx;
+      if (rx > maxX) maxX = rx;
+      if (ry < minY) minY = ry;
+      if (ry > maxY) maxY = ry;
+      if (rz < minZ) minZ = rz;
+      if (rz > maxZ) maxZ = rz;
+    }
+    const ox = -(minX + maxX) * 0.5;
+    const oy = -(minY + maxY) * 0.5;
+    const oz = -minZ;
+    workingVerts = new Float32Array(rawVerts.length);
+    for (let i = 0; i < vCount; i++) {
+      workingVerts[i * 3] = rotated[i * 3] + ox;
+      workingVerts[i * 3 + 1] = rotated[i * 3 + 1] + oy;
+      workingVerts[i * 3 + 2] = rotated[i * 3 + 2] + oz;
+    }
+  }
+
+  // PackStudio (X, Y, Z_up) -> Three.js (X, Z_up, Y)
   const threeVerts = new Float32Array(rawVerts.length);
   for (let i = 0; i < vCount; i++) {
     const base = i * 3;
-    threeVerts[base] = rawVerts[base];
-    threeVerts[base + 1] = rawVerts[base + 2];
-    threeVerts[base + 2] = rawVerts[base + 1];
+    threeVerts[base] = workingVerts[base];
+    threeVerts[base + 1] = workingVerts[base + 2];
+    threeVerts[base + 2] = workingVerts[base + 1];
   }
 
   // Flip triangle winding after swapping Y and Z to keep outward normals
@@ -180,6 +279,7 @@ function buildGeometryFromPreview(mesh: ScanPreviewMesh): THREE.BufferGeometry {
 function rebuildSceneContent(reframeCamera = false): void {
   if (!scene || !contentGroup) return;
   clearSceneContent();
+  pickTargets = [];
 
   const pm = props.previewMesh;
   const bb = props.bboxMm;
@@ -201,6 +301,7 @@ function rebuildSceneContent(reframeCamera = false): void {
 
   const geo = buildGeometryFromPreview(pm);
 
+  let solidMesh: THREE.Mesh | null = null;
   if (renderMode.value === "solid" || renderMode.value === "solid_wireframe") {
     const solidMat = new THREE.MeshStandardMaterial({
       color: 0x3b82f6,
@@ -211,7 +312,7 @@ function rebuildSceneContent(reframeCamera = false): void {
       polygonOffsetFactor: 1,
       polygonOffsetUnits: 1,
     });
-    const solidMesh = new THREE.Mesh(geo, solidMat);
+    solidMesh = new THREE.Mesh(geo, solidMat);
     contentGroup.add(solidMesh);
   }
 
@@ -225,7 +326,9 @@ function rebuildSceneContent(reframeCamera = false): void {
     });
     const wireMesh = new THREE.Mesh(wireGeo, wireMat);
     contentGroup.add(wireMesh);
+    if (!solidMesh) pickTargets.push(wireMesh);
   }
+  if (solidMesh) pickTargets.push(solidMesh);
 
   // Bounding box wireframe + L/W/H mm labels (centered in XY, base at Z=0 matching preview mesh)
   if (showBbox.value) {
@@ -257,12 +360,47 @@ function rebuildSceneContent(reframeCamera = false): void {
     contentGroup.add(zLbl);
   }
 
+  // Three-point picked markers (PackStudio mm -> Three X, Z_up, Y swap)
+  const pts = props.pickPoints ?? [];
+  if (pts.length > 0) {
+    const markerRadius = Math.max(1.2, maxDim * 0.012);
+    const colors = [0xf97316, 0x0ea5e9, 0x22c55e];
+    const markerVecs: THREE.Vector3[] = [];
+    for (let i = 0; i < Math.min(pts.length, 3); i++) {
+      const [px, py, pz] = pts[i];
+      const vec = new THREE.Vector3(px, pz, py);
+      markerVecs.push(vec);
+      const sphereGeo = new THREE.SphereGeometry(markerRadius, 16, 12);
+      const sphereMat = new THREE.MeshBasicMaterial({
+        color: colors[i % colors.length],
+        depthTest: false,
+        depthWrite: false,
+      });
+      const marker = new THREE.Mesh(sphereGeo, sphereMat);
+      marker.position.copy(vec);
+      marker.renderOrder = 30;
+      contentGroup.add(marker);
+    }
+    if (markerVecs.length >= 2) {
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(markerVecs);
+      const lineMat = new THREE.LineBasicMaterial({
+        color: 0xf59e0b,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const lineObj =
+        markerVecs.length >= 3 ? new THREE.LineLoop(lineGeo, lineMat) : new THREE.Line(lineGeo, lineMat);
+      lineObj.renderOrder = 29;
+      contentGroup.add(lineObj);
+    }
+  }
+
   if (reframeCamera) {
     setCameraPreset("iso");
   }
 }
 
-function setCameraPreset(preset: "iso" | "top" | "front" | "side"): void {
+function setCameraPreset(preset: "iso" | "top" | "bottom" | "front" | "side"): void {
   if (!camera || !controls) return;
   const bb = props.bboxMm;
   const L = Math.max(10, bb?.length_x_mm ?? 120);
@@ -284,6 +422,9 @@ function setCameraPreset(preset: "iso" | "top" | "front" | "side"): void {
     camera.position.set(0, maxDim * 2.15, 0.5);
   } else if (preset === "front") {
     camera.position.set(0, H * 0.5, maxDim * 1.9);
+  } else if (preset === "bottom") {
+    // Angled below the model for picking bottom base plane points.
+    camera.position.set(maxDim * 0.45, -maxDim * 1.85, maxDim * 0.45);
   } else if (preset === "side") {
     camera.position.set(maxDim * 1.9, H * 0.5, 0);
   }
@@ -310,6 +451,54 @@ function startRenderLoop(): void {
     }
   };
   tick();
+}
+
+function detachPickHandlers(): void {
+  for (const fn of pickCleanup) fn();
+  pickCleanup = [];
+  pickDownPos = null;
+}
+
+function performPick(ev: PointerEvent): void {
+  if (!camera || !renderer || pickTargets.length === 0) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const ndcX = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+  const ndcY = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+  const raycaster = new THREE.Raycaster();
+  raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
+  const hits = raycaster.intersectObjects(pickTargets, false);
+  if (hits.length === 0) return;
+  const hit = hits[0].point;
+  // Three.js (X, Z_up, Y) -> PackStudio (X, Y, Z_up) in preview coordinate frame (mm).
+  const point: [number, number, number] = [
+    Number(hit.x.toFixed(3)),
+    Number(hit.z.toFixed(3)),
+    Number(hit.y.toFixed(3)),
+  ];
+  emit("pick", point);
+}
+
+function attachPickHandlers(dom: HTMLCanvasElement): void {
+  detachPickHandlers();
+  const onPointerDown = (ev: PointerEvent) => {
+    if (!props.pickMode || ev.button !== 0) return;
+    pickDownPos = { x: ev.clientX, y: ev.clientY };
+  };
+  const onPointerUp = (ev: PointerEvent) => {
+    if (!props.pickMode || ev.button !== 0 || !pickDownPos) return;
+    const moved = Math.hypot(ev.clientX - pickDownPos.x, ev.clientY - pickDownPos.y);
+    pickDownPos = null;
+    if (moved <= 6) {
+      performPick(ev);
+    }
+  };
+  dom.addEventListener("pointerdown", onPointerDown);
+  dom.addEventListener("pointerup", onPointerUp);
+  pickCleanup.push(() => {
+    dom.removeEventListener("pointerdown", onPointerDown);
+    dom.removeEventListener("pointerup", onPointerUp);
+  });
 }
 
 function initThreeScene(): void {
@@ -360,11 +549,13 @@ function initThreeScene(): void {
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.enablePan = true;
+    attachPickHandlers(renderer.domElement);
 
     contentGroup = new THREE.Group();
     scene.add(contentGroup);
 
     rebuildSceneContent(true);
+    lastPreviewMesh = props.previewMesh;
     startRenderLoop();
 
     if (typeof ResizeObserver !== "undefined") {
@@ -378,6 +569,7 @@ function initThreeScene(): void {
 }
 
 function cleanupThreeScene(): void {
+  detachPickHandlers();
   if (rafId !== null) {
     window.cancelAnimationFrame(rafId);
     rafId = null;
@@ -405,12 +597,23 @@ function cleanupThreeScene(): void {
   camera = null;
 }
 
+let lastPreviewMesh: ScanPreviewMesh | null = null;
 watch(
-  () => [props.previewMesh, props.bboxMm],
+  () => [
+    props.previewMesh,
+    props.bboxMm,
+    props.rotationDeg,
+    props.savedRotationDeg,
+    props.pickMode,
+    props.pickPoints,
+  ],
   () => {
-    if (scene && contentGroup) {
-      rebuildSceneContent(true);
-    }
+    if (!scene || !contentGroup) return;
+    const meshChanged = props.previewMesh !== lastPreviewMesh;
+    lastPreviewMesh = props.previewMesh;
+    // Camera orbit only reframes when a different preview mesh is loaded,
+    // not while live draft pose rotation updates the bounding box.
+    rebuildSceneContent(meshChanged);
   }
 );
 
@@ -460,8 +663,10 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="toolbar-group" role="group" aria-label="视角预设">
+        <span class="tb-group-label">查看视角</span>
         <button type="button" class="tb-btn" @click="setCameraPreset('iso')">等轴</button>
         <button type="button" class="tb-btn" @click="setCameraPreset('top')">俯视</button>
+        <button type="button" class="tb-btn" @click="setCameraPreset('bottom')">仰视</button>
         <button type="button" class="tb-btn" @click="setCameraPreset('front')">正视</button>
         <button type="button" class="tb-btn" @click="setCameraPreset('side')">侧视</button>
       </div>
@@ -487,14 +692,24 @@ onBeforeUnmount(() => {
           {{ bboxMm.height_z_mm.toFixed(1) }} mm
         </p>
       </div>
-      <div ref="hostEl" class="viewer-canvas-host" :class="{ hidden: Boolean(webglError) }"></div>
+      <div
+        ref="hostEl"
+        class="viewer-canvas-host"
+        :class="{ hidden: Boolean(webglError), 'pick-mode': Boolean(pickMode) }"
+      ></div>
       <div v-if="bboxMm && !webglError" class="viewer-hud">
         <span v-if="modelLabel" class="hud-name">{{ modelLabel }}</span>
         <span class="hud-dims">
           {{ bboxMm.length_x_mm.toFixed(1) }} × {{ bboxMm.width_y_mm.toFixed(1) }} ×
           {{ bboxMm.height_z_mm.toFixed(1) }} mm
         </span>
-        <span class="hud-tip">左键旋转 · 滚轮缩放 · 右键平移</span>
+        <span class="hud-tip">
+          {{
+            pickMode
+              ? `三点定底面：点击模型表面选点（已选 ${pickPoints?.length ?? 0}/3）· 拖拽旋转视角/滚轮缩放`
+              : "查看视角：左键旋转 · 滚轮缩放 · 右键平移（不改模型姿态）"
+          }}
+        </span>
       </div>
     </div>
   </div>
@@ -539,6 +754,13 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
+.tb-group-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 0 4px 0 6px;
+  align-self: center;
+}
+
 .tb-btn:hover {
   color: var(--text-primary);
   background: var(--bg-subtle);
@@ -578,6 +800,10 @@ onBeforeUnmount(() => {
 
 .viewer-canvas-host.hidden {
   display: none;
+}
+
+.viewer-canvas-host.pick-mode {
+  cursor: crosshair;
 }
 
 .viewer-fallback {
