@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import ActionButton from "./ActionButton.vue";
+import BrandWordmark from "./BrandWordmark.vue";
 import RulesThresholdCard from "./RulesThresholdCard.vue";
 import ScanWatchSettingsCard from "./ScanWatchSettingsCard.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
@@ -99,8 +100,8 @@ const platformDisplay = computed<string>(() => {
 const sidecarModeDisplay = computed<string>(() => {
   if (!appInfo.value) return "—";
   return appInfo.value.sidecar_mode === "bundled_runtime"
-    ? "随包内置独立 Python 运行时（免安装环境）"
-    : "开发环境虚拟环境（dev_venv）";
+    ? "随软件内置（免配置）"
+    : "本地开发运行环境";
 });
 
 function formatBytes(bytes: number): string {
@@ -194,7 +195,7 @@ async function handleBackupNow(chooseCustomFolder: boolean): Promise<void> {
     await runAsyncTask(
       {
         key: "settings:backup-now",
-        label: "正在生成一致性 SQLite 快照并备份照片目录…",
+        label: "正在打包本地数据与照片目录…",
         errorTitle: "数据备份失败",
         successToast: (res) => `备份完成：${res.entry.folder_name}`,
         onError: (msg) => {
@@ -225,7 +226,7 @@ async function openRestorePreviewForPath(backupPath: string): Promise<void> {
     await runAsyncTask(
       {
         key: "settings:inspect-backup",
-        label: "正在校验备份 SHA-256 与 SQLite 完整性…",
+        label: "正在核验备份文件完整性…",
         errorTitle: "备份校验失败",
         onError: (msg) => {
           errorMessage.value = msg;
@@ -434,7 +435,7 @@ onMounted(() => {
         <div>
           <h2 class="page-title">系统设置、数据备份与关于</h2>
           <p class="page-sub">
-            管理本地 SQLite 与照片目录的一键备份/安全恢复、每日自动备份（保留 7 份，可指向 NAS 共享目录）、一期验收演示数据以及版本与运行环境信息。
+            管理本地数据与照片目录的一键备份和恢复、每日自动备份（保留 7 份，可指向 NAS 共享目录）、验收演示数据以及版本与运行环境信息。
           </p>
         </div>
         <button type="button" class="btn btn-subtle" :disabled="loading" @click="loadAll">
@@ -531,8 +532,8 @@ onMounted(() => {
                 : "二次确认：先完整备份，再清空以下旧数据并恢复出厂标准数据"
             }}
           </div>
-          <p class="field-hint" style="margin: 4px 0 8px;">
-            执行前将自动完成一次完整备份（SQLite 数据库 + 照片目录 + SHA-256 校验）并报告备份路径，后续随时可在下方「可用备份记录」一键恢复。系统标准内置档案（不带「演示」）将保留/恢复至出厂规格。
+          <p class="field-hint" style="margin: 6px 0 12px;">
+            执行前将自动完成一次完整备份（本地数据 + 照片目录 + 完整性校验）并报告备份路径，后续随时可在下方「可用备份记录」一键恢复。系统标准内置档案（不带「演示」）将保留/恢复至出厂规格。
           </p>
           <div class="clean-counts-grid">
             <div class="clean-count-item">
@@ -618,7 +619,7 @@ onMounted(() => {
             <div>
               <h3>数据备份与定时自动备份</h3>
               <p class="card-sub">
-                使用 SQLite <code>VACUUM INTO</code> 一致性快照 + 照片全量复制 + SHA-256 校验，确保备份可完整恢复。
+                完整打包本地数据（SQLite）与全部照片并自动做完整性校验，确保备份随时可无损恢复。
               </p>
             </div>
             <span :class="['pill', formAutoEnabled ? 'pill-ok' : 'pill-neutral']">
@@ -734,7 +735,7 @@ onMounted(() => {
           <!-- Backup list -->
           <div class="list-header">
             <h4>可用备份记录（{{ regularBackups.length }} 份）</h4>
-            <span class="list-hint">按时间倒序排列 · 恢复前自动校验 SHA-256 并为现有数据留底</span>
+            <span class="list-hint">按时间倒序排列 · 恢复前自动核验文件完整性并为现有数据留底</span>
           </div>
 
           <div v-if="regularBackups.length === 0" class="empty-box">
@@ -826,18 +827,17 @@ onMounted(() => {
         <aside class="about-col">
           <section class="card about-card">
             <div class="about-brand">
-              <div class="about-icon" aria-hidden="true">PS</div>
-              <div>
-                <h3 class="about-name">{{ appInfo?.product_name ?? "PackStudio" }}</h3>
-                <div class="about-version-row">
-                  <span class="version-badge">v{{ appInfo?.version ?? "1.0.0" }}</span>
-                  <span class="unit-badge">统一单位：{{ appInfo?.unit ?? "mm" }}</span>
-                </div>
-              </div>
+              <BrandWordmark
+                variant="light"
+                size="md"
+                heading-tag="h3"
+                :version="appInfo?.version ?? '1.0.0'"
+                :subtitle="`统一单位：${appInfo?.unit ?? 'mm'}`"
+              />
             </div>
 
             <p class="about-desc">
-              Red Phoenix 文物随型包装设计工具：正射照片 ArUco 自动标定与轮廓提取、EPE 随型内衬分层、整板排版、作业单 PDF、外协包 ZIP 与本地项目文件 <code>.rppack</code>。
+              Red Phoenix 文物随型包装设计工具：正射照片自动标定与轮廓提取、EPE 随型内衬分层、整板排版、作业单 PDF、外协包 ZIP 与本地项目文件 <code>.rppack</code>。
             </p>
 
             <dl class="about-dl">
@@ -858,14 +858,14 @@ onMounted(() => {
                 <dd>{{ platformDisplay }}</dd>
               </div>
               <div class="dl-row">
-                <dt>几何侧车运行模式</dt>
+                <dt>计算服务模式</dt>
                 <dd>{{ sidecarModeDisplay }}</dd>
               </div>
               <div class="dl-row">
-                <dt>Python 侧车版本</dt>
+                <dt>计算服务版本</dt>
                 <dd>
                   <template v-if="props.sidecarInfo">
-                    v{{ props.sidecarInfo.version }} (Python {{ props.sidecarInfo.python_version }} · PID {{ props.sidecarInfo.pid }})
+                    v{{ props.sidecarInfo.version }}（运行正常 · Python {{ props.sidecarInfo.python_version }}）
                   </template>
                   <template v-else>未连接</template>
                 </dd>
@@ -874,7 +874,7 @@ onMounted(() => {
                 <dt>本地 SQLite</dt>
                 <dd>
                   <template v-if="props.dbStatus">
-                    SQLite {{ props.dbStatus.sqlite_version }} · 迁移 v{{ props.dbStatus.schema_version }} (WAL + FULL 耐久)
+                    SQLite {{ props.dbStatus.sqlite_version }} · 数据版本 v{{ props.dbStatus.schema_version }}
                   </template>
                   <template v-else>—</template>
                 </dd>
@@ -882,7 +882,7 @@ onMounted(() => {
               <div class="dl-row">
                 <dt>软件升级方式</dt>
                 <dd>
-                  手动安装新版本升级（未启用自动更新服务器，已在配置中预留 Tauri updater 配置位）
+                  手动下载新版本安装包覆盖升级（离线单机运行，不连接外部更新服务器）
                 </dd>
               </div>
             </dl>
@@ -896,7 +896,7 @@ onMounted(() => {
               <div class="path-val mono">{{ appInfo?.photos_dir ?? "—" }}</div>
               <div class="path-label">试装照片目录</div>
               <div class="path-val mono">{{ appInfo?.trial_photos_dir ?? "—" }}</div>
-              <div class="path-label">侧车运行路径</div>
+              <div class="path-label">计算服务路径</div>
               <div class="path-val mono">{{ appInfo?.sidecar_path ?? "—" }}</div>
             </div>
           </section>
@@ -1055,14 +1055,16 @@ onMounted(() => {
 
 .page-title {
   margin: 0;
-  font-size: 18px;
-  font-weight: 600;
+  font-size: var(--text-xl);
+  font-weight: 700;
+  line-height: var(--leading-tight);
 }
 
 .page-sub {
-  margin: 4px 0 0;
-  font-size: 13px;
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
+  line-height: var(--leading-normal);
 }
 
 .banner {
@@ -1075,19 +1077,19 @@ onMounted(() => {
 .banner-err {
   background: var(--err-soft);
   color: var(--err);
-  border: 1px solid rgba(180, 35, 24, 0.22);
+  border: 1px solid var(--err-border);
 }
 
 .banner-ok {
   background: var(--ok-soft);
   color: var(--ok);
-  border: 1px solid rgba(31, 122, 76, 0.24);
+  border: 1px solid var(--ok-border);
 }
 
 .settings-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
-  gap: 16px;
+  gap: var(--space-4);
   align-items: start;
 }
 
@@ -1100,28 +1102,30 @@ onMounted(() => {
 .card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 18px 20px;
+  border-radius: var(--radius-lg);
+  padding: var(--space-card-pad);
+  box-shadow: var(--shadow-xs);
 }
 
 .card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
 }
 
 .card-head h3 {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 600;
 }
 
 .card-sub {
-  margin: 4px 0 0;
-  font-size: 12px;
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
+  line-height: var(--leading-normal);
 }
 
 .pill {
@@ -1185,25 +1189,26 @@ onMounted(() => {
 
 .field-hint {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--text-base);
   color: var(--text-secondary);
-  word-break: break-all;
+  line-height: var(--leading-relaxed);
+  word-break: break-word;
 }
 
 .inline-settings {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-  border-radius: 8px;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
   background: var(--bg-subtle);
 }
 
 .checkbox-label {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
+  gap: var(--space-2);
+  font-size: var(--text-base);
   font-weight: 500;
   cursor: pointer;
 }
@@ -1212,33 +1217,35 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
 .num-input {
-  width: 68px;
-  padding: 4px 8px;
+  width: 72px;
+  padding: 5px 8px;
   border: 1px solid var(--border);
-  border-radius: 6px;
-  font-size: 13px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-base);
   text-align: center;
-  background: var(--bg-surface);
+  background: var(--bg-input);
 }
 
 .action-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--space-btn-gap);
+  margin-top: var(--space-text-to-actions);
 }
 
 .btn {
   appearance: none;
   border: 1px solid transparent;
-  border-radius: 7px;
-  padding: 7px 13px;
-  font-size: 13px;
+  border-radius: var(--radius-md);
+  min-height: var(--control-height-sm);
+  padding: 8px 16px;
+  font-size: var(--text-base);
   font-weight: 500;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease;
@@ -1250,27 +1257,28 @@ onMounted(() => {
 }
 
 .btn-sm {
-  padding: 5px 10px;
-  font-size: 12px;
+  min-height: 30px;
+  padding: 5px 11px;
+  font-size: var(--text-xs);
 }
 
 .btn-primary {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--text-on-accent);
 }
 
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(0.95);
+  background: var(--accent-hover);
 }
 
 .btn-accent-outline {
   background: var(--accent-soft);
   color: var(--accent);
-  border-color: rgba(184, 59, 42, 0.32);
+  border-color: var(--accent-border);
 }
 
 .btn-accent-outline:hover:not(:disabled) {
-  background: #f5ddd8;
+  background: var(--accent-soft-hover);
 }
 
 .btn-subtle {
@@ -1285,21 +1293,21 @@ onMounted(() => {
 
 .btn-danger {
   background: var(--err);
-  color: #ffffff;
+  color: var(--text-on-accent);
 }
 
 .btn-danger:hover:not(:disabled) {
-  filter: brightness(0.95);
+  background: var(--err-strong);
 }
 
 .status-kv {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 12px;
+  gap: var(--space-2) var(--space-3);
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
-  background: #fafbfc;
+  background: var(--bg-app);
 }
 
 .kv-item {
@@ -1372,15 +1380,15 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--space-3);
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #ffffff;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
 }
 
 .backup-row-safety {
-  background: #fcfbfa;
+  background: var(--bg-app);
   border-style: dashed;
 }
 
@@ -1428,8 +1436,8 @@ onMounted(() => {
 }
 
 .kind-pre_restore {
-  background: #fff4e5;
-  color: #9a5b13;
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .backup-meta {
@@ -1461,76 +1469,31 @@ onMounted(() => {
 .about-brand {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.about-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  background: var(--accent);
-  color: #ffffff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  flex-shrink: 0;
-}
-
-.about-name {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 700;
-}
-
-.about-version-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-}
-
-.version-badge {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.unit-badge {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-  font-size: 11px;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .about-desc {
-  margin: 0 0 14px;
-  font-size: 12px;
+  margin: 0 0 var(--space-4);
+  font-size: var(--text-base);
   color: var(--text-secondary);
-  line-height: 1.6;
+  line-height: var(--leading-relaxed);
 }
 
 .about-dl {
   margin: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .dl-row {
   display: grid;
   grid-template-columns: 112px minmax(0, 1fr);
-  gap: 8px;
-  font-size: 12px;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
 }
 
 .dl-row dt {
@@ -1582,11 +1545,11 @@ onMounted(() => {
   position: fixed;
   inset: 0;
   z-index: 900;
-  background: rgba(15, 23, 42, 0.45);
+  background: var(--overlay-backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
+  padding: var(--space-5);
 }
 
 .modal-card {
@@ -1595,13 +1558,13 @@ onMounted(() => {
   max-height: 90vh;
   overflow: auto;
   background: var(--bg-surface);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--border);
-  padding: 20px 22px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.22);
+  padding: var(--space-5) var(--space-6);
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-4);
 }
 
 .modal-head {
@@ -1672,79 +1635,79 @@ onMounted(() => {
 
 .safety-callout {
   padding: 10px 12px;
-  border-radius: 8px;
-  background: #fff8eb;
-  border: 1px solid #f0d7a7;
-  color: #7c4a03;
-  font-size: 12px;
+  border-radius: var(--radius-md);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
 .confirm-check {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  font-size: 13px;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
   cursor: pointer;
 }
 
 .modal-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 10px;
+  gap: var(--space-3);
 }
 
 .clean-confirm-box {
-  margin-top: 12px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid #f0d7a7;
-  background: #fffbeb;
+  margin-top: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
 }
 
 .clean-confirm-title {
-  font-size: 13.5px;
+  font-size: var(--text-base);
   font-weight: 700;
-  color: #92400e;
+  color: var(--warn-strong);
 }
 
 .clean-counts-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px;
-  margin-top: 8px;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
 }
 
 .clean-count-item {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: #ffffff;
-  border: 1px solid #fde68a;
-  font-size: 12px;
+  padding: var(--space-2) 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--warn-border);
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
 .clean-count-item strong {
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
 }
 
 .clean-receipt-box {
-  margin-top: 12px;
+  margin-top: var(--space-3);
   padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid #bbf7d0;
-  background: #f0fdf4;
-  font-size: 12.5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-soft);
+  font-size: var(--text-sm);
 }
 
 .clean-receipt-head {
   font-weight: 700;
-  color: #166534;
-  margin-bottom: 4px;
+  color: var(--ok-strong);
+  margin-bottom: var(--space-1);
 }
 
 .clean-receipt-path {

@@ -639,16 +639,16 @@ onMounted(() => {
 
 .section-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: var(--text-xl);
+  font-weight: 700;
 }
 
 .count-pill {
   padding: 2px 9px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--bg-subtle);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 500;
 }
 
@@ -656,18 +656,18 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .search-input,
 .filter-select {
-  height: 32px;
-  padding: 0 10px;
+  height: 36px;
+  padding: 0 11px;
   border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: var(--text-base);
 }
 
 .search-input {
@@ -695,23 +695,24 @@ onMounted(() => {
   border-collapse: collapse;
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   overflow: hidden;
-  font-size: 12px;
+  font-size: var(--text-base);
 }
 
 .eq-table th {
   text-align: left;
-  padding: 10px 12px;
+  padding: 11px 12px;
   background: var(--bg-subtle);
   color: var(--text-secondary);
+  font-size: var(--text-sm);
   font-weight: 600;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
 
 .eq-table td {
-  padding: 10px 12px;
+  padding: 11px 12px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
@@ -722,7 +723,7 @@ onMounted(() => {
 }
 
 .eq-table tbody tr:hover {
-  background: #f8f9fb;
+  background: var(--bg-app);
 }
 
 .eq-table tbody tr.is-selected {
@@ -730,7 +731,7 @@ onMounted(() => {
 }
 
 .eq-table tbody tr.is-draft-row:not(.is-selected) {
-  background: #fffcf5;
+  background: var(--warn-soft);
 }
 
 .cell-name {
@@ -755,30 +756,36 @@ onMounted(() => {
 
 .type-pill,
 .fmt-pill {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--text-primary);
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border: 1px solid var(--info-border);
+  font-size: var(--text-xs);
   font-weight: 500;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
 .inline-danger-tag {
   padding: 1px 6px;
-  border-radius: 4px;
-  background: #fee2e2;
-  color: #b91c1c;
+  border-radius: var(--radius-xs);
+  background: var(--err-soft);
+  color: var(--err-strong);
+  border: 1px solid var(--err-border);
   font-size: 10px;
   font-weight: 600;
 }
 
 .inline-info-tag {
   padding: 1px 6px;
-  border-radius: 4px;
-  background: #e0f2fe;
-  color: #0369a1;
+  border-radius: var(--radius-xs);
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border: 1px solid var(--info-border);
   font-size: 10px;
   font-weight: 600;
 }
@@ -786,26 +793,31 @@ onMounted(() => {
 .status-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11px;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
   font-weight: 600;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
 .status-active {
   background: var(--ok-soft);
-  color: var(--ok);
+  color: var(--ok-strong);
+  border: 1px solid var(--ok-border);
 }
 
 .status-draft {
-  background: #fef3c7;
-  color: #b45309;
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border: 1px solid var(--warn-border);
 }
 
 .status-retired {
   background: var(--bg-subtle);
   color: var(--text-secondary);
+  border: 1px solid var(--border);
 }
 
 .editor-header {
@@ -826,33 +838,33 @@ onMounted(() => {
 
 .editor-title {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 600;
 }
 
 .editor-sub {
-  margin: 3px 0 0;
-  font-size: 11px;
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
 .danger-banner {
   padding: 9px 11px;
-  border-radius: 8px;
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #991b1b;
-  font-size: 12px;
+  border-radius: var(--radius-md);
+  background: var(--err-soft);
+  border: 1px solid var(--err-border);
+  color: var(--err-strong);
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
 .info-banner {
   padding: 9px 11px;
-  border-radius: 8px;
-  background: #f0f9ff;
-  border: 1px solid #bae6fd;
-  color: #075985;
-  font-size: 12px;
+  border-radius: var(--radius-md);
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  color: var(--info-strong);
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
@@ -903,7 +915,7 @@ onMounted(() => {
 }
 
 .field-label {
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 500;
   color: var(--text-secondary);
 }
@@ -913,13 +925,13 @@ onMounted(() => {
   width: 100%;
   max-width: 100%;
   min-width: 0;
-  height: 34px;
+  height: 36px;
   padding: 0 10px;
   border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--text-base);
   box-sizing: border-box;
 }
 
@@ -958,16 +970,17 @@ onMounted(() => {
 .form-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 4px;
+  gap: var(--space-btn-gap);
+  margin-top: var(--space-text-to-actions);
 }
 
 .btn {
   appearance: none;
   border: 1px solid transparent;
-  border-radius: 7px;
-  padding: 7px 14px;
-  font-size: 12px;
+  border-radius: var(--radius-md);
+  min-height: var(--control-height-sm);
+  padding: 8px 16px;
+  font-size: var(--text-base);
   font-weight: 600;
   cursor: pointer;
 }
@@ -983,7 +996,11 @@ onMounted(() => {
 
 .btn-primary {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--text-on-accent);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
 }
 
 .btn-subtle {
@@ -994,7 +1011,7 @@ onMounted(() => {
 
 .btn-danger {
   background: var(--err);
-  color: #ffffff;
+  color: var(--text-on-accent);
 }
 
 .btn-danger-text {

@@ -290,29 +290,32 @@ function money(value: number | null): string {
   background: var(--bg-subtle);
 }
 .rules-panel h3 {
-  margin: 0 0 4px;
-  font-size: 15px;
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-md);
 }
 .rules-panel header p,
 .formula,
 .inventory-note {
   margin: 0;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
 }
 .rules-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin: 10px 0;
+  gap: var(--space-btn-gap);
+  margin: var(--space-text-to-actions) 0 var(--space-3);
 }
 .rules-actions button,
 .scheme-row button {
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  border-radius: 8px;
-  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  min-height: var(--control-height-sm);
+  padding: 6px 12px;
   font: inherit;
+  font-size: var(--text-base);
   cursor: pointer;
 }
 .rules-actions button:disabled,

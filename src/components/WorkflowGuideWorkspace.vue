@@ -170,7 +170,7 @@ const STEPS: GuideStep[] = [
       "高度补偿（俯视透视）：高件器物（如 H > 80 mm）勾选并填写器物高度 H 与拍摄距离 D（mm）",
     ],
     commonMistakes: [
-      "四角 ArUco 标记被遮挡或反光导致识别失败：清开遮挡物或切换「手动两点」标定。",
+      "四角定位码被遮挡或反光导致识别失败：清开遮挡物或切换「手动两点」标定。",
       "高件器物未开高度补偿导致槽口偏大（近大远小透视误差）。",
     ],
     targetTab: "capture",
@@ -192,7 +192,7 @@ const STEPS: GuideStep[] = [
       "从标定后照片自动提取器物边界，按材料弹性与防碰要求外扩留边间隙（mm），并在画布上手动拖动/删减节点修正阴影或反光导致的毛刺。",
     entryPath: "「取型」右侧「2. 背景分割」「3. 外扩间隙、拟合与节点修正」",
     keyParams: [
-      "前景明暗模式：自动 / 暗主体 / 亮主体，配合灰度阈值滑块或「自动 Otsu」",
+      "前景明暗模式：自动 / 暗主体 / 亮主体，配合灰度阈值滑块或「自动识别阈值」",
       "外扩间隙（mm）：默认安全下限 2 mm（低于 2 mm 定稿红灯阻断，大于 15 mm 黄灯提示确认）",
       "简化 / 样条容差：默认 0.5 mm；画布可直接拖动蓝色节点、双击删点，支持 ⌘Z 撤销",
     ],
@@ -389,7 +389,7 @@ const STEPS: GuideStep[] = [
     keyParams: [
       "合理性检查红灯项（如间隙 < 2 mm、分层总高不足）严禁定稿，必须先回取型修正",
       "合理性检查黄灯项（如未定版材料、间隙 > 15 mm）须勾选确认并填放行理由留痕",
-      "可随时导出单任务 .rppack 项目归档包（含 SHA-256 校验，可跨机完整恢复）",
+      "可随时导出单任务 .rppack 项目归档包（带完整性校验，可跨电脑完整恢复）",
     ],
     commonMistakes: [
       "已定稿锁定后想改参数发现输入框灰掉：点击「新建版本 (v2)」即可在保留 v1 存档的前提下继续改图。",
@@ -407,15 +407,15 @@ const STEPS: GuideStep[] = [
     shortTitle: "备份",
     phase: "运维保障",
     purpose:
-      "保障车间数据零丢失：使用 SQLite VACUUM INTO 一致性快照 + 全量照片复制 + SHA-256 校验，支持每日自动备份（默认保留 7 份，可指向 NAS 共享目录）与恢复前自动留底。",
+      "保障车间数据零丢失：完整打包本地数据与全部照片并自动做完整性校验，支持每日自动备份（默认保留 7 份，可指向 NAS 共享目录）与恢复前自动留底。",
     entryPath: "顶部导航「设置与关于」→「数据备份与定时自动备份」",
     keyParams: [
       "备份目标目录：支持本地目录或 NAS 共享目录（如 /Volumes/NAS/packstudio）",
-      "恢复前自动校验 SHA-256 并自动为当前数据生成安全副本，防止误操作覆盖",
+      "恢复前自动核验文件完整并先为当前数据生成安全副本，防止误操作覆盖",
       "清旧重置与演示导入前也会自动先做完整备份并回显备份路径",
     ],
     commonMistakes: [
-      "直接复制打开中的 .db 文件可能导致 WAL 日志缺失：务必通过软件内「立即备份」导出完整目录。",
+      "请勿直接手动复制数据库文件，容易遗漏未写入记录；务必通过软件内「立即备份」导出完整备份目录。",
     ],
     targetTab: "settings",
     demoTaskHint: "可在「设置与关于」查看备份目录、立即备份或管理演示/标准数据",
@@ -633,7 +633,7 @@ onMounted(() => {
               <!-- Step 1: Task form -->
               <template v-if="activeStep.num === 1">
                 <rect x="24" y="24" width="120" height="122" rx="6" fill="#ffffff" stroke="#94a3b8" />
-                <rect x="34" y="38" width="70" height="10" rx="3" fill="#b83b2a" opacity="0.85" />
+                <rect x="34" y="38" width="70" height="10" rx="3" fill="var(--accent)" opacity="0.85" />
                 <rect x="34" y="58" width="100" height="8" rx="3" fill="#cbd5e1" />
                 <rect x="34" y="74" width="100" height="8" rx="3" fill="#cbd5e1" />
                 <rect x="34" y="92" width="84" height="18" rx="4" fill="#fef3c7" stroke="#f59e0b" />
@@ -664,8 +664,8 @@ onMounted(() => {
                 <rect x="264" y="34" width="18" height="18" fill="#0f172a" />
                 <rect x="38" y="108" width="18" height="18" fill="#0f172a" />
                 <rect x="264" y="108" width="18" height="18" fill="#0f172a" />
-                <line x1="56" y1="43" x2="264" y2="43" stroke="#b83b2a" stroke-dasharray="4 3" stroke-width="1.5" />
-                <text x="122" y="39" font-size="10" font-weight="700" fill="#b83b2a">DX mm (如 600)</text>
+                <line x1="56" y1="43" x2="264" y2="43" stroke="var(--accent)" stroke-dasharray="4 3" stroke-width="1.5" />
+                <text x="122" y="39" font-size="10" font-weight="700" fill="var(--accent)">DX mm (如 600)</text>
                 <ellipse cx="160" cy="82" rx="46" ry="26" fill="#3b82f6" opacity="0.35" stroke="#1d4ed8" stroke-width="2" />
                 <text x="64" y="154" font-size="10" fill="#334155">四角 ArUco 透视校正 / 手动两点标定 → px/mm</text>
               </template>
@@ -716,7 +716,7 @@ onMounted(() => {
                 <rect x="198" y="32" width="94" height="94" rx="6" fill="#ffffff" stroke="#334155" />
                 <rect x="208" y="44" width="36" height="36" fill="#0f172a" />
                 <text x="250" y="58" font-size="9" font-weight="700" fill="#111827">QR</text>
-                <text x="250" y="74" font-size="9" fill="#b83b2a">易碎 ↑</text>
+                <text x="250" y="74" font-size="9" fill="var(--accent)">易碎 ↑</text>
                 <text x="208" y="98" font-size="9" fill="#334155">210×164×130</text>
                 <text x="208" y="114" font-size="9" fill="#334155">2.80 kg</text>
                 <text x="42" y="152" font-size="10" fill="#334155">GB/T 23862 透明公式 · 矢量二维码标签 PDF</text>
@@ -901,14 +901,14 @@ onMounted(() => {
 
 .guide-title {
   margin: 0;
-  font-size: 20px;
+  font-size: var(--text-xl);
   font-weight: 700;
   color: var(--text-primary);
 }
 
 .guide-sub {
-  margin: 4px 0 0;
-  font-size: 13px;
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
@@ -932,18 +932,18 @@ onMounted(() => {
 }
 
 .demo-pill.is-empty {
-  background: #fffbeb;
-  color: #92400e;
-  border: 1px solid #fde68a;
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border: 1px solid var(--warn-border);
 }
 
 .guide-notice {
   padding: 10px 14px;
-  border-radius: 8px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #1e40af;
-  font-size: 13px;
+  border-radius: var(--radius-md);
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  color: var(--info-strong);
+  font-size: var(--text-sm);
 }
 
 .flow-rail {
@@ -951,9 +951,10 @@ onMounted(() => {
   flex-wrap: wrap;
   gap: 6px;
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--bg-surface);
   border: 1px solid var(--border);
+  box-shadow: var(--shadow-xs);
 }
 
 .flow-chip {
@@ -961,9 +962,9 @@ onMounted(() => {
   border: 1px solid var(--border);
   background: var(--bg-subtle);
   color: var(--text-primary);
-  border-radius: 999px;
-  padding: 5px 10px;
-  font-size: 12.5px;
+  border-radius: var(--radius-pill);
+  padding: 6px 11px;
+  font-size: var(--text-sm);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -978,7 +979,7 @@ onMounted(() => {
 .flow-chip.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: #ffffff;
+  color: var(--text-on-accent);
 }
 
 .chip-num {
@@ -988,21 +989,23 @@ onMounted(() => {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.08);
-  font-size: 11px;
+  background: var(--border);
+  font-size: var(--text-xs);
   font-weight: 700;
 }
 
 .flow-chip.active .chip-num {
-  background: rgba(255, 255, 255, 0.22);
+  background: var(--accent-active);
+  color: var(--text-on-accent);
 }
 
 .spotlight-card,
 .overview-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 18px 20px;
+  border-radius: var(--radius-lg);
+  padding: var(--space-5);
+  box-shadow: var(--shadow-xs);
 }
 
 .spotlight-head {
@@ -1041,16 +1044,17 @@ onMounted(() => {
 }
 
 .hint-badge {
-  background: #eff6ff;
-  color: #1d4ed8;
-  font-size: 12px;
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border: 1px solid var(--info-border);
+  font-size: var(--text-xs);
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
 }
 
 .spotlight-title {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--text-lg);
   font-weight: 700;
 }
 
@@ -1098,23 +1102,23 @@ onMounted(() => {
 }
 
 .info-block {
-  padding: 12px 14px;
-  border-radius: 10px;
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
 }
 
 .info-block h4 {
-  margin: 0 0 6px;
-  font-size: 13px;
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-base);
   font-weight: 700;
   color: var(--text-primary);
 }
 
 .info-block p {
   margin: 0;
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: var(--text-base);
+  line-height: var(--leading-relaxed);
   color: var(--text-primary);
 }
 
@@ -1126,8 +1130,8 @@ onMounted(() => {
 .info-block ul {
   margin: 0;
   padding-left: 18px;
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: var(--text-base);
+  line-height: var(--leading-relaxed);
   color: var(--text-primary);
 }
 
@@ -1136,12 +1140,12 @@ onMounted(() => {
 }
 
 .warn-block {
-  background: #fffbeb;
-  border-color: #fde68a;
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
 }
 
 .warn-block h4 {
-  color: #92400e;
+  color: var(--warn-strong);
 }
 
 .overview-head h3 {
@@ -1171,22 +1175,23 @@ onMounted(() => {
 .mini-step-card:hover,
 .mini-step-card.active {
   border-color: var(--accent);
-  background: #ffffff;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
 }
 
 .mini-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .mini-num {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   background: var(--accent);
-  color: #ffffff;
-  font-size: 12px;
+  color: var(--text-on-accent);
+  font-size: var(--text-xs);
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -1202,27 +1207,28 @@ onMounted(() => {
 
 .mini-purpose {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
   color: var(--text-secondary);
   flex: 1;
 }
 
 .mini-entry {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-primary);
   font-weight: 500;
 }
 
 .mini-jump-btn {
   align-self: flex-start;
+  margin-top: var(--space-2);
   appearance: none;
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--accent);
-  border-radius: 6px;
-  padding: 4px 10px;
-  font-size: 12px;
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
+  font-size: var(--text-sm);
   font-weight: 600;
   cursor: pointer;
 }
@@ -1235,9 +1241,10 @@ onMounted(() => {
 .btn-primary,
 .btn-secondary {
   appearance: none;
-  border-radius: 8px;
-  padding: 7px 12px;
-  font-size: 13px;
+  border-radius: var(--radius-md);
+  min-height: var(--control-height-sm);
+  padding: 8px 16px;
+  font-size: var(--text-base);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -1245,14 +1252,22 @@ onMounted(() => {
 
 .btn-primary {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--text-on-accent);
   border: 1px solid var(--accent);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
 }
 
 .btn-secondary {
   background: var(--bg-surface);
   color: var(--text-primary);
   border: 1px solid var(--border);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--bg-subtle);
 }
 
 .btn-secondary:disabled {
@@ -1262,18 +1277,18 @@ onMounted(() => {
 
 .demo-cases-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+  gap: var(--space-3);
 }
 
 .demo-case-card {
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px;
-  background: #fafbfc;
+  border-radius: var(--radius-md);
+  padding: 14px;
+  background: var(--bg-app);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .case-head {
@@ -1284,46 +1299,48 @@ onMounted(() => {
 }
 
 .case-type-pill {
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent);
 }
 
 .case-code {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .case-title {
-  font-size: 13.5px;
+  font-size: var(--text-base);
   color: var(--text-primary);
 }
 
 .case-highlight {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
+  line-height: 1.5;
 }
 
 .case-fix-badge {
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   font-weight: 600;
-  padding: 4px 8px;
-  border-radius: 6px;
-  background: #fffbeb;
-  border: 1px solid #fcd34d;
-  color: #92400e;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
 }
 
 .case-actions {
   margin-top: auto;
-  padding-top: 6px;
+  padding-top: var(--space-2);
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 
 .case-link-btn {
@@ -1331,9 +1348,9 @@ onMounted(() => {
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-primary);
-  border-radius: 6px;
-  padding: 3px 7px;
-  font-size: 11.5px;
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+  font-size: var(--text-xs);
   cursor: pointer;
 }
 
@@ -1343,8 +1360,8 @@ onMounted(() => {
 }
 
 .case-link-audit {
-  border-color: #fdba74;
-  background: #fff7ed;
-  color: #9a3412;
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-strong);
 }
 </style>

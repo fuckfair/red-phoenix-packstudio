@@ -91,15 +91,16 @@ function formatElapsed(ms: number): string {
 
 .ps-progress-card {
   pointer-events: auto;
-  background: rgba(29, 31, 36, 0.94);
-  color: #ffffff;
-  border-radius: 10px;
+  background: var(--overlay-surface);
+  color: var(--text-on-dark);
+  border: 1px solid var(--border-topbar);
+  border-radius: var(--radius-lg);
   padding: 11px 14px;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28);
+  box-shadow: var(--shadow-lg);
   backdrop-filter: blur(8px);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .ps-progress-head {
@@ -112,8 +113,8 @@ function formatElapsed(ms: number): string {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.3);
-  border-top-color: #ffffff;
+  border: 2px solid var(--border-topbar);
+  border-top-color: var(--accent-bright);
   flex-shrink: 0;
   animation: ps-overlay-spin 0.75s linear infinite;
 }
@@ -124,45 +125,45 @@ function formatElapsed(ms: number): string {
 }
 
 .ps-progress-label {
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 600;
   line-height: 1.3;
 }
 
 .ps-progress-sub {
-  font-size: 11.5px;
-  color: rgba(255, 255, 255, 0.72);
+  font-size: var(--text-xs);
+  color: var(--text-topbar-muted);
   margin-top: 2px;
 }
 
 .ps-progress-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  color: rgba(255, 255, 255, 0.85);
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-topbar-muted);
   flex-shrink: 0;
 }
 
 .ps-progress-pct {
   font-weight: 700;
-  color: #93c5fd;
+  color: var(--accent-bright);
 }
 
 .ps-progress-track {
   position: relative;
   width: 100%;
   height: 4px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.18);
+  border-radius: var(--radius-pill);
+  background: var(--bg-topbar-hover);
   overflow: hidden;
 }
 
 .ps-progress-fill {
   height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #60a5fa, #34d399);
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, var(--accent), var(--accent-bright));
   transition: width 0.2s ease;
 }
 
@@ -172,8 +173,8 @@ function formatElapsed(ms: number): string {
   left: 0;
   width: 38%;
   height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, transparent, #60a5fa, #93c5fd, transparent);
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, transparent, var(--accent), var(--accent-bright), transparent);
   animation: ps-indeterminate 1.25s ease-in-out infinite;
 }
 
@@ -212,30 +213,30 @@ function formatElapsed(ms: number): string {
   justify-content: space-between;
   gap: 10px;
   padding: 10px 12px;
-  border-radius: 9px;
-  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
   border: 1px solid transparent;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   line-height: 1.45;
   background: var(--bg-surface);
 }
 
 .ps-toast-error {
-  background: #fef2f2;
-  border-color: #fecaca;
-  color: #991b1b;
+  background: var(--err-soft);
+  border-color: var(--err-border);
+  color: var(--err-strong);
 }
 
 .ps-toast-success {
-  background: #ecfdf5;
-  border-color: #a7f3d0;
-  color: #065f46;
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok-strong);
 }
 
 .ps-toast-info {
-  background: #eff6ff;
-  border-color: #bfdbfe;
-  color: #1e40af;
+  background: var(--info-soft);
+  border-color: var(--info-border);
+  color: var(--info-strong);
 }
 
 .ps-toast-body {

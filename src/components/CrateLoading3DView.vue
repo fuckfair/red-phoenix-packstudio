@@ -67,13 +67,13 @@ function detectWebGLAvailability(): { ok: boolean; reason: string } {
       testCanvas.getContext("webgl", { failIfMajorPerformanceCaveat: false }) ||
       testCanvas.getContext("experimental-webgl");
     if (!gl) {
-      return { ok: false, reason: "当前图形环境未启用 WebGL，无法渲染三维视图" };
+      return { ok: false, reason: "当前设备暂不支持三维画面渲染，无法显示三维视图" };
     }
     return { ok: true, reason: "" };
   } catch (err) {
     return {
       ok: false,
-      reason: err instanceof Error ? err.message : "检测 WebGL 环境失败",
+      reason: err instanceof Error ? err.message : "检测三维渲染环境失败",
     };
   }
 }
@@ -572,7 +572,7 @@ function initThreeScene(): void {
     renderer.domElement.addEventListener("pointerup", handlePointerUp);
     renderer.domElement.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
-      webglError.value = "三维视图 WebGL 上下文已丢失，已切换回二维俯视图";
+      webglError.value = "三维画面渲染中断，已切换回二维俯视图";
       emit("webgl-unavailable", webglError.value);
     });
 
@@ -761,65 +761,67 @@ onBeforeUnmount(() => {
 
 .mini-btn {
   appearance: none;
-  border: 1px solid var(--border, #d8d1c4);
-  background: var(--bg-surface, #ffffff);
-  color: var(--text-primary, #1f242c);
-  border-radius: 6px;
-  padding: 4px 10px;
-  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  min-height: 30px;
+  padding: 5px 11px;
+  font-size: var(--text-xs);
   font-weight: 500;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
 .mini-btn:hover {
-  background: var(--bg-canvas, #f4f1ea);
-  border-color: var(--border-strong, #bfb5a2);
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
 }
 
 .toggle-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
-  border-radius: 6px;
-  border: 1px solid var(--border, #d8d1c4);
-  background: var(--bg-surface, #ffffff);
-  font-size: 12px;
-  color: var(--text-primary, #1f242c);
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
   cursor: pointer;
   user-select: none;
 }
 
 .toggle-chip.active {
-  border-color: var(--accent, #b83b2a);
-  background: var(--accent-soft, #f7e6e2);
-  color: var(--accent, #b83b2a);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-weight: 600;
 }
 
 .toggle-chip input {
   margin: 0;
-  accent-color: var(--accent, #b83b2a);
+  accent-color: var(--accent);
 }
 
 .crate-3d-canvas-host {
   width: 100%;
   height: 430px;
-  border: 1px solid var(--border, #d8d1c4);
-  border-radius: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   overflow: hidden;
-  background: #f8fafc;
+  background: var(--bg-app);
   position: relative;
 }
 
 .webgl-fallback-box {
   padding: 14px 16px;
-  border-radius: 8px;
-  background: #fffbeb;
-  border: 1px solid #f59e0b;
-  color: #78350f;
-  font-size: 13px;
+  border-radius: var(--radius-md);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  font-size: var(--text-sm);
 }
 
 .crate-3d-footer {
@@ -828,8 +830,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .footer-count {

@@ -122,16 +122,22 @@ onMounted(() => {
 }
 .card-head h3 {
   margin: 0;
+  font-size: var(--text-md);
 }
-.card-sub,
+.card-sub {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
 .field-label {
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 .form-stack {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
-  margin-top: 12px;
+  gap: var(--space-3);
+  margin-top: var(--space-text-to-actions);
 }
 .field {
   display: flex;
@@ -140,8 +146,11 @@ onMounted(() => {
 }
 .field input {
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 7px 8px;
+  border-radius: var(--radius-md);
+  padding: 7px 10px;
+  min-height: 36px;
+  background: var(--bg-input);
+  color: var(--text-primary);
   font: inherit;
 }
 .btn {
@@ -149,11 +158,16 @@ onMounted(() => {
   align-self: end;
   border: none;
   background: var(--accent);
-  color: white;
-  border-radius: 8px;
-  padding: 8px 12px;
+  color: var(--text-on-accent);
+  border-radius: var(--radius-md);
+  min-height: var(--control-height-sm);
+  padding: 8px 14px;
   font: inherit;
+  font-weight: 600;
   cursor: pointer;
+}
+.btn:hover:not(:disabled) {
+  background: var(--accent-hover);
 }
 .banner {
   margin: 10px 0 0;

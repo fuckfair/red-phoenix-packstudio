@@ -226,13 +226,13 @@ function detectWebGLAvailability(): { ok: boolean; reason: string } {
       testCanvas.getContext("webgl", { failIfMajorPerformanceCaveat: false }) ||
       testCanvas.getContext("experimental-webgl");
     if (!gl) {
-      return { ok: false, reason: "当前图形环境未启用 WebGL，无法渲染三维模型（右侧尺寸偏差与逐层截面校验仍可正常查看）" };
+      return { ok: false, reason: "当前设备暂不支持三维画面渲染（右侧尺寸偏差与逐层截面校验仍可正常查看）" };
     }
     return { ok: true, reason: "" };
   } catch (err) {
     return {
       ok: false,
-      reason: err instanceof Error ? err.message : "检测 WebGL 环境失败",
+      reason: err instanceof Error ? err.message : "检测三维渲染环境失败",
     };
   }
 }
@@ -640,7 +640,7 @@ function initThreeScene(): void {
 
     renderer.domElement.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
-      webglError.value = "三维视图 WebGL 上下文已丢失，请刷新视图。";
+      webglError.value = "三维画面渲染中断，请刷新视图。";
     });
 
     const ambient = new THREE.AmbientLight(0xffffff, 0.78);
@@ -749,7 +749,7 @@ async function handleGenerate(): Promise<void> {
   generating.value = true;
   errorMessage.value = null;
   progressPercent.value = 5;
-  progressStage.value = "正在提交三视图轮廓至几何计算侧车…";
+  progressStage.value = "正在提交三视图轮廓给计算服务…";
 
   const cleanupHolder: { unlisten: (() => void) | null } = { unlisten: null };
   try {
@@ -1365,7 +1365,7 @@ function formatSignedMm(val: number | null): string {
   flex: 1;
   min-height: 0;
   gap: 0;
-  background: var(--bg-canvas, #f4f1ea);
+  background: var(--bg-app);
 }
 
 .vh-main-col {
@@ -1379,12 +1379,12 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-disclaimer-banner {
-  background: #fffbeb;
-  border: 1px solid #f59e0b;
-  color: #78350f;
-  border-radius: 8px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  border-radius: var(--radius-md);
   padding: 8px 12px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
 }
 
@@ -1399,22 +1399,22 @@ function formatSignedMm(val: number | null): string {
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  border: 1px solid var(--border, #d8d1c4);
-  background: var(--bg-surface, #ffffff);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
 }
 
 .vh-view-chip.ready {
-  border-color: #86efac;
-  background: #f0fdf4;
-  color: #166534;
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-strong);
 }
 
 .vh-view-chip.missing {
-  border-color: #fca5a5;
-  background: #fef2f2;
-  color: #991b1b;
+  border-color: var(--err-border);
+  background: var(--err-soft);
+  color: var(--err-strong);
 }
 
 .vh-chip-dot {
@@ -1434,38 +1434,38 @@ function formatSignedMm(val: number | null): string {
 
 .vh-jump-btn {
   appearance: none;
-  border: 1px solid #dc2626;
-  background: #ffffff;
-  color: #b91c1c;
-  border-radius: 4px;
+  border: 1px solid var(--err);
+  background: var(--bg-surface);
+  color: var(--err);
+  border-radius: var(--radius-xs);
   padding: 1px 7px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   cursor: pointer;
 }
 
 .vh-jump-btn:hover {
-  background: #fee2e2;
+  background: var(--err-soft);
 }
 
 .vh-missing-alert,
 .vh-error-alert {
-  background: #fef2f2;
-  border: 1px solid #ef4444;
-  color: #991b1b;
-  border-radius: 8px;
+  background: var(--err-soft);
+  border: 1px solid var(--err-border);
+  color: var(--err-strong);
+  border-radius: var(--radius-md);
   padding: 8px 12px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 
 .vh-stale-alert {
-  background: #fefce8;
-  border: 1px solid #eab308;
-  color: #854d0e;
-  border-radius: 8px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  border-radius: var(--radius-md);
   padding: 6px 12px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .vh-controls-bar,
@@ -1488,23 +1488,24 @@ function formatSignedMm(val: number | null): string {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 600;
-  color: var(--text-primary, #1f242c);
+  color: var(--text-primary);
 }
 
 .vh-res-input {
   width: 64px;
   padding: 4px 6px;
-  border: 1px solid var(--border, #d8d1c4);
-  border-radius: 6px;
-  font-size: 12px;
-  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  background: var(--bg-input);
+  color: var(--text-primary);
 }
 
 .vh-unit {
-  font-size: 12px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .vh-preset-pills {
@@ -1514,12 +1515,13 @@ function formatSignedMm(val: number | null): string {
 
 .vh-mini-btn {
   appearance: none;
-  border: 1px solid var(--border, #d8d1c4);
-  background: #ffffff;
-  color: var(--text-primary, #1f242c);
-  border-radius: 6px;
-  padding: 4px 9px;
-  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: var(--text-xs);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -1527,26 +1529,26 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-mini-btn:hover:not(:disabled) {
-  background: #f1ede4;
+  background: var(--bg-subtle);
 }
 
 .vh-mini-btn.active {
-  border-color: var(--accent, #b83b2a);
-  background: var(--accent-soft, #f7e6e2);
-  color: var(--accent, #b83b2a);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-weight: 600;
 }
 
 .vh-mini-btn.warn {
-  border-color: #d97706;
-  background: #fef3c7;
-  color: #92400e;
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-strong);
 }
 
 .vh-progress-strip {
-  background: #ffffff;
-  border: 1px solid var(--border, #d8d1c4);
-  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   padding: 8px 12px;
   display: flex;
   flex-direction: column;
@@ -1556,20 +1558,20 @@ function formatSignedMm(val: number | null): string {
 .vh-progress-header {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-primary, #1f242c);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
 }
 
 .vh-progress-track {
   height: 7px;
-  border-radius: 999px;
-  background: #e2e8f0;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
   overflow: hidden;
 }
 
 .vh-progress-fill {
   height: 100%;
-  background: var(--accent, #b83b2a);
+  background: var(--accent);
   transition: width 0.16s ease;
 }
 
@@ -1577,19 +1579,20 @@ function formatSignedMm(val: number | null): string {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border, #d8d1c4);
-  background: #ffffff;
-  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: var(--text-xs);
   cursor: pointer;
   user-select: none;
 }
 
 .vh-toggle-chip.active {
-  border-color: var(--accent, #b83b2a);
-  background: var(--accent-soft, #f7e6e2);
-  color: var(--accent, #b83b2a);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -1597,12 +1600,13 @@ function formatSignedMm(val: number | null): string {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .vh-opacity-ctrl input {
   width: 72px;
+  accent-color: var(--accent);
 }
 
 .vh-layer-iso-bar {
@@ -1613,8 +1617,8 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-iso-caption {
-  font-size: 12px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .vh-swatch {
@@ -1631,8 +1635,8 @@ function formatSignedMm(val: number | null): string {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: #d97706;
-  color: #ffffff;
+  background: var(--warn);
+  color: var(--text-on-accent);
   font-size: 10px;
   font-weight: 700;
 }
@@ -1641,9 +1645,9 @@ function formatSignedMm(val: number | null): string {
   position: relative;
   flex: 1;
   min-height: 320px;
-  border: 1px solid var(--border, #d8d1c4);
-  border-radius: 10px;
-  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
   overflow: hidden;
 }
 
@@ -1654,9 +1658,9 @@ function formatSignedMm(val: number | null): string {
 
 .vh-webgl-fallback {
   padding: 20px;
-  color: #92400e;
-  background: #fffbeb;
-  font-size: 13px;
+  color: var(--warn-strong);
+  background: var(--warn-soft);
+  font-size: var(--text-sm);
   line-height: 1.6;
 }
 
@@ -1672,28 +1676,28 @@ function formatSignedMm(val: number | null): string {
 
 .vh-empty-card {
   max-width: 440px;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid var(--border, #d8d1c4);
-  border-radius: 10px;
+  background: var(--overlay-light);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
   padding: 16px 20px;
   text-align: center;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-md);
 }
 
 .vh-empty-card h4 {
   margin: 0 0 8px;
-  font-size: 14px;
+  font-size: var(--text-base);
 }
 
 .vh-empty-card p {
   margin: 0 0 6px;
-  font-size: 12.5px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
   line-height: 1.55;
 }
 
 .vh-empty-note {
-  color: #b45309 !important;
+  color: var(--warn) !important;
   font-weight: 600;
 }
 
@@ -1703,8 +1707,8 @@ function formatSignedMm(val: number | null): string {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 11.5px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .vh-mesh-meta {
@@ -1719,10 +1723,11 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-card {
-  background: var(--bg-surface, #ffffff);
-  border: 1px solid var(--border, #d8d1c4);
-  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   padding: 10px 12px;
+  box-shadow: var(--shadow-xs);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1737,47 +1742,47 @@ function formatSignedMm(val: number | null): string {
 
 .vh-card-header h4 {
   margin: 0;
-  font-size: 13px;
-  color: var(--text-primary, #1f242c);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
 }
 
 .vh-badge {
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   white-space: nowrap;
 }
 
 .vh-badge.ok {
-  background: #dcfce7;
-  color: #166534;
+  background: var(--ok-soft);
+  color: var(--ok-strong);
 }
 
 .vh-badge.warn {
-  background: #fef3c7;
-  color: #92400e;
-  border: 1px solid #f59e0b;
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border: 1px solid var(--warn-border);
 }
 
 .vh-muted-text {
   margin: 0;
-  font-size: 12px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
   line-height: 1.5;
 }
 
 .vh-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
 
 .vh-table th,
 .vh-table td {
   padding: 5px 6px;
-  border-bottom: 1px solid #ece7dc;
+  border-bottom: 1px solid var(--border-subtle);
   text-align: right;
 }
 
@@ -1788,40 +1793,40 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-text-warn {
-  color: #b45309;
+  color: var(--warn-strong);
   font-weight: 700;
-  background: #fef3c7;
+  background: var(--warn-soft);
 }
 
 .vh-cross-view-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 10px;
-  font-size: 11px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
 .vh-warnings-list {
   margin: 0;
   padding-left: 16px;
-  font-size: 11.5px;
-  color: #92400e;
-  background: #fffbeb;
-  border: 1px solid #fcd34d;
-  border-radius: 6px;
+  font-size: var(--text-xs);
+  color: var(--warn-strong);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
   padding-top: 6px;
   padding-bottom: 6px;
   padding-right: 8px;
 }
 
 .vh-yellow-banner {
-  background: #fef3c7;
-  border: 1px solid #f59e0b;
-  color: #92400e;
-  border-radius: 6px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  border-radius: var(--radius-sm);
   padding: 7px 10px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.45;
 }
 
@@ -1834,9 +1839,9 @@ function formatSignedMm(val: number | null): string {
 .vh-layer-row {
   appearance: none;
   text-align: left;
-  border: 1px solid #e2ddd2;
-  background: #faf9f6;
-  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  border-radius: var(--radius-md);
   padding: 7px 9px;
   cursor: pointer;
   display: flex;
@@ -1845,13 +1850,13 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-layer-row.selected {
-  border-color: var(--accent, #b83b2a);
-  background: #fff7f5;
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .vh-layer-row.warning {
-  border-color: #f59e0b;
-  background: #fffbeb;
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
 }
 
 .vh-layer-row-top {
@@ -1859,7 +1864,7 @@ function formatSignedMm(val: number | null): string {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .vh-layer-title {
@@ -1869,26 +1874,26 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-z-range {
-  font-size: 11px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .vh-dev-pill {
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   padding: 1px 7px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-variant-numeric: tabular-nums;
 }
 
 .vh-dev-pill.ok {
-  background: #dcfce7;
-  color: #166534;
+  background: var(--ok-soft);
+  color: var(--ok-strong);
 }
 
 .vh-dev-pill.warn {
-  background: #fde68a;
-  color: #92400e;
+  background: var(--warn-soft);
+  color: var(--warn-strong);
 }
 
 .vh-layer-row-sub {
@@ -1896,19 +1901,19 @@ function formatSignedMm(val: number | null): string {
   justify-content: space-between;
   gap: 6px;
   flex-wrap: wrap;
-  font-size: 11px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
 .vh-layer-row-warn {
-  font-size: 11px;
-  color: #b45309;
+  font-size: var(--text-xs);
+  color: var(--warn-strong);
   font-weight: 600;
 }
 
 .vh-overlay-box {
-  border-top: 1px solid #ece7dc;
+  border-top: 1px solid var(--border-subtle);
   padding-top: 8px;
   display: flex;
   flex-direction: column;
@@ -1920,15 +1925,15 @@ function formatSignedMm(val: number | null): string {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .vh-overlay-svg {
   width: 100%;
   height: 170px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
 }
 
 .vh-overlay-legend {
@@ -1936,8 +1941,8 @@ function formatSignedMm(val: number | null): string {
   justify-content: center;
   gap: 12px;
   flex-wrap: wrap;
-  font-size: 11px;
-  color: var(--text-secondary, #5a6270);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .leg-line {
@@ -1949,37 +1954,37 @@ function formatSignedMm(val: number | null): string {
 }
 
 .leg-hull {
-  background: #2563eb;
+  background: var(--info);
 }
 
 .leg-exp {
-  border-top: 2px dashed #0d9488;
+  border-top: 2px dashed var(--ok);
   height: 0;
 }
 
 .leg-design {
-  background: #dc2626;
+  background: var(--accent);
 }
 
 .leg-warn {
-  background: #d97706;
+  background: var(--warn);
 }
 
 .vh-export-receipt {
-  background: #f0fdf4;
-  border: 1px solid #86efac;
-  color: #166534;
-  border-radius: 6px;
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-strong);
+  border-radius: var(--radius-sm);
   padding: 8px 10px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
 .vh-export-path {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
   word-break: break-all;
 }
 </style>

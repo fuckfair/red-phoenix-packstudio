@@ -257,14 +257,14 @@ onBeforeUnmount(() => {
 
 .resize-handle:hover,
 .right-pane.is-dragging .resize-handle {
-  background: rgba(184, 59, 42, 0.12);
+  background: var(--accent-soft);
 }
 
 .resize-grip {
   width: 3px;
   height: 36px;
-  border-radius: 999px;
-  background: #cbd5e1;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
   transition: background-color 0.15s ease, height 0.15s ease;
 }
 

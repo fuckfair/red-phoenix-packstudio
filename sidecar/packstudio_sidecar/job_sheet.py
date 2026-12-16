@@ -24,6 +24,14 @@ import cv2
 import numpy as np
 
 from .box_calc import extract_box_summary_for_display
+from .brand_logo import (
+    BRAND_BORDER_RGB,
+    BRAND_CHARCOAL_RGB,
+    BRAND_CINNABAR_RGB,
+    BRAND_MUTED_BLUEGRAY_RGB,
+    BRAND_PAPER_RGB,
+    draw_brand_logo_light_mm,
+)
 from .calibration import (
     _mm_to_pt,
     _normalize_pdf_output_path,
@@ -373,14 +381,14 @@ def _draw_section_header(
     w_mm: float,
     right_tag: str = "",
 ) -> None:
-    canvas.set_fill_rgb(0.94, 0.96, 0.99)
+    canvas.set_fill_rgb(*BRAND_PAPER_RGB)
     canvas.fill_rect_mm(x_mm, y_top_mm, w_mm, 5.6)
-    canvas.set_fill_rgb(0.14, 0.36, 0.68)
+    canvas.set_fill_rgb(*BRAND_CINNABAR_RGB)
     canvas.fill_rect_mm(x_mm, y_top_mm, 1.5, 5.6)
-    canvas.set_fill_rgb(0.10, 0.14, 0.22)
+    canvas.set_fill_rgb(*BRAND_CHARCOAL_RGB)
     canvas.draw_text_mm(title, x_mm + 3.2, y_top_mm + 4.1, 8.2, bold_ascii=True, max_width_mm=w_mm - 26.0)
     if right_tag:
-        canvas.set_fill_rgb(0.36, 0.42, 0.52)
+        canvas.set_fill_rgb(*BRAND_MUTED_BLUEGRAY_RGB)
         canvas.draw_text_mm(right_tag, x_mm + w_mm - 2.0, y_top_mm + 4.0, 6.8, align="right")
 
 
@@ -598,30 +606,31 @@ def generate_job_sheet_pdf(
     # -----------------------------------------------------------------------
     # HEADER (y = 8 .. 34 mm) + TASK QR CODE on top right
     # -----------------------------------------------------------------------
-    canvas.set_fill_rgb(0.97, 0.98, 0.995)
-    canvas.set_stroke_rgb(0.80, 0.84, 0.90)
+    canvas.set_fill_rgb(*BRAND_PAPER_RGB)
+    canvas.set_stroke_rgb(*BRAND_BORDER_RGB)
     canvas.set_line_width_mm(0.28)
     canvas.fill_stroke_rect_mm(margin_l, 8.0, content_w, 27.0)
 
-    # Brand badge
-    canvas.set_fill_rgb(0.14, 0.36, 0.68)
-    canvas.fill_rect_mm(margin_l + 3.0, 10.5, 9.0, 9.0)
-    canvas.set_fill_rgb(1.0, 1.0, 1.0)
-    canvas.draw_text_mm("PS", margin_l + 7.5, 16.5, 10.0, align="center", bold_ascii=True)
+    # Top brand accent rule (Cinnabar Red)
+    canvas.set_fill_rgb(*BRAND_CINNABAR_RGB)
+    canvas.fill_rect_mm(margin_l, 8.0, content_w, 0.9)
+
+    # Light-version PackStudio vector brand logo
+    draw_brand_logo_light_mm(canvas, margin_l + 2.8, 10.2, 10.2)
 
     # Main title
-    canvas.set_fill_rgb(0.08, 0.12, 0.20)
+    canvas.set_fill_rgb(*BRAND_CHARCOAL_RGB)
     canvas.draw_text_mm(
         "PackStudio 包装生产作业单",
-        margin_l + 14.5,
+        margin_l + 15.0,
         15.2,
         12.5,
         bold_ascii=True,
     )
-    canvas.set_fill_rgb(0.36, 0.42, 0.52)
+    canvas.set_fill_rgb(*BRAND_MUTED_BLUEGRAY_RGB)
     canvas.draw_text_mm(
-        "文物随型内衬制作 · 排版与试装验收单（一页一任务 · 单位：mm）",
-        margin_l + 14.5,
+        "文物随型包装 · 排版与试装验收单（一页一任务 · 单位：mm）",
+        margin_l + 15.0,
         19.6,
         7.2,
     )

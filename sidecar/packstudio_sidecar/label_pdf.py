@@ -17,6 +17,14 @@ from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from .box_calc import BOX_TYPE_META
+from .brand_logo import (
+    BRAND_BORDER_RGB,
+    BRAND_CHARCOAL_RGB,
+    BRAND_CINNABAR_RGB,
+    BRAND_MUTED_BLUEGRAY_RGB,
+    BRAND_PAPER_RGB,
+    draw_brand_logo_light_mm,
+)
 from .calibration import _mm_to_pt, _normalize_pdf_output_path
 from .pdf_fonts import (
     EmbeddedPdfFont,
@@ -641,7 +649,7 @@ def _draw_single_label(
 
     # Solid crisp inner frame
     page.set_fill_rgb(1.0, 1.0, 1.0)
-    page.set_stroke_rgb(0.16, 0.22, 0.32)
+    page.set_stroke_rgb(*BRAND_CHARCOAL_RGB)
     page.set_line_width_mm(0.32)
     page.fill_stroke_rect_mm(ix, iy, iw, ih)
 
@@ -653,11 +661,11 @@ def _draw_single_label(
         # PORTRAIT THERMAL LAYOUT (e.g. 100 x 150 mm)
         # ------------------------------------------------------------------
         hdr_h = max(10.0, min(16.0, ih * 0.115))
-        page.set_fill_rgb(0.10, 0.24, 0.48)
+        page.set_fill_rgb(*BRAND_CHARCOAL_RGB)
         page.fill_rect_mm(ix, iy, iw, hdr_h)
 
         hdr_fs = max(8.0, min(12.5, hdr_h * 0.68))
-        page.set_fill_rgb(1.0, 1.0, 1.0)
+        page.set_fill_rgb(*BRAND_PAPER_RGB)
         page.draw_text_mm(
             f"{task_code}  v{version_no}",
             ix + 3.0,
@@ -672,11 +680,11 @@ def _draw_single_label(
         bx = ix + iw - badge_w - 2.2
         by = iy + 1.5
         if is_over_limit:
-            page.set_fill_rgb(0.84, 0.14, 0.14)
+            page.set_fill_rgb(*BRAND_CINNABAR_RGB)
         else:
-            page.set_fill_rgb(0.95, 0.97, 1.0)
+            page.set_fill_rgb(*BRAND_PAPER_RGB)
         page.fill_rect_mm(bx, by, badge_w, badge_h)
-        page.set_fill_rgb(1.0, 1.0, 1.0) if is_over_limit else page.set_fill_rgb(0.10, 0.24, 0.48)
+        page.set_fill_rgb(1.0, 1.0, 1.0) if is_over_limit else page.set_fill_rgb(*BRAND_CHARCOAL_RGB)
         page.draw_text_mm(
             box_badge,
             bx + badge_w * 0.5,
@@ -716,13 +724,13 @@ def _draw_single_label(
 
         # Dimensions & Weight highlight card
         card_h = max(20.0, min(30.0, ih * 0.20))
-        page.set_fill_rgb(0.96, 0.975, 0.995)
-        page.set_stroke_rgb(0.76, 0.82, 0.90)
+        page.set_fill_rgb(*BRAND_PAPER_RGB)
+        page.set_stroke_rgb(*BRAND_BORDER_RGB)
         page.set_line_width_mm(0.24)
         page.fill_stroke_rect_mm(ix + 2.2, cur_y, iw - 4.4, card_h)
 
         dim_fs = max(8.0, min(11.5, card_h * 0.36))
-        page.set_fill_rgb(0.08, 0.12, 0.20)
+        page.set_fill_rgb(*BRAND_CHARCOAL_RGB)
         page.draw_text_mm(
             dims_text,
             ix + 4.0,
@@ -795,18 +803,26 @@ def _draw_single_label(
                 max_width_mm=max(8.0, left_w - icon_size - 2.5),
             )
 
-        # Footer strip
+        # Footer strip with light-version PackStudio brand logo
         ftr_y = iy + ih - ftr_h
-        page.set_stroke_rgb(0.84, 0.87, 0.92)
+        page.set_fill_rgb(*BRAND_PAPER_RGB)
+        page.fill_rect_mm(ix + 0.2, ftr_y, iw - 0.4, ftr_h - 0.2)
+        page.set_stroke_rgb(*BRAND_BORDER_RGB)
         page.set_line_width_mm(0.20)
-        page.stroke_line_mm(ix + 1.5, ftr_y, ix + iw - 1.5, ftr_y)
-        page.set_fill_rgb(0.40, 0.46, 0.56)
+        page.stroke_line_mm(ix + 0.2, ftr_y, ix + iw - 0.2, ftr_y)
+
+        logo_s = max(4.2, min(ftr_h - 1.8, 6.2))
+        logo_x = ix + 2.2
+        logo_y = ftr_y + (ftr_h - logo_s) * 0.5
+        draw_brand_logo_light_mm(page, logo_x, logo_y, logo_s)
+
+        page.set_fill_rgb(*BRAND_MUTED_BLUEGRAY_RGB)
         page.draw_text_mm(
-            f"PackStudio 包装单元标签 · 单位 mm",
-            ix + 2.5,
+            "PackStudio 包装单元标签 · 单位 mm",
+            logo_x + logo_s + 1.6,
             ftr_y + ftr_h * 0.68,
             6.5,
-            max_width_mm=iw * 0.65,
+            max_width_mm=iw * 0.58,
         )
         page.draw_text_mm(
             generated_date,
@@ -814,7 +830,7 @@ def _draw_single_label(
             ftr_y + ftr_h * 0.68,
             6.5,
             align="right",
-            max_width_mm=iw * 0.30,
+            max_width_mm=iw * 0.28,
         )
     else:
         # ------------------------------------------------------------------
@@ -825,12 +841,12 @@ def _draw_single_label(
         body_y = iy + hdr_h + 1.4
         body_h = max(14.0, ih - hdr_h - ftr_h - 2.4)
 
-        # Top header bar
-        page.set_fill_rgb(0.10, 0.24, 0.48)
+        # Top header bar (Warm Charcoal)
+        page.set_fill_rgb(*BRAND_CHARCOAL_RGB)
         page.fill_rect_mm(ix, iy, iw, hdr_h)
 
         hdr_fs = max(6.8, min(9.8, hdr_h * 0.78))
-        page.set_fill_rgb(1.0, 1.0, 1.0)
+        page.set_fill_rgb(*BRAND_PAPER_RGB)
         page.draw_text_mm(
             f"编号：{task_code}  v{version_no}",
             ix + 2.2,
@@ -846,11 +862,11 @@ def _draw_single_label(
         bx = ix + iw - badge_w - 1.4
         by = iy + 1.0
         if is_over_limit:
-            page.set_fill_rgb(0.84, 0.14, 0.14)
+            page.set_fill_rgb(*BRAND_CINNABAR_RGB)
         else:
-            page.set_fill_rgb(0.95, 0.97, 1.0)
+            page.set_fill_rgb(*BRAND_PAPER_RGB)
         page.fill_rect_mm(bx, by, badge_w, badge_h)
-        page.set_fill_rgb(1.0, 1.0, 1.0) if is_over_limit else page.set_fill_rgb(0.10, 0.24, 0.48)
+        page.set_fill_rgb(1.0, 1.0, 1.0) if is_over_limit else page.set_fill_rgb(*BRAND_CHARCOAL_RGB)
         page.draw_text_mm(
             box_badge,
             bx + badge_w * 0.5,
@@ -930,11 +946,11 @@ def _draw_single_label(
             max_width_mm=left_w,
         )
 
-        # Bottom handling strip
+        # Bottom handling strip (Xuan paper tint + light-version brand logo)
         ftr_y = iy + ih - ftr_h
-        page.set_fill_rgb(0.975, 0.982, 0.992)
+        page.set_fill_rgb(*BRAND_PAPER_RGB)
         page.fill_rect_mm(ix + 0.2, ftr_y, iw - 0.4, ftr_h - 0.2)
-        page.set_stroke_rgb(0.80, 0.84, 0.90)
+        page.set_stroke_rgb(*BRAND_BORDER_RGB)
         page.set_line_width_mm(0.20)
         page.stroke_line_mm(ix, ftr_y, ix + iw, ftr_y)
 
@@ -947,7 +963,7 @@ def _draw_single_label(
         _draw_orientation_icon(page, orientation, cur_fx, icon_y, icon_s)
         cur_fx += icon_s + 1.5
         ori_txt = ORIENTATION_LABELS[orientation] if iw >= 78.0 else ORIENTATION_SHORT[orientation]
-        page.set_fill_rgb(0.10, 0.24, 0.50)
+        page.set_fill_rgb(*BRAND_CHARCOAL_RGB)
         ori_w = page.draw_text_mm(
             ori_txt,
             cur_fx,
@@ -962,7 +978,7 @@ def _draw_single_label(
         if is_fragile:
             _draw_fragile_icon(page, cur_fx, icon_y, icon_s)
             cur_fx += icon_s + 1.5
-            page.set_fill_rgb(0.76, 0.10, 0.10)
+            page.set_fill_rgb(*BRAND_CINNABAR_RGB)
             frag_txt = "易碎轻放" if iw >= 76.0 else "易碎"
             frag_w = page.draw_text_mm(
                 frag_txt,
@@ -974,19 +990,27 @@ def _draw_single_label(
             )
             cur_fx += frag_w + 2.0
 
-        # Subtle right-aligned PackStudio mm tag if remaining space allows
-        rem_w = (ix + iw - 2.0) - cur_fx
-        if rem_w >= 14.0:
-            page.set_fill_rgb(0.42, 0.48, 0.58)
-            tag_txt = f"PackStudio · mm" if rem_w >= 22.0 else "mm"
-            page.draw_text_mm(
-                tag_txt,
-                ix + iw - 2.0,
-                icon_y + icon_s * 0.70,
-                max(5.5, lbl_fs * 0.80),
-                align="right",
-                max_width_mm=rem_w,
-            )
+        # Right-aligned light-version PackStudio brand logo + wordmark/unit tag
+        rem_w = (ix + iw - 1.8) - cur_fx
+        logo_s = max(5.2, min(ftr_h - 2.8, 7.2))
+        if rem_w >= logo_s + 1.0:
+            logo_y = ftr_y + (ftr_h - logo_s) * 0.5
+            if rem_w >= logo_s + 13.0:
+                page.set_fill_rgb(*BRAND_MUTED_BLUEGRAY_RGB)
+                tag_txt = "PackStudio · mm" if rem_w >= logo_s + 24.0 else "mm"
+                tag_w = page.draw_text_mm(
+                    tag_txt,
+                    ix + iw - 2.0,
+                    icon_y + icon_s * 0.70,
+                    max(5.4, lbl_fs * 0.78),
+                    align="right",
+                    max_width_mm=rem_w - logo_s - 2.2,
+                )
+                logo_x = max(cur_fx + 0.6, (ix + iw - 2.0) - tag_w - logo_s - 1.4)
+                draw_brand_logo_light_mm(page, logo_x, logo_y, logo_s)
+            else:
+                logo_x = (ix + iw - 1.8) - logo_s
+                draw_brand_logo_light_mm(page, logo_x, logo_y, logo_s)
 
     page.pop_clip()
     return {

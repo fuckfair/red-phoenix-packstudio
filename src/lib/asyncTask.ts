@@ -146,7 +146,7 @@ export function formatErrorMessage(err: unknown): string {
     return `目标磁盘空间不足（${cleaned}），请清理空间后重试。`;
   }
   if (lower.includes("closed stdout unexpectedly") || lower.includes("sidecar")) {
-    return `几何计算侧车通信失败：${cleaned}`;
+    return `计算服务通信失败：${cleaned}`;
   }
   return cleaned;
 }

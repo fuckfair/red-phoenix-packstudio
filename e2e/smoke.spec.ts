@@ -2451,10 +2451,10 @@ test("PackStudio release smoke: 9 tabs, backup-first clean & 5-status demo, stan
   // 1. 启动与 9 页签顶栏布局校验
   await page.goto("/");
   await expect(page.getByRole("heading", { name: /PackStudio/ })).toBeVisible();
-  await expect(page.getByText(/Python 侧车 v1\.0\.0/)).toBeVisible();
+  await expect(page.getByText(/计算服务 v1\.0\.0/)).toBeVisible();
   await expect(page.getByText(/SQLite 3\.54\.1/)).toBeVisible();
 
-  const refreshBox = await page.getByRole("button", { name: "检测侧车" }).boundingBox();
+  const refreshBox = await page.getByRole("button", { name: "检测服务" }).boundingBox();
   expect(refreshBox).not.toBeNull();
   expect(refreshBox!.height).toBeLessThan(40);
   const topbarOverflow = await page.evaluate(() => {
