@@ -19,7 +19,7 @@ use crate::standard_data::{
 };
 use crate::tasks_db::{
     create_task_conn, create_trial_fitting_conn, delete_task_conn, finalize_task_conn,
-    mark_task_packed_conn, save_task_box_design_conn, FinalizeTaskInput,
+    insert_audit_log_conn, mark_task_packed_conn, save_task_box_design_conn, FinalizeTaskInput,
     SaveTaskBoxDesignPayload, TaskInput, TrialFittingInput,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -126,6 +126,7 @@ struct TaskSpec {
     weight_g: f64,
     thickness_mm: f64,
     layer_count: i64,
+    offset_mm: f64,
     material: MatKey,
     equipment: EqKey,
     fragile: bool,
@@ -133,8 +134,8 @@ struct TaskSpec {
     orientation: &'static str,
     box_type: &'static str,
     photo_file: &'static str,
-    front_photo_file: Option<&'static str>,
-    side_photo_file: Option<&'static str>,
+    front_photo_file: &'static str,
+    side_photo_file: &'static str,
     packaging_level: &'static str,
     split_sheet_demo: bool,
 }
@@ -199,6 +200,7 @@ fn task_specs() -> [TaskSpec; 5] {
             weight_g: 420.0,
             thickness_mm: 10.0,
             layer_count: 1,
+            offset_mm: 3.0,
             material: MatKey::DraftEpe,
             equipment: EqKey::Outsource,
             fragile: false,
@@ -206,21 +208,22 @@ fn task_specs() -> [TaskSpec; 5] {
             orientation: "keep_flat",
             box_type: "clamshell_case",
             photo_file: "ps-demo-flat.png",
-            front_photo_file: None,
-            side_photo_file: None,
+            front_photo_file: "ps-demo-flat-front.png",
+            side_photo_file: "ps-demo-flat-side.png",
             packaging_level: "grade_2",
             split_sheet_demo: false,
         },
         TaskSpec {
             code: "DEMO-PS-V1-VASE",
             name: "【演示】三视图瓶体样件",
-            artifact_type: "陶瓷器",
+            artifact_type: "瓶体",
             status: "designing",
             shape: ShapeKind::VaseTop,
             height_mm: 120.0,
             weight_g: 2100.0,
             thickness_mm: 30.0,
             layer_count: 4,
+            offset_mm: 4.0,
             material: MatKey::ActiveEpe,
             equipment: EqKey::Knife,
             fragile: true,
@@ -228,8 +231,8 @@ fn task_specs() -> [TaskSpec; 5] {
             orientation: "no_invert",
             box_type: "clamshell_case",
             photo_file: "ps-demo-vase-top.png",
-            front_photo_file: Some("ps-demo-vase-front.png"),
-            side_photo_file: Some("ps-demo-vase-side.png"),
+            front_photo_file: "ps-demo-vase-front.png",
+            side_photo_file: "ps-demo-vase-side.png",
             packaging_level: "grade_1",
             split_sheet_demo: false,
         },
@@ -243,6 +246,7 @@ fn task_specs() -> [TaskSpec; 5] {
             weight_g: 1650.0,
             thickness_mm: 20.0,
             layer_count: 2,
+            offset_mm: 3.0,
             material: MatKey::ActiveEpe,
             equipment: EqKey::Knife,
             fragile: true,
@@ -250,8 +254,8 @@ fn task_specs() -> [TaskSpec; 5] {
             orientation: "this_way_up",
             box_type: "clamshell_case",
             photo_file: "ps-demo-bowl.png",
-            front_photo_file: None,
-            side_photo_file: None,
+            front_photo_file: "ps-demo-bowl-front.png",
+            side_photo_file: "ps-demo-bowl-side.png",
             packaging_level: "grade_1",
             split_sheet_demo: false,
         },
@@ -265,6 +269,7 @@ fn task_specs() -> [TaskSpec; 5] {
             weight_g: 2800.0,
             thickness_mm: 30.0,
             layer_count: 3,
+            offset_mm: 4.0,
             material: MatKey::ActiveEpe,
             equipment: EqKey::Knife,
             fragile: true,
@@ -272,21 +277,22 @@ fn task_specs() -> [TaskSpec; 5] {
             orientation: "no_invert",
             box_type: "wooden_crate",
             photo_file: "ps-demo-ornament.png",
-            front_photo_file: None,
-            side_photo_file: None,
+            front_photo_file: "ps-demo-ornament-front.png",
+            side_photo_file: "ps-demo-ornament-side.png",
             packaging_level: "grade_1",
             split_sheet_demo: false,
         },
         TaskSpec {
             code: "DEMO-PS-V1-DING",
             name: "【演示】大件青铜鼎样件",
-            artifact_type: "青铜器",
+            artifact_type: "青铜大件",
             status: "packed",
             shape: ShapeKind::LargeDing,
             height_mm: 200.0,
             weight_g: 18500.0,
             thickness_mm: 50.0,
             layer_count: 4,
+            offset_mm: 5.0,
             material: MatKey::ActiveEva,
             equipment: EqKey::Knife,
             fragile: true,
@@ -294,8 +300,8 @@ fn task_specs() -> [TaskSpec; 5] {
             orientation: "no_invert",
             box_type: "wooden_crate",
             photo_file: "ps-demo-ding.png",
-            front_photo_file: None,
-            side_photo_file: None,
+            front_photo_file: "ps-demo-ding-front.png",
+            side_photo_file: "ps-demo-ding-side.png",
             packaging_level: "grade_1",
             split_sheet_demo: true,
         },
@@ -328,7 +334,7 @@ pub fn import_demo_dataset(
 
     let mut seeded: Vec<SeededTask> = Vec::new();
     for spec in task_specs() {
-        let shape = prepare_shape(spec.shape);
+        let shape = prepare_shape(spec.shape, spec.offset_mm);
         let mat = match spec.material {
             MatKey::ActiveEpe => &active_epe,
             MatKey::DraftEpe => &draft_epe,
@@ -347,13 +353,21 @@ pub fn import_demo_dataset(
                 ));
                 continue;
             }
-            repair_demo_photo(photos_dir, &row.photo_path, spec.photo_file, spec.shape)?;
-            if let Some(front_file) = spec.front_photo_file {
-                repair_demo_side_photo(photos_dir, &row.front_photo_path, front_file, "FRONT")?;
-            }
-            if let Some(side_file) = spec.side_photo_file {
-                repair_demo_side_photo(photos_dir, &row.side_photo_path, side_file, "SIDE")?;
-            }
+            repair_demo_photo(photos_dir, &row.photo_path, spec.photo_file, spec.shape, spec.offset_mm)?;
+            repair_demo_side_photo(
+                photos_dir,
+                &row.front_photo_path,
+                spec.front_photo_file,
+                spec.shape,
+                "FRONT",
+            )?;
+            repair_demo_side_photo(
+                photos_dir,
+                &row.side_photo_path,
+                spec.side_photo_file,
+                spec.shape,
+                "SIDE",
+            )?;
             repair_demo_box_design(conn, row.id, &spec, &shape)?;
             row.id
         } else {
@@ -741,10 +755,11 @@ pub fn clear_demo_dataset(
 
 fn task_note(spec: &TaskSpec) -> String {
     let extra = match spec.shape {
-        ShapeKind::VaseTop => " 含俯视+正面+侧面三视图合成照片与上小下大剖面缩放。",
-        ShapeKind::LargeDing => " 大件超台面分块排版与航空箱专运示例。",
-        ShapeKind::LowBowl => " 含试装登记记录示例。",
-        _ => "",
+        ShapeKind::FlatPanel => " 含俯/正/侧三视图与 10 mm 单层薄垫试装记录。",
+        ShapeKind::VaseTop => " 含俯/正/侧三视图合成照片、上小下大剖面缩放与肩部试装记录。",
+        ShapeKind::LowBowl => " 含「失败→修正」记录：首次试装间隙 5.0 mm 偏松，修正为 3.0 mm 后复测通过。",
+        ShapeKind::Irregular => " 含「失败→修正」记录：轮廓自动识别漏边（宽 142.0 mm），人工补点修正至 160.0 mm 并附支撑块。",
+        ShapeKind::LargeDing => " 含「失败→修正」记录：自动 ArUco 标定缺角（3/4 标记）改手动钢尺标定，大件分块排版并定稿装箱。",
     };
     format!(
         "【演示】合成样品（{}），不是真实文物。照片、轮廓与尺寸均为示意图。{extra}{DEMO_TOKEN}",
@@ -830,44 +845,62 @@ fn insert_demo_task(
     )?;
 
     let photo_path = photos_dir.join(spec.photo_file);
-    write_synthetic_png(&photo_path, spec.shape, spec.artifact_type)?;
+    write_synthetic_png(&photo_path, spec.shape, spec.offset_mm, spec.artifact_type)?;
 
-    let (front_path_str, front_filename, side_path_str, side_filename, three_view_json) =
-        if let (Some(front_file), Some(side_file)) = (spec.front_photo_file, spec.side_photo_file) {
-            let fp = photos_dir.join(front_file);
-            let sp = photos_dir.join(side_file);
-            write_synthetic_vase_elevation_png(&fp, "FRONT")?;
-            write_synthetic_vase_elevation_png(&sp, "SIDE")?;
-            (
-                Some(fp.to_string_lossy().to_string()),
-                Some(front_file.to_string()),
-                Some(sp.to_string_lossy().to_string()),
-                Some(side_file.to_string()),
-                Some(build_vase_three_view_json(spec)),
-            )
-        } else {
-            (None, None, None, None, None)
-        };
+    let fp = photos_dir.join(spec.front_photo_file);
+    let sp = photos_dir.join(spec.side_photo_file);
+    write_synthetic_elevation_png(&fp, spec.shape, "FRONT")?;
+    write_synthetic_elevation_png(&sp, spec.shape, "SIDE")?;
+    let front_path_str = fp.to_string_lossy().to_string();
+    let side_path_str = sp.to_string_lossy().to_string();
+    let three_view_json = build_three_view_json(spec, shape);
 
     let contour_json = contour_json(spec, shape);
+    let manual_pts_json = if spec.shape == ShapeKind::Irregular {
+        Some(json!(shape.base).to_string())
+    } else {
+        None
+    };
     let layer_json = layer_design_json(spec, shape, mat.id);
     let nesting_json = single_task_nesting_json(spec, shape, eq.id);
-    let calib_json = json!({
-        "success": true,
-        "failure_reason": null,
-        "calibration_mode": "manual",
-        "calibration_mode_label": "手动两点（演示合成尺）",
-        "board_preset": "custom",
-        "auto_px_per_mm": shape.px_per_mm,
-        "quality": null,
-        "demo": true,
-        "demo_notice": "合成标定示意，不是实拍 ArUco 板，也不是真实文物照片。"
-    })
-    .to_string();
+    let calib_json = if spec.shape == ShapeKind::LargeDing {
+        json!({
+            "success": true,
+            "failure_reason": null,
+            "calibration_mode": "manual",
+            "calibration_mode_label": "手动两点（自动 ArUco 缺角回退修正）",
+            "board_preset": "custom",
+            "auto_px_per_mm": shape.px_per_mm,
+            "previous_auto_attempt": {
+                "success": false,
+                "detected_marker_ids": [0, 1, 3],
+                "missing_marker_ids": [2],
+                "failure_reason": "青铜鼎三足遮挡 2 号 ArUco 标记，仅检出 3/4 个标记"
+            },
+            "quality": null,
+            "demo": true,
+            "demo_notice": "合成标定示意（含自动标定失败改手动修正记录），不是真实文物照片。"
+        })
+        .to_string()
+    } else {
+        json!({
+            "success": true,
+            "failure_reason": null,
+            "calibration_mode": "manual",
+            "calibration_mode_label": "手动两点（演示合成尺）",
+            "board_preset": "custom",
+            "auto_px_per_mm": shape.px_per_mm,
+            "quality": null,
+            "demo": true,
+            "demo_notice": "合成标定示意，不是实拍 ArUco 板，也不是真实文物照片。"
+        })
+        .to_string()
+    };
 
     let p1x = 20.0 * shape.px_per_mm;
     let p2x = 120.0 * shape.px_per_mm;
     let py = (IMG_H as f64 - 24.0).max(40.0);
+    let threshold_val = if spec.shape == ShapeKind::Irregular { 142 } else { 128 };
 
     conn.execute(
         "UPDATE capture_projects SET
@@ -881,32 +914,33 @@ fn insert_demo_task(
             calibration_p2_y_px = ?8,
             calibration_length_mm = 100,
             px_per_mm = ?9,
-            threshold_value = 128,
+            threshold_value = ?10,
             foreground_mode = 'auto',
-            offset_mm = ?10,
+            offset_mm = ?11,
             tolerance_mm = 0.5,
-            contour_result_json = ?11,
+            contour_result_json = ?12,
+            manual_control_points_json = ?13,
             calibration_mode = 'manual',
             board_preset = 'custom',
             marker_center_dx_mm = 100,
             marker_center_dy_mm = 0,
-            calibration_params_json = ?12,
-            layer_design_json = ?13,
-            nesting_design_json = ?14,
-            front_photo_path = ?15,
-            front_photo_filename = ?16,
-            front_photo_width_px = ?17,
-            front_photo_height_px = ?18,
-            side_photo_path = ?19,
-            side_photo_filename = ?20,
-            side_photo_width_px = ?21,
-            side_photo_height_px = ?22,
-            three_view_json = ?23,
+            calibration_params_json = ?14,
+            layer_design_json = ?15,
+            nesting_design_json = ?16,
+            front_photo_path = ?17,
+            front_photo_filename = ?18,
+            front_photo_width_px = ?19,
+            front_photo_height_px = ?20,
+            side_photo_path = ?21,
+            side_photo_filename = ?22,
+            side_photo_width_px = ?23,
+            side_photo_height_px = ?24,
+            three_view_json = ?25,
             show_base_contour = 1,
             show_offset_contour = 1,
             show_bbox = 1,
             updated_at = datetime('now')
-         WHERE id = ?24",
+         WHERE id = ?26",
         params![
             photo_path.to_string_lossy().to_string(),
             spec.photo_file,
@@ -917,24 +951,49 @@ fn insert_demo_task(
             p2x,
             py,
             shape.px_per_mm,
-            OFFSET_MM,
+            threshold_val,
+            spec.offset_mm,
             contour_json,
+            manual_pts_json,
             calib_json,
             layer_json,
             nesting_json,
             front_path_str,
-            front_filename,
-            front_path_str.as_ref().map(|_| IMG_W),
-            front_path_str.as_ref().map(|_| IMG_H),
+            spec.front_photo_file,
+            IMG_W,
+            IMG_H,
             side_path_str,
-            side_filename,
-            side_path_str.as_ref().map(|_| IMG_W),
-            side_path_str.as_ref().map(|_| IMG_H),
+            spec.side_photo_file,
+            IMG_W,
+            IMG_H,
             three_view_json,
             detail.project.id,
         ],
     )
     .map_err(|err| format!("写入演示取型数据失败：{err}"))?;
+
+    // Seed calibration audit log for all 5 cases
+    insert_audit_log_conn(
+        conn,
+        detail.task.id,
+        "calibration_recorded",
+        DEMO_ACTOR,
+        &mat.name,
+        "",
+        &format!(
+            "完成三视图标定：比例 {:.2} px/mm（基准尺 100.0 mm，俯/正/侧三视图已标定）",
+            shape.px_per_mm
+        ),
+        Some(
+            &json!({
+                "calibration_mode": "manual",
+                "px_per_mm": shape.px_per_mm,
+                "reference_length_mm": 100.0,
+                "views_calibrated": ["top", "front", "side"]
+            })
+            .to_string(),
+        ),
+    )?;
 
     let (outer_l, outer_w, outer_h, inner_l, inner_w, inner_h) = box_dims(shape, spec.height_mm);
     let box_json = build_demo_box_design_json(spec, shape);
@@ -956,31 +1015,225 @@ fn insert_demo_task(
         },
     )?;
 
-    // Seed a trial fitting record for the trial_pending demo task (DEMO-PS-V1-BOWL)
-    if spec.status == "trial_pending" {
-        create_trial_fitting_conn(
-            conn,
-            &TrialFittingInput {
-                task_id: detail.task.id,
-                fit_rating: "slightly_tight".to_string(),
-                gap_adjustment_mm: 1.0,
-                notes: format!(
-                    "【演示】首次试装器腹略紧，建议整体外扩 +1.0 mm 复测后再定稿。{DEMO_TOKEN}"
+    // Seed trial fitting records (all 5 cases) and explicit failure -> fix audit records (3 cases)
+    match spec.shape {
+        ShapeKind::FlatPanel => {
+            create_trial_fitting_conn(
+                conn,
+                &TrialFittingInput {
+                    task_id: detail.task.id,
+                    fit_rating: "good".to_string(),
+                    gap_adjustment_mm: 0.0,
+                    notes: format!(
+                        "【演示】平面书画 10 mm 薄垫试装贴合平整，画框边缘间隙 3.0 mm 无压痕。{DEMO_TOKEN}"
+                    ),
+                    operator: DEMO_ACTOR.to_string(),
+                },
+            )?;
+        }
+        ShapeKind::VaseTop => {
+            create_trial_fitting_conn(
+                conn,
+                &TrialFittingInput {
+                    task_id: detail.task.id,
+                    fit_rating: "slightly_tight".to_string(),
+                    gap_adjustment_mm: 1.0,
+                    notes: format!(
+                        "【演示】三视图瓶体 L3 肩部试装略紧，建议肩部局部外扩 +1.0 mm 复测。{DEMO_TOKEN}"
+                    ),
+                    operator: DEMO_ACTOR.to_string(),
+                },
+            )?;
+        }
+        ShapeKind::LowBowl => {
+            // Failure -> Fix #1: Gap 5.0 mm too loose -> adjusted -2.0 mm -> 3.0 mm -> re-tested good
+            let first_trial = create_trial_fitting_conn(
+                conn,
+                &TrialFittingInput {
+                    task_id: detail.task.id,
+                    fit_rating: "too_loose".to_string(),
+                    gap_adjustment_mm: -2.0,
+                    notes: format!(
+                        "【演示·失败记录】首次试装按 5.0 mm 间隙切样偏松，器身轻晃，建议间隙由 5.0 mm 收紧至 3.0 mm（修正 -2.0 mm）。{DEMO_TOKEN}"
+                    ),
+                    operator: DEMO_ACTOR.to_string(),
+                },
+            )?;
+            insert_audit_log_conn(
+                conn,
+                detail.task.id,
+                "trial_gap_applied",
+                DEMO_ACTOR,
+                &mat.name,
+                "active",
+                "失败修正：首件试装间隙 5.0 mm 过松晃动 → 调整 -2.0 mm 改为 3.0 mm 并重切复测",
+                Some(
+                    &json!({
+                        "failure_fix": true,
+                        "failure_stage": "试装间隙过松",
+                        "trial_id": first_trial.id,
+                        "before_label": "修正前间隙",
+                        "before_value": "5.0 mm（试装过松晃动）",
+                        "after_label": "修正后间隙",
+                        "after_value": "3.0 mm（复测贴合良好）",
+                        "delta_label": "修正差值",
+                        "delta_value": "-2.0 mm",
+                        "previous_offset_mm": 5.0,
+                        "gap_adjustment_mm": -2.0,
+                        "new_offset_mm": 3.0,
+                        "fix_summary": "根据首件试装反馈将全局外扩间隙从 5.0 mm 收紧至 3.0 mm"
+                    })
+                    .to_string(),
                 ),
-                operator: DEMO_ACTOR.to_string(),
-            },
-        )?;
+            )?;
+            create_trial_fitting_conn(
+                conn,
+                &TrialFittingInput {
+                    task_id: detail.task.id,
+                    fit_rating: "good".to_string(),
+                    gap_adjustment_mm: 0.0,
+                    notes: format!(
+                        "【演示·修正后复测】间隙由 5.0 mm 改为 3.0 mm 重切后复测贴合稳固，口沿无晃动。{DEMO_TOKEN}"
+                    ),
+                    operator: DEMO_ACTOR.to_string(),
+                },
+            )?;
+        }
+        ShapeKind::Irregular => {
+            // Failure -> Fix #2: Auto contour missed right ear -> manual node fix (+18.0 mm width) -> trial passed
+            insert_audit_log_conn(
+                conn,
+                detail.task.id,
+                "contour_manual_fixed",
+                DEMO_ACTOR,
+                &mat.name,
+                "active",
+                "失败修正：自动轮廓识别因反光漏掉右侧凸耳（宽 142.0 mm / 5 顶点）→ 人工拖点补全至 160.0 mm / 6 顶点（+18.0 mm）",
+                Some(
+                    &json!({
+                        "failure_fix": true,
+                        "failure_stage": "自动轮廓识别漏边",
+                        "before_label": "自动识别（漏右侧凸耳）",
+                        "before_value": "宽 142.0 mm · 面积 11280 mm² · 5 顶点（阈值 128）",
+                        "after_label": "人工拖点修正后",
+                        "after_value": "宽 160.0 mm · 面积 12684 mm² · 6 顶点（阈值 142）",
+                        "delta_label": "轮廓补全变化",
+                        "delta_value": "宽度 +18.0 mm · 面积 +1404 mm² · +1 顶点",
+                        "before_bbox_width_mm": 142.0,
+                        "after_bbox_width_mm": 160.0,
+                        "before_area_mm2": 11280.0,
+                        "after_area_mm2": 12684.0,
+                        "before_vertex_count": 5,
+                        "after_vertex_count": 6,
+                        "before_threshold": 128,
+                        "after_threshold": 142,
+                        "fix_summary": "人工补点拉回右侧反光漏边，同步外扩 4.0 mm 并在 L2 层补充凸耳支撑块"
+                    })
+                    .to_string(),
+                ),
+            )?;
+            create_trial_fitting_conn(
+                conn,
+                &TrialFittingInput {
+                    task_id: detail.task.id,
+                    fit_rating: "good".to_string(),
+                    gap_adjustment_mm: 0.0,
+                    notes: format!(
+                        "【演示·修正后试装】人工补全右侧漏边轮廓并加装 L2 支撑块后切样试装，异形部位贴合完整无挤压。{DEMO_TOKEN}"
+                    ),
+                    operator: DEMO_ACTOR.to_string(),
+                },
+            )?;
+        }
+        ShapeKind::LargeDing => {
+            // Failure -> Fix #3: Auto ArUco calibration occluded (3/4) -> manual 2-point steel ruler (0.80 px/mm)
+            insert_audit_log_conn(
+                conn,
+                detail.task.id,
+                "calibration_fallback_fixed",
+                DEMO_ACTOR,
+                &mat.name,
+                "active",
+                "失败修正：自动 ArUco 标定因三足遮挡 2 号标记失败（检出 3/4）→ 切换钢尺手动两点标定成功（0.80 px/mm）",
+                Some(
+                    &json!({
+                        "failure_fix": true,
+                        "failure_stage": "自动标定缺角失败",
+                        "before_label": "首次自动 ArUco 标定",
+                        "before_value": "检出 3/4 标记（缺 ID=2）· 标定失败",
+                        "after_label": "改手动两点钢尺标定",
+                        "after_value": "100.0 mm = 80.0 px · 0.80 px/mm",
+                        "delta_label": "修正结果",
+                        "delta_value": "460.0 × 360.0 mm 外廓恢复精度",
+                        "before_detected_markers": 3,
+                        "required_markers": 4,
+                        "after_px_per_mm": 0.8,
+                        "fix_summary": "改用钢尺两点标定后正常完成轮廓提取、50 mm EVA 分层与超台面分板"
+                    })
+                    .to_string(),
+                ),
+            )?;
+            create_trial_fitting_conn(
+                conn,
+                &TrialFittingInput {
+                    task_id: detail.task.id,
+                    fit_rating: "good".to_string(),
+                    gap_adjustment_mm: 0.0,
+                    notes: format!(
+                        "【演示】大件青铜鼎 50 mm 高密 EVA 分块内衬试装承重稳固，鼎耳与三足受力均匀。{DEMO_TOKEN}"
+                    ),
+                    operator: DEMO_ACTOR.to_string(),
+                },
+            )?;
+        }
     }
 
     Ok(detail.task.id)
 }
 
+fn build_elevation_pts(shape: ShapeKind) -> Vec<[f64; 2]> {
+    match shape {
+        ShapeKind::FlatPanel => vec![
+            [20.0, 147.0],
+            [220.0, 147.0],
+            [220.0, 155.0],
+            [20.0, 155.0],
+        ],
+        ShapeKind::VaseTop => build_vase_elevation_pts(),
+        ShapeKind::LowBowl => vec![
+            [50.0, 115.0],
+            [190.0, 115.0],
+            [176.0, 138.0],
+            [158.0, 155.0],
+            [82.0, 155.0],
+            [64.0, 138.0],
+        ],
+        ShapeKind::Irregular => vec![
+            [64.0, 65.0],
+            [132.0, 65.0],
+            [178.0, 88.0],
+            [188.0, 115.0],
+            [168.0, 155.0],
+            [42.0, 155.0],
+            [42.0, 102.0],
+        ],
+        ShapeKind::LargeDing => vec![
+            [105.0, 150.0],
+            [155.0, 150.0],
+            [165.0, 195.0],
+            [435.0, 195.0],
+            [445.0, 150.0],
+            [495.0, 150.0],
+            [510.0, 270.0],
+            [470.0, 350.0],
+            [130.0, 350.0],
+            [90.0, 270.0],
+        ],
+    }
+}
+
 fn build_vase_elevation_pts() -> Vec<[f64; 2]> {
     // Tapered bottle silhouette in mm (image coords: y=0 at top, y=155 at bottom; height=120mm)
-    // Top mouth (y=35): width 69mm (x=85.5..154.5, scale 0.46 of 150mm)
-    // Upper shoulder (y=65): width 102mm (x=69..171, scale 0.68)
-    // Mid belly (y=105): width 132mm (x=54..186, scale 0.88)
-    // Wide lower body/base (y=155): width 150mm (x=45..195, scale 1.00)
     vec![
         [85.5, 35.0],
         [154.5, 35.0],
@@ -995,17 +1248,21 @@ fn build_vase_elevation_pts() -> Vec<[f64; 2]> {
     ]
 }
 
-fn build_vase_three_view_json(spec: &TaskSpec) -> String {
-    let elev_pts = build_vase_elevation_pts();
+fn build_three_view_json(spec: &TaskSpec, shape: &PreparedShape) -> String {
+    let elev_pts = build_elevation_pts(spec.shape);
     let elev_offset = offset_outward(&elev_pts, 2.0);
+    let elev_bbox = bbox_of(&elev_pts);
+    let max_w = elev_bbox.width().max(1.0);
+    let px_per_mm = shape.px_per_mm;
     let make_side_state = || {
-        let image_w_mm = IMG_W as f64 / PX_PER_MM;
-        let image_h_mm = IMG_H as f64 / PX_PER_MM;
+        let image_w_mm = round1(IMG_W as f64 / px_per_mm);
+        let image_h_mm = round1(IMG_H as f64 / px_per_mm);
+        let ruler_len_px = 100.0 * px_per_mm;
         json!({
             "p1_px": [40.0, 310.0],
-            "p2_px": [40.0, 110.0],
+            "p2_px": [40.0, (310.0 - ruler_len_px).max(40.0)],
             "calibration_length_mm": 100.0,
-            "px_per_mm": PX_PER_MM,
+            "px_per_mm": px_per_mm,
             "calibration_reference": "vertical_board",
             "threshold_value": 128,
             "foreground_mode": "auto",
@@ -1016,8 +1273,8 @@ fn build_vase_three_view_json(spec: &TaskSpec) -> String {
                 "image_height_px": IMG_H,
                 "image_width_mm": image_w_mm,
                 "image_height_mm": image_h_mm,
-                "px_per_mm": PX_PER_MM,
-                "base_px_per_mm": PX_PER_MM,
+                "px_per_mm": px_per_mm,
+                "base_px_per_mm": px_per_mm,
                 "height_compensation": null,
                 "threshold": 128,
                 "foreground_mode": "auto",
@@ -1036,36 +1293,41 @@ fn build_vase_three_view_json(spec: &TaskSpec) -> String {
 
     let mut samples = Vec::new();
     let mut layer_scales = Vec::new();
-    let max_w = 150.0;
-    for (idx, &scale) in VASE_LAYER_SCALES.iter().enumerate() {
+    let cx = (elev_bbox.min_x + elev_bbox.max_x) * 0.5;
+    for idx in 0..spec.layer_count as usize {
+        let (scale, _) = layer_scale_for(spec, idx);
         let z0 = idx as f64 * spec.thickness_mm;
         let z1 = (idx + 1) as f64 * spec.thickness_mm;
         let z_mid = (z0 + z1) * 0.5;
         let w_mm = round1(max_w * scale);
         let half = w_mm * 0.5;
-        let ratio = round2(z_mid / spec.height_mm);
+        let ratio = round2((z_mid / spec.height_mm.max(1.0)).min(1.0));
         samples.push(json!({
             "height_ratio": ratio,
             "z_mm": round1(z_mid),
             "width_mm": w_mm,
             "scale_ratio": scale,
-            "x_left_mm": round1(120.0 - half),
-            "x_right_mm": round1(120.0 + half),
-            "y_img_mm": round1(155.0 - z_mid)
+            "x_left_mm": round1(cx - half),
+            "x_right_mm": round1(cx + half),
+            "y_img_mm": round1(elev_bbox.max_y - z_mid.min(elev_bbox.height()))
         }));
         layer_scales.push(json!({
             "layer_index": idx + 1,
             "layer_code": format!("L{}", idx + 1),
             "z_start_mm": round1(z0),
             "z_end_mm": round1(z1),
-            "height_ratio_start": round2(z0 / spec.height_mm),
-            "height_ratio_end": round2(z1 / spec.height_mm),
+            "height_ratio_start": round2((z0 / spec.height_mm.max(1.0)).min(1.0)),
+            "height_ratio_end": round2((z1 / spec.height_mm.max(1.0)).min(1.0)),
             "front_width_mm": w_mm,
             "side_width_mm": w_mm,
             "scale_x_ratio": scale,
             "scale_y_ratio": scale,
             "scale_ratio": scale,
-            "scale_source": "three_view_profile"
+            "scale_source": if spec.shape == ShapeKind::VaseTop || spec.shape == ShapeKind::LowBowl {
+                "auto_profile"
+            } else {
+                "default"
+            }
         }));
     }
 
@@ -1082,9 +1344,9 @@ fn build_vase_three_view_json(spec: &TaskSpec) -> String {
             "sheet_thickness_mm": spec.thickness_mm,
             "layer_count": spec.layer_count,
             "front_height_mm": spec.height_mm,
-            "front_max_width_mm": max_w,
+            "front_max_width_mm": round1(max_w),
             "side_height_mm": spec.height_mm,
-            "side_max_width_mm": max_w,
+            "side_max_width_mm": round1(max_w),
             "measured_height_mm": spec.height_mm,
             "warnings": [],
             "front_profile_samples": samples,
@@ -1092,7 +1354,7 @@ fn build_vase_three_view_json(spec: &TaskSpec) -> String {
             "layer_scales": layer_scales
         },
         "profile_error": null,
-        "use_profile_for_layers": true
+        "use_profile_for_layers": spec.shape == ShapeKind::VaseTop || spec.shape == ShapeKind::LowBowl
     })
     .to_string()
 }
@@ -1275,6 +1537,7 @@ fn repair_demo_photo(
     photo_path: &Option<String>,
     filename: &str,
     shape: ShapeKind,
+    offset_mm: f64,
 ) -> Result<(), String> {
     let target = match photo_path {
         Some(path) if safe_demo_photo(photos_dir, path).is_some() => PathBuf::from(path),
@@ -1287,13 +1550,14 @@ fn repair_demo_photo(
         fs::create_dir_all(parent)
             .map_err(|err| format!("无法创建演示照片目录：{err}"))?;
     }
-    write_synthetic_png(&target, shape, "")
+    write_synthetic_png(&target, shape, offset_mm, "")
 }
 
 fn repair_demo_side_photo(
     photos_dir: &Path,
     photo_path: &Option<String>,
     filename: &str,
+    shape: ShapeKind,
     view_tag: &str,
 ) -> Result<(), String> {
     let target = match photo_path {
@@ -1307,7 +1571,7 @@ fn repair_demo_side_photo(
         fs::create_dir_all(parent)
             .map_err(|err| format!("无法创建演示照片目录：{err}"))?;
     }
-    write_synthetic_vase_elevation_png(&target, view_tag)
+    write_synthetic_elevation_png(&target, shape, view_tag)
 }
 
 fn load_seeded(
@@ -1564,7 +1828,7 @@ fn safe_demo_photo(photos_dir: &Path, photo_path: &str) -> Option<PathBuf> {
     }
 }
 
-fn prepare_shape(kind: ShapeKind) -> PreparedShape {
+fn prepare_shape(kind: ShapeKind, offset_mm: f64) -> PreparedShape {
     let (base, px_per_mm) = match kind {
         ShapeKind::FlatPanel => (
             vec![[20.0, 32.0], [220.0, 32.0], [220.0, 142.0], [20.0, 142.0]],
@@ -1574,7 +1838,7 @@ fn prepare_shape(kind: ShapeKind) -> PreparedShape {
         ShapeKind::LowBowl => (ellipse_points(120.0, 90.0, 70.0, 48.0, 16), PX_PER_MM),
         ShapeKind::Irregular => (
             vec![
-                [36.0, 48.0],
+                [28.0, 48.0],
                 [150.0, 36.0],
                 [188.0, 78.0],
                 [176.0, 132.0],
@@ -1598,13 +1862,13 @@ fn prepare_shape(kind: ShapeKind) -> PreparedShape {
         ShapeKind::FlatPanel | ShapeKind::LargeDing => {
             let bb = bbox_of(&base);
             vec![
-                [bb.min_x - OFFSET_MM, bb.min_y - OFFSET_MM],
-                [bb.max_x + OFFSET_MM, bb.min_y - OFFSET_MM],
-                [bb.max_x + OFFSET_MM, bb.max_y + OFFSET_MM],
-                [bb.min_x - OFFSET_MM, bb.max_y + OFFSET_MM],
+                [bb.min_x - offset_mm, bb.min_y - offset_mm],
+                [bb.max_x + offset_mm, bb.min_y - offset_mm],
+                [bb.max_x + offset_mm, bb.max_y + offset_mm],
+                [bb.min_x - offset_mm, bb.max_y + offset_mm],
             ]
         }
-        _ => offset_outward(&base, OFFSET_MM),
+        _ => offset_outward(&base, offset_mm),
     };
     let bbox = bbox_of(&base);
     PreparedShape {
@@ -1628,9 +1892,11 @@ fn scale_poly_around_centroid(pts: &[[f64; 2]], scale: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
-fn contour_json(_spec: &TaskSpec, shape: &PreparedShape) -> String {
+fn contour_json(spec: &TaskSpec, shape: &PreparedShape) -> String {
     let image_w_mm = round1(IMG_W as f64 / shape.px_per_mm);
     let image_h_mm = round1(IMG_H as f64 / shape.px_per_mm);
+    let is_manual = spec.shape == ShapeKind::Irregular;
+    let threshold = if is_manual { 142 } else { 128 };
     json!({
         "unit": "mm",
         "image_width_px": IMG_W,
@@ -1640,13 +1906,13 @@ fn contour_json(_spec: &TaskSpec, shape: &PreparedShape) -> String {
         "px_per_mm": shape.px_per_mm,
         "base_px_per_mm": shape.px_per_mm,
         "height_compensation": null,
-        "threshold": 128,
+        "threshold": threshold,
         "foreground_mode": "auto",
         "resolved_foreground_mode": "dark",
         "candidate_contour_count": 1,
-        "offset_mm": OFFSET_MM,
+        "offset_mm": spec.offset_mm,
         "tolerance_mm": 0.5,
-        "is_manual_edited": false,
+        "is_manual_edited": is_manual,
         "demo_notice": "合成轮廓，不是真实文物外形。",
         "base_contour": fitted_contour(&shape.base),
         "offset_contour": fitted_contour(&shape.offset)
@@ -1678,14 +1944,16 @@ fn fitted_contour(pts: &[[f64; 2]]) -> Value {
 }
 
 fn layer_scale_for(spec: &TaskSpec, layer_idx: usize) -> (f64, &'static str) {
-    if spec.shape == ShapeKind::VaseTop {
-        let s = VASE_LAYER_SCALES
-            .get(layer_idx)
-            .copied()
-            .unwrap_or(0.64);
-        (s, "auto_profile")
-    } else {
-        (1.0, "default")
+    match spec.shape {
+        ShapeKind::VaseTop => {
+            let s = VASE_LAYER_SCALES.get(layer_idx).copied().unwrap_or(0.64);
+            (s, "auto_profile")
+        }
+        ShapeKind::LowBowl => {
+            let s = if layer_idx == 0 { 0.82 } else { 1.0 };
+            (s, "auto_profile")
+        }
+        _ => (1.0, "default"),
     }
 }
 
@@ -1697,11 +1965,26 @@ fn layer_design_json(spec: &TaskSpec, shape: &PreparedShape, material_id: i64) -
             shape.offset.clone()
         } else {
             let scaled_base = scale_poly_around_centroid(&shape.base, scale);
-            offset_outward(&scaled_base, OFFSET_MM)
+            offset_outward(&scaled_base, spec.offset_mm)
         };
         let z0 = spec.thickness_mm * i as f64;
         let z1 = spec.thickness_mm * (i + 1) as f64;
         let bbox = bbox_of(&scaled);
+        let support_blocks = if spec.shape == ShapeKind::Irregular && i == 1 {
+            json!([{
+                "id": "sb-orn-1",
+                "label": "右侧凸耳承托块",
+                "shape": "rect",
+                "assembly_order": 1,
+                "center_x_mm": 172.0,
+                "center_y_mm": 96.0,
+                "width_mm": 28.0,
+                "height_mm": 36.0,
+                "notes": "人工补全漏边后配套添加的悬空部位承托块"
+            }])
+        } else {
+            json!([])
+        };
         layers.push(json!({
             "layer_index": i + 1,
             "layer_code": format!("L{}", i + 1),
@@ -1712,14 +1995,14 @@ fn layer_design_json(spec: &TaskSpec, shape: &PreparedShape, material_id: i64) -
             "scale_x_ratio": scale,
             "scale_y_ratio": scale,
             "scale_source": source,
-            "offset_mm": OFFSET_MM,
+            "offset_mm": spec.offset_mm,
             "bbox_mm": bbox.json(),
             "area_mm2": round1(polygon_area(&scaled)),
             "perimeter_mm": round1(polygon_perimeter(&scaled)),
             "raw_vertex_count": scaled.len(),
             "polyline_mm": scaled,
             "bezier_segments_mm": bezier_of(&scaled),
-            "support_blocks": []
+            "support_blocks": support_blocks
         }));
     }
     json!({
@@ -1736,7 +2019,7 @@ fn layer_design_json(spec: &TaskSpec, shape: &PreparedShape, material_id: i64) -
             "layer_count": spec.layer_count,
             "total_liner_height_mm": round1(spec.thickness_mm * spec.layer_count as f64),
             "height_excess_mm": round1(spec.thickness_mm * spec.layer_count as f64 - spec.height_mm),
-            "default_offset_mm": OFFSET_MM,
+            "default_offset_mm": spec.offset_mm,
             "tolerance_mm": 0.5,
             "layers": layers
         }
@@ -1825,7 +2108,7 @@ fn single_task_nesting_json(spec: &TaskSpec, shape: &PreparedShape, equipment_id
             "placed_height_mm": round1(pb.height()),
             "rotation_deg": 0,
             "thickness_mm": spec.thickness_mm,
-            "offset_mm": OFFSET_MM,
+            "offset_mm": spec.offset_mm,
             "scale_ratio": scale,
             "z_start_mm": round1(spec.thickness_mm * i as f64),
             "z_end_mm": round1(spec.thickness_mm * (i + 1) as f64),
@@ -2787,7 +3070,12 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn write_synthetic_png(path: &Path, kind: ShapeKind, _caption: &str) -> Result<(), String> {
+fn write_synthetic_png(
+    path: &Path,
+    kind: ShapeKind,
+    offset_mm: f64,
+    _caption: &str,
+) -> Result<(), String> {
     let w = IMG_W as usize;
     let h = IMG_H as usize;
     let mut px = vec![0u8; w * h * 3];
@@ -2803,7 +3091,7 @@ fn write_synthetic_png(path: &Path, kind: ShapeKind, _caption: &str) -> Result<(
         [255, 196, 160],
         1,
     );
-    let shape = prepare_shape(kind);
+    let shape = prepare_shape(kind, offset_mm);
     let color = match kind {
         ShapeKind::FlatPanel => [70, 112, 168],
         ShapeKind::VaseTop => [68, 128, 164],
@@ -2836,7 +3124,11 @@ fn write_synthetic_png(path: &Path, kind: ShapeKind, _caption: &str) -> Result<(
     fs::write(path, png).map_err(|err| format!("写入合成照片失败 {}: {err}", path.display()))
 }
 
-fn write_synthetic_vase_elevation_png(path: &Path, view_tag: &str) -> Result<(), String> {
+fn write_synthetic_elevation_png(
+    path: &Path,
+    kind: ShapeKind,
+    view_tag: &str,
+) -> Result<(), String> {
     let w = IMG_W as usize;
     let h = IMG_H as usize;
     let mut px = vec![0u8; w * h * 3];
@@ -2846,19 +3138,27 @@ fn write_synthetic_vase_elevation_png(path: &Path, view_tag: &str) -> Result<(),
     draw_text(&mut px, w, 16, 22, "NOT A REAL RELIC", [255, 196, 160], 1);
     draw_text(&mut px, w, 340, 12, view_tag, [186, 230, 253], 2);
 
-    let pts = build_vase_elevation_pts();
+    let px_per_mm = if kind == ShapeKind::LargeDing { 0.8 } else { PX_PER_MM };
+    let color = match kind {
+        ShapeKind::FlatPanel => [70, 112, 168],
+        ShapeKind::VaseTop => [72, 130, 168],
+        ShapeKind::LowBowl => [92, 156, 138],
+        ShapeKind::Irregular => [176, 92, 64],
+        ShapeKind::LargeDing => [118, 134, 96],
+    };
+    let pts = build_elevation_pts(kind);
     let pix: Vec<[i32; 2]> = pts
         .iter()
-        .map(|p| [(p[0] * PX_PER_MM).round() as i32, (p[1] * PX_PER_MM).round() as i32])
+        .map(|p| [(p[0] * px_per_mm).round() as i32, (p[1] * px_per_mm).round() as i32])
         .collect();
-    fill_polygon(&mut px, w, h as i32, &pix, [72, 130, 168]);
+    fill_polygon(&mut px, w, h as i32, &pix, color);
     stroke_polygon(&mut px, w, &pix, [28, 32, 38]);
 
     // Vertical 100 mm calibration ruler on left
     let x_bar = 40;
-    let y0 = 110;
     let y1 = 310;
-    fill_rect(&mut px, w, x_bar - 1, y0, 3, y1 - y0, [28, 32, 38]);
+    let y0 = (310.0 - 100.0 * px_per_mm).round().max(48.0) as i32;
+    fill_rect(&mut px, w, x_bar - 1, y0, 3, (y1 - y0).max(20), [28, 32, 38]);
     fill_rect(&mut px, w, x_bar - 8, y0, 16, 2, [28, 32, 38]);
     fill_rect(&mut px, w, x_bar - 8, y1 - 2, 16, 2, [28, 32, 38]);
     draw_text(&mut px, w, 12, 320, "100 MM", [28, 32, 38], 2);
@@ -3229,20 +3529,90 @@ mod tests {
         assert!(ding_nest["result"]["sheet_count"].as_i64().unwrap() >= 2);
         assert!(ding_nest["result"]["split_required"].as_bool().unwrap());
 
-        // Verify trial_pending bowl has trial record
-        let bowl = demo.iter().find(|t| t.task_code.ends_with("BOWL")).unwrap();
-        let bowl_detail = db.get_task_detail(bowl.id).unwrap();
-        assert!(!bowl_detail.trial_fittings.is_empty());
-
-        // Verify complete box_design_json on all 5 demo tasks
+        // Verify ALL 5 demo cases have complete 3-view photos, calibration, contour, layers, nesting, box & trial records
+        let mut failure_fix_count = 0usize;
         for task in &demo {
             let detail = db.get_task_detail(task.id).unwrap();
+            assert!(
+                detail.project.photo_path.is_some()
+                    && detail.project.front_photo_path.is_some()
+                    && detail.project.side_photo_path.is_some(),
+                "expected 3-view photos on {}",
+                task.task_code
+            );
+            assert!(
+                detail.project.px_per_mm.unwrap_or(0.0) > 0.0,
+                "expected calibration on {}",
+                task.task_code
+            );
+            assert!(
+                detail.project.contour_result_json.is_some(),
+                "expected contour on {}",
+                task.task_code
+            );
+            assert!(
+                detail.project.layer_design_json.is_some(),
+                "expected layers on {}",
+                task.task_code
+            );
+            assert!(
+                detail.project.nesting_design_json.is_some(),
+                "expected nesting on {}",
+                task.task_code
+            );
+            assert!(
+                !detail.trial_fittings.is_empty(),
+                "expected trial fitting records on {}",
+                task.task_code
+            );
             let box_val: Value =
                 serde_json::from_str(detail.task.box_design_json.as_deref().unwrap()).unwrap();
             assert!(box_val["outer_mm"]["length_mm"].as_f64().unwrap() > 0.0);
             assert!(box_val["inner_mm"]["length_mm"].as_f64().unwrap() > 0.0);
             assert!(box_val["lid_split_mm"]["lid_outer_height_mm"].as_f64().unwrap() > 0.0);
+
+            if detail.audit_logs.iter().any(|l| {
+                l.details_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| v.get("failure_fix").and_then(|f| f.as_bool()))
+                    == Some(true)
+            }) {
+                failure_fix_count += 1;
+            }
         }
+        assert!(
+            failure_fix_count >= 2,
+            "expected at least 2 demo cases with structured failure->fix records, got {failure_fix_count}"
+        );
+
+        // Verify BOWL failure->fix record: 5.0 mm -> 3.0 mm
+        let bowl = demo.iter().find(|t| t.task_code.ends_with("BOWL")).unwrap();
+        let bowl_detail = db.get_task_detail(bowl.id).unwrap();
+        assert_eq!(bowl_detail.trial_fittings.len(), 2);
+        assert!((bowl_detail.project.offset_mm - 3.0).abs() < 1e-6);
+        let gap_fix_log = bowl_detail
+            .audit_logs
+            .iter()
+            .find(|l| l.action == "trial_gap_applied")
+            .expect("expected trial_gap_applied log on BOWL");
+        let gap_fix_json: Value =
+            serde_json::from_str(gap_fix_log.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(gap_fix_json["previous_offset_mm"].as_f64(), Some(5.0));
+        assert_eq!(gap_fix_json["new_offset_mm"].as_f64(), Some(3.0));
+
+        // Verify ORNAMENT failure->fix record: contour missed edge 142.0 mm -> 160.0 mm
+        let orn = demo.iter().find(|t| t.task_code.ends_with("ORNAMENT")).unwrap();
+        let orn_detail = db.get_task_detail(orn.id).unwrap();
+        let contour_fix_log = orn_detail
+            .audit_logs
+            .iter()
+            .find(|l| l.action == "contour_manual_fixed")
+            .expect("expected contour_manual_fixed log on ORNAMENT");
+        let contour_fix_json: Value =
+            serde_json::from_str(contour_fix_log.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(contour_fix_json["before_bbox_width_mm"].as_f64(), Some(142.0));
+        assert_eq!(contour_fix_json["after_bbox_width_mm"].as_f64(), Some(160.0));
 
         // Verify cost report spans BOTH current month and previous month
         let months = db.list_cost_report_months().unwrap();
@@ -3278,7 +3648,7 @@ mod tests {
         assert_eq!(cleared.deleted_batches, 2);
         assert_eq!(cleared.deleted_remnants, 2);
         assert_eq!(cleared.deleted_loading_plans, 2);
-        assert!(cleared.deleted_photos >= 7);
+        assert!(cleared.deleted_photos >= 15);
         assert_eq!(fs::read(photos.join("workshop-real.png")).unwrap(), b"real-photo");
 
         let kept = db.get_task_detail(real_task.task.id).unwrap();

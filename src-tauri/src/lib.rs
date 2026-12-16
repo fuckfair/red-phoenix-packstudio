@@ -3955,12 +3955,15 @@ struct WorkspaceSessionState {
     selected_task_id: Option<i64>,
     active_capture_project_id: Option<i64>,
     task_draft_json: Option<String>,
+    #[serde(default)]
+    wizard_draft_json: Option<String>,
 }
 
 const SETTING_SESSION_ACTIVE_TAB: &str = "session.active_tab";
 const SETTING_SESSION_SELECTED_TASK_ID: &str = "session.selected_task_id";
 const SETTING_SESSION_ACTIVE_PROJECT_ID: &str = "session.active_capture_project_id";
 const SETTING_SESSION_TASK_DRAFT_JSON: &str = "session.task_draft_json";
+const SETTING_SESSION_WIZARD_DRAFT_JSON: &str = "session.wizard_draft_json";
 
 #[tauri::command]
 fn get_app_info(
@@ -4151,7 +4154,8 @@ fn get_workspace_session(
         .filter(|s| {
             matches!(
                 s.as_str(),
-                "tasks"
+                "wizard"
+                    | "tasks"
                     | "capture"
                     | "batch_nesting"
                     | "crate_loading"
@@ -4162,7 +4166,7 @@ fn get_workspace_session(
                     | "settings"
             )
         })
-        .unwrap_or_else(|| "tasks".to_string());
+        .unwrap_or_else(|| "wizard".to_string());
     let selected_task_id = database
         .get_setting(SETTING_SESSION_SELECTED_TASK_ID)?
         .and_then(|s| s.parse::<i64>().ok());
@@ -4172,12 +4176,16 @@ fn get_workspace_session(
     let task_draft_json = database
         .get_setting(SETTING_SESSION_TASK_DRAFT_JSON)?
         .filter(|s| !s.trim().is_empty());
+    let wizard_draft_json = database
+        .get_setting(SETTING_SESSION_WIZARD_DRAFT_JSON)?
+        .filter(|s| !s.trim().is_empty());
 
     Ok(WorkspaceSessionState {
         active_tab,
         selected_task_id,
         active_capture_project_id,
         task_draft_json,
+        wizard_draft_json,
     })
 }
 
@@ -4187,7 +4195,8 @@ fn save_workspace_session(
     database: tauri::State<'_, DatabaseState>,
 ) -> Result<(), String> {
     let tab = match state.active_tab.as_str() {
-        "tasks"
+        "wizard"
+        | "tasks"
         | "capture"
         | "batch_nesting"
         | "crate_loading"
@@ -4196,7 +4205,7 @@ fn save_workspace_session(
         | "equipment"
         | "guide"
         | "settings" => state.active_tab.as_str(),
-        _ => "tasks",
+        _ => "wizard",
     };
     database.set_setting(SETTING_SESSION_ACTIVE_TAB, tab)?;
     match state.selected_task_id {
@@ -4213,6 +4222,12 @@ fn save_workspace_session(
         }
         _ => database.delete_setting(SETTING_SESSION_TASK_DRAFT_JSON)?,
     }
+    match state.wizard_draft_json {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            database.set_setting(SETTING_SESSION_WIZARD_DRAFT_JSON, raw)?
+        }
+        _ => database.delete_setting(SETTING_SESSION_WIZARD_DRAFT_JSON)?,
+    }
     Ok(())
 }
 
@@ -4226,6 +4241,19 @@ fn save_task_draft(
             database.set_setting(SETTING_SESSION_TASK_DRAFT_JSON, raw)
         }
         _ => database.delete_setting(SETTING_SESSION_TASK_DRAFT_JSON),
+    }
+}
+
+#[tauri::command]
+fn save_wizard_draft(
+    draft_json: Option<String>,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<(), String> {
+    match draft_json {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            database.set_setting(SETTING_SESSION_WIZARD_DRAFT_JSON, raw)
+        }
+        _ => database.delete_setting(SETTING_SESSION_WIZARD_DRAFT_JSON),
     }
 }
 
@@ -4389,6 +4417,7 @@ pub fn run() {
             get_workspace_session,
             save_workspace_session,
             save_task_draft,
+            save_wizard_draft,
             get_backup_config,
             save_backup_config,
             pick_backup_directory,

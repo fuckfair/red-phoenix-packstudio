@@ -2284,6 +2284,7 @@ export interface AppRuntimeInfo {
 
 export interface WorkspaceSessionState {
   active_tab:
+    | "wizard"
     | "tasks"
     | "capture"
     | "batch_nesting"
@@ -2296,6 +2297,7 @@ export interface WorkspaceSessionState {
   selected_task_id: number | null;
   active_capture_project_id: number | null;
   task_draft_json: string | null;
+  wizard_draft_json?: string | null;
 }
 
 export interface BackupDataCounts {
@@ -2378,6 +2380,10 @@ export async function saveWorkspaceSession(state: WorkspaceSessionState): Promis
 
 export async function saveTaskDraft(draftJson: string | null): Promise<void> {
   return invoke<void>("save_task_draft", { draftJson });
+}
+
+export async function saveWizardDraft(draftJson: string | null): Promise<void> {
+  return invoke<void>("save_wizard_draft", { draftJson });
 }
 
 export async function fetchBackupConfig(): Promise<BackupConfig> {

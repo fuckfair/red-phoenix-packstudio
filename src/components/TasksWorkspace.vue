@@ -63,6 +63,7 @@ import {
 const props = defineProps<{
   selectedTaskId?: number | null;
   initialDraftJson?: string | null;
+  initialSubTab?: "info" | "box" | "trials" | "audit" | null;
 }>();
 
 const emit = defineEmits<{
@@ -72,6 +73,7 @@ const emit = defineEmits<{
   (e: "open-batch-record", batchId: number): void;
   (e: "select-task", taskId: number | null): void;
   (e: "draft-changed", draftJson: string | null): void;
+  (e: "open-wizard"): void;
 }>();
 
 const STATUS_LABELS: Record<TaskStatus, string> = {
@@ -107,7 +109,9 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   created: "创建任务",
   status_changed: "状态变更",
   trial_recorded: "登记试装",
-  trial_gap_applied: "应用间隙修正",
+  trial_gap_applied: "试装间隙修正",
+  contour_manual_fixed: "轮廓识别漏边人工修正",
+  calibration_fallback_fixed: "自动标定失败改人工修正",
   finalized: "设计定稿锁定",
   finalized_forced_unfinalized_material: "未定版材料强制通过定稿",
   version_created: "新建设计版本",
@@ -119,6 +123,58 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   rules_yellow_acknowledged: "黄色项确认后定稿",
   rules_yellow_acknowledged_export: "黄色项确认后导出",
 };
+
+interface ParsedFailureFix {
+  stage: string;
+  beforeLabel: string;
+  beforeValue: string;
+  afterLabel: string;
+  afterValue: string;
+  deltaLabel: string;
+  deltaValue: string;
+  fixSummary: string;
+}
+
+function parseFailureFixDetails(detailsJson: string | null): ParsedFailureFix | null {
+  if (!detailsJson) return null;
+  try {
+    const obj = JSON.parse(detailsJson) as Record<string, unknown>;
+    if (obj.failure_fix === true) {
+      return {
+        stage: String(obj.failure_stage ?? "异常修正"),
+        beforeLabel: String(obj.before_label ?? "修正前"),
+        beforeValue: String(obj.before_value ?? "—"),
+        afterLabel: String(obj.after_label ?? "修正后"),
+        afterValue: String(obj.after_value ?? "—"),
+        deltaLabel: String(obj.delta_label ?? "变化"),
+        deltaValue: String(obj.delta_value ?? "—"),
+        fixSummary: String(obj.fix_summary ?? ""),
+      };
+    }
+    if (
+      typeof obj.previous_offset_mm === "number" &&
+      typeof obj.new_offset_mm === "number"
+    ) {
+      const delta =
+        typeof obj.gap_adjustment_mm === "number"
+          ? `${obj.gap_adjustment_mm >= 0 ? "+" : ""}${obj.gap_adjustment_mm.toFixed(1)} mm`
+          : `${(obj.new_offset_mm - obj.previous_offset_mm).toFixed(1)} mm`;
+      return {
+        stage: "试装间隙修正",
+        beforeLabel: "修正前间隙",
+        beforeValue: `${obj.previous_offset_mm.toFixed(1)} mm`,
+        afterLabel: "修正后间隙",
+        afterValue: `${obj.new_offset_mm.toFixed(1)} mm`,
+        deltaLabel: "修正差值",
+        deltaValue: delta,
+        fixSummary: "已应用试装间隙修正并更新设计参数",
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 const ORIENTATION_LABELS: Record<LabelOrientation, string> = {
   this_way_up: "此面朝上（向上）",
@@ -315,6 +371,32 @@ const taskStats = computed(() => {
 
 const selectedTask = computed<PackagingTask | null>(() => selectedDetail.value?.task ?? null);
 const isSelectedLocked = computed<boolean>(() => Boolean(selectedTask.value?.is_locked));
+
+const selectedFailureFixEntries = computed<
+  Array<{ id: number; action: string; createdAt: string; reason: string; fix: ParsedFailureFix }>
+>(() => {
+  if (!selectedDetail.value) return [];
+  const out: Array<{
+    id: number;
+    action: string;
+    createdAt: string;
+    reason: string;
+    fix: ParsedFailureFix;
+  }> = [];
+  for (const log of selectedDetail.value.audit_logs) {
+    const fix = parseFailureFixDetails(log.details_json);
+    if (fix) {
+      out.push({
+        id: log.id,
+        action: AUDIT_ACTION_LABELS[log.action] || log.action,
+        createdAt: log.created_at,
+        reason: log.reason,
+        fix,
+      });
+    }
+  }
+  return out;
+});
 
 const boundMaterialForFinalize = computed<MaterialProfile | null>(() => {
   if (!selectedDetail.value) return null;
@@ -1654,6 +1736,16 @@ watch(
 );
 
 watch(
+  () => props.initialSubTab,
+  (nextSub) => {
+    if (nextSub) {
+      detailSubTab.value = nextSub;
+    }
+  },
+  { immediate: true }
+);
+
+watch(
   [
     formArtifactName,
     formTaskCode,
@@ -1768,6 +1860,13 @@ onBeforeUnmount(() => {
           >
             导入 .rppack
           </ActionButton>
+          <button
+            type="button"
+            class="btn-secondary"
+            @click="emit('open-wizard')"
+          >
+            向导建任务
+          </button>
           <button type="button" class="btn-primary" @click="startCreateNew">
             + 新建任务
           </button>
@@ -2872,6 +2971,41 @@ onBeforeUnmount(() => {
 
         <!-- SUB-TAB 3: Trial Fitting Records -->
         <div v-else-if="selectedDetail && detailSubTab === 'trials'" class="trials-section">
+          <div
+            v-if="selectedFailureFixEntries.length > 0"
+            class="failure-fix-summary"
+            data-testid="trials-failure-fix-summary"
+          >
+            <div class="failure-fix-title">
+              本任务含「失败 → 修正」前后数值记录（{{ selectedFailureFixEntries.length }} 条）
+            </div>
+            <div
+              v-for="item in selectedFailureFixEntries"
+              :key="`tfix-${item.id}`"
+              class="failure-fix-card"
+            >
+              <div class="ff-head">
+                <span class="ff-stage">{{ item.fix.stage }}</span>
+                <span class="ff-action">{{ item.action }}</span>
+              </div>
+              <div class="ff-compare-grid">
+                <div class="ff-col ff-before">
+                  <span class="ff-col-label">{{ item.fix.beforeLabel }}</span>
+                  <strong>{{ item.fix.beforeValue }}</strong>
+                </div>
+                <div class="ff-arrow" aria-hidden="true">→</div>
+                <div class="ff-col ff-after">
+                  <span class="ff-col-label">{{ item.fix.afterLabel }}</span>
+                  <strong>{{ item.fix.afterValue }}</strong>
+                </div>
+                <div class="ff-col ff-delta">
+                  <span class="ff-col-label">{{ item.fix.deltaLabel }}</span>
+                  <strong>{{ item.fix.deltaValue }}</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div v-if="!isSelectedLocked" class="trial-form-card">
             <div class="card-section-title">登记试装记录</div>
             <div class="form-row-2">
@@ -3061,6 +3195,43 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div
+            v-if="selectedFailureFixEntries.length > 0"
+            class="failure-fix-summary"
+            data-testid="task-failure-fix-summary"
+          >
+            <div class="failure-fix-title">
+              「失败 → 修正」前后数值对照（共 {{ selectedFailureFixEntries.length }} 条）
+            </div>
+            <div
+              v-for="item in selectedFailureFixEntries"
+              :key="`fix-${item.id}`"
+              class="failure-fix-card"
+              data-testid="failure-fix-card"
+            >
+              <div class="ff-head">
+                <span class="ff-stage">{{ item.fix.stage }}</span>
+                <span class="ff-action">{{ item.action }}</span>
+              </div>
+              <div class="ff-compare-grid">
+                <div class="ff-col ff-before">
+                  <span class="ff-col-label">{{ item.fix.beforeLabel }}</span>
+                  <strong>{{ item.fix.beforeValue }}</strong>
+                </div>
+                <div class="ff-arrow" aria-hidden="true">→</div>
+                <div class="ff-col ff-after">
+                  <span class="ff-col-label">{{ item.fix.afterLabel }}</span>
+                  <strong>{{ item.fix.afterValue }}</strong>
+                </div>
+                <div class="ff-col ff-delta">
+                  <span class="ff-col-label">{{ item.fix.deltaLabel }}</span>
+                  <strong>{{ item.fix.deltaValue }}</strong>
+                </div>
+              </div>
+              <div v-if="item.fix.fixSummary" class="ff-note">{{ item.fix.fixSummary }}</div>
+            </div>
+          </div>
+
           <div class="card-section-title" style="margin-top: 12px;">操作与留痕日志</div>
           <div v-if="selectedDetail.audit_logs.length === 0" class="empty-inline">
             暂无留痕日志。
@@ -3071,7 +3242,11 @@ onBeforeUnmount(() => {
               :key="log.id"
               :class="[
                 'audit-item',
-                { 'audit-item-warn': log.action === 'finalized_forced_unfinalized_material' },
+                {
+                  'audit-item-warn':
+                    log.action === 'finalized_forced_unfinalized_material' ||
+                    Boolean(parseFailureFixDetails(log.details_json)),
+                },
               ]"
             >
               <div class="audit-head">
@@ -3079,6 +3254,10 @@ onBeforeUnmount(() => {
                 <span class="audit-time">{{ log.created_at }}</span>
               </div>
               <div v-if="log.reason" class="audit-reason">{{ log.reason }}</div>
+              <div v-if="parseFailureFixDetails(log.details_json)" class="audit-diff-pill">
+                修正前：{{ parseFailureFixDetails(log.details_json)!.beforeValue }} →
+                修正后：{{ parseFailureFixDetails(log.details_json)!.afterValue }}
+              </div>
               <div class="audit-meta">
                 <span>操作人：{{ log.actor || "—" }}</span>
                 <span v-if="log.material_name">
@@ -4926,5 +5105,106 @@ button:disabled {
 
 .btn-danger-link {
   color: #b91c1c;
+}
+
+.failure-fix-summary {
+  margin-bottom: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.failure-fix-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #92400e;
+}
+
+.failure-fix-card {
+  padding: 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #fde68a;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.ff-stage {
+  font-weight: 700;
+  color: #b45309;
+}
+
+.ff-action {
+  color: var(--text-secondary);
+}
+
+.ff-compare-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) minmax(0, 0.9fr);
+  gap: 6px;
+  align-items: center;
+}
+
+.ff-col {
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ff-before {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.ff-after {
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.ff-delta {
+  background: #eff6ff;
+  color: #1e40af;
+}
+
+.ff-col-label {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.ff-arrow {
+  font-weight: 700;
+  color: #92400e;
+}
+
+.ff-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.audit-diff-pill {
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  font-size: 12px;
+  font-weight: 600;
+  color: #9a3412;
 }
 </style>

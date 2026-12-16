@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
 import CrateLoading3DView, { type UnitPaletteColor } from "./CrateLoading3DView.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
@@ -36,6 +36,10 @@ import {
   type SolvedCratePlan,
   type TaskStatus,
 } from "../lib/tauri";
+
+const props = defineProps<{
+  initialPlanId?: number | null;
+}>();
 
 const emit = defineEmits<{
   (e: "db-updated"): void;
@@ -493,6 +497,13 @@ async function loadAllData(): Promise<void> {
     } else if (cratesList.length === 0) {
       startCreateCrate();
     }
+    if (
+      props.initialPlanId !== null &&
+      props.initialPlanId !== undefined &&
+      plansList.some((p) => p.id === props.initialPlanId)
+    ) {
+      await handleRecallPlan(props.initialPlanId);
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -805,6 +816,15 @@ function unitBadgesText(u: PlacedCrateUnit): string {
   else if (u.fragility_level === "normal") tags.push("易碎");
   return tags.join("·");
 }
+
+watch(
+  () => props.initialPlanId,
+  (nextId) => {
+    if (nextId !== null && nextId !== undefined && savedPlans.value.some((p) => p.id === nextId)) {
+      void handleRecallPlan(nextId);
+    }
+  }
+);
 
 onMounted(() => {
   void loadAllData();
