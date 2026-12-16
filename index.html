@@ -3,10 +3,68 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PackStudio</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>PackStudio · 文物随型包装</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #faf6f0;
+        color: #1c1917;
+      }
+      .boot-splash {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: #faf6f0;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+          "Microsoft YaHei", sans-serif;
+      }
+      .boot-splash-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: #1c1917;
+      }
+      .boot-splash-sep {
+        width: 1px;
+        height: 18px;
+        background: #5a6a72;
+        opacity: 0.4;
+      }
+      .boot-splash-cn {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        color: #c8402a;
+      }
+      .boot-splash-hint {
+        font-size: 12px;
+        color: #5a6a72;
+      }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div class="boot-splash" aria-label="PackStudio 正在启动">
+        <div class="boot-splash-title">
+          <span>PackStudio</span>
+          <span class="boot-splash-sep" aria-hidden="true"></span>
+          <span class="boot-splash-cn">文物随型包装</span>
+        </div>
+        <div class="boot-splash-hint">正在初始化工作区 · 统一尺寸单位 mm…</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

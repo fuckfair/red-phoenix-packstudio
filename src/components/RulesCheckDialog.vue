@@ -121,19 +121,20 @@ defineExpose({ confirm });
 .rules-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(20, 22, 26, 0.45);
+  background: var(--overlay-backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 70;
-  padding: 24px;
+  padding: var(--space-6);
 }
 .rules-dialog {
   width: min(560px, 100%);
   background: var(--bg-surface);
-  border-radius: 12px;
-  padding: 18px 18px 14px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-5) var(--space-5) var(--space-4);
+  box-shadow: var(--shadow-lg);
 }
 .rules-summary,
 .rules-note {
@@ -159,11 +160,13 @@ defineExpose({ confirm });
 }
 .is-red {
   background: var(--err-soft);
-  color: var(--err);
+  border: 1px solid var(--err-border);
+  color: var(--err-strong);
 }
 .is-yellow {
-  background: #fff6e0;
-  color: #8a5a00;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
 }
 .rules-ack,
 .rules-reason {
@@ -193,19 +196,25 @@ defineExpose({ confirm });
 }
 .btn-secondary,
 .btn-primary {
-  border-radius: 8px;
-  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  min-height: var(--control-height-sm);
+  padding: 8px 14px;
   font: inherit;
+  font-weight: 500;
   cursor: pointer;
 }
 .btn-secondary {
   background: var(--bg-subtle);
+  color: var(--text-primary);
   border: 1px solid var(--border);
 }
 .btn-primary {
   background: var(--accent);
-  color: white;
+  color: var(--text-on-accent);
   border: none;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
 }
 .btn-primary:disabled {
   opacity: 0.6;

@@ -1,0 +1,226 @@
+/* ============================================================================
+ * PackStudio Brand Design Tokens
+ * Palette:
+ *   Light : Xuan Paper #FAF6F0 | Cinnabar Red #C8402A | Warm Charcoal #1C1917
+ *   Dark  : Warm Charcoal #1C1917 | Bright Vermilion #E4572E (tokens reserved)
+ *   Aux   : Muted Blue-Gray secondary text & harmonized semantic tones
+ * ============================================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* --- Brand Surfaces (Light) --- */
+  --bg-app: #faf6f0;
+  --bg-surface: #fffdf9;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f2ece3;
+  --bg-hover: #eae2d6;
+  --bg-input: #fffdf9;
+  --bg-code: #f0e9de;
+
+  /* --- Topbar (Warm Charcoal) --- */
+  --bg-topbar: #1c1917;
+  --bg-topbar-elevated: #2a2522;
+  --bg-topbar-hover: #36302c;
+  --border-topbar: #342e2a;
+  --text-topbar: #faf6f0;
+  --text-topbar-muted: #b8aea3;
+
+  /* --- Borders --- */
+  --border: #e2d9cc;
+  --border-strong: #cdc2b2;
+  --border-subtle: #ede6db;
+
+  /* --- Text Hierarchy --- */
+  --text-primary: #1c1917;
+  --text-secondary: #5a6a72;
+  --text-muted: #7a8a92;
+  --text-on-accent: #fffdf9;
+  --text-on-dark: #faf6f0;
+
+  /* --- Brand Accent (Cinnabar Red) --- */
+  --accent: #c8402a;
+  --accent-hover: #b03420;
+  --accent-active: #962b1a;
+  --accent-bright: #e4572e;
+  --accent-soft: #f9e8e4;
+  --accent-soft-hover: #f4d8d1;
+  --accent-border: #e4b2a7;
+
+  /* --- Semantic: Secondary Info (Muted Blue-Gray) --- */
+  --info: #466370;
+  --info-strong: #324a55;
+  --info-soft: #ebf1f3;
+  --info-soft-hover: #dfe9ec;
+  --info-border: #c1d1d8;
+
+  /* --- Semantic: Success (Calm Bamboo Green) --- */
+  --ok: #2d6e4e;
+  --ok-strong: #21543b;
+  --ok-soft: #e7f2ec;
+  --ok-border: #b4d5c2;
+
+  /* --- Semantic: Warning (Warm Ochre) --- */
+  --warn: #9c6118;
+  --warn-strong: #7a490f;
+  --warn-soft: #fbf1df;
+  --warn-border: #e3c595;
+
+  /* --- Semantic: Danger / Error (Deep Crimson) --- */
+  --err: #b42c20;
+  --err-strong: #8e2117;
+  --err-soft: #fbeae7;
+  --err-border: #e6b2ab;
+
+  /* --- Semantic: Support / Auxiliary Violet (Muted Ink Violet) --- */
+  --purple: #6c4d7a;
+  --purple-strong: #533960;
+  --purple-soft: #f2ecf5;
+  --purple-border: #d0bfd8;
+
+  /* --- Dark Canvas & Viewer Surfaces (2D/3D Workstages) --- */
+  --canvas-bg: #1e1b18;
+  --canvas-surface: #282420;
+  --canvas-elevated: #332e29;
+  --canvas-border: #433c36;
+  --canvas-text: #f5efe6;
+  --canvas-text-muted: #b5aba0;
+  --canvas-accent: #e4572e;
+
+  /* --- Overlays & Focus --- */
+  --overlay-backdrop: rgba(28, 25, 23, 0.52);
+  --overlay-surface: rgba(28, 25, 23, 0.86);
+  --overlay-light: rgba(250, 246, 240, 0.92);
+  --focus-ring: rgba(200, 64, 42, 0.22);
+
+  /* --- Typography Scale (3 clear tiers: Title / Body >=14px / Aux) --- */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+  --text-2xl: 26px;
+  --text-kpi: 28px;
+  --text-kpi-lg: 34px;
+
+  --leading-tight: 1.25;
+  --leading-normal: 1.55;
+  --leading-relaxed: 1.65;
+
+  /* --- Spacing Scale --- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* --- Semantic Layout Spacing --- */
+  --space-card-pad: 20px;
+  --space-section-gap: 18px;
+  --space-text-to-actions: 16px;
+  --space-btn-gap: 10px;
+
+  /* --- Radius Scale --- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 999px;
+
+  /* --- Elevation / Shadow Scale --- */
+  --shadow-xs: 0 1px 2px rgba(28, 25, 23, 0.05);
+  --shadow-sm: 0 2px 6px rgba(28, 25, 23, 0.07);
+  --shadow-md: 0 6px 18px rgba(28, 25, 23, 0.11);
+  --shadow-lg: 0 16px 40px rgba(28, 25, 23, 0.20);
+  --shadow-focus: 0 0 0 3px var(--focus-ring);
+
+  /* --- Workshop-Friendly Control Sizes --- */
+  --control-height-sm: 34px;
+  --control-height-md: 40px;
+  --control-height-lg: 46px;
+}
+
+/* ============================================================================
+ * Dark Mode Design Tokens (Reserved for future theme switch; not active yet)
+ * Base: Warm Charcoal #1C1917 | Primary Accent: Bright Vermilion #E4572E
+ * ============================================================================ */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-app: #1c1917;
+  --bg-surface: #25211e;
+  --bg-elevated: #2e2925;
+  --bg-subtle: #312c27;
+  --bg-hover: #3c3630;
+  --bg-input: #221e1b;
+  --bg-code: #2c2723;
+
+  --bg-topbar: #141210;
+  --bg-topbar-elevated: #231f1c;
+  --bg-topbar-hover: #2f2a26;
+  --border-topbar: #2e2925;
+  --text-topbar: #faf6f0;
+  --text-topbar-muted: #a69c91;
+
+  --border: #3a342e;
+  --border-strong: #4e463e;
+  --border-subtle: #2f2a25;
+
+  --text-primary: #faf6f0;
+  --text-secondary: #9fb0b8;
+  --text-muted: #7f9199;
+  --text-on-accent: #fffdf9;
+  --text-on-dark: #faf6f0;
+
+  --accent: #e4572e;
+  --accent-hover: #ee6a44;
+  --accent-active: #c8402a;
+  --accent-bright: #f0734d;
+  --accent-soft: #3a221b;
+  --accent-soft-hover: #492a21;
+  --accent-border: #6e3727;
+
+  --info: #83a8b8;
+  --info-strong: #a2c2d0;
+  --info-soft: #1f2d33;
+  --info-soft-hover: #273840;
+  --info-border: #354f5b;
+
+  --ok: #59a87e;
+  --ok-strong: #7bc29c;
+  --ok-soft: #1c2e24;
+  --ok-border: #2f523f;
+
+  --warn: #d89b48;
+  --warn-strong: #ebb467;
+  --warn-soft: #332718;
+  --warn-border: #5c4424;
+
+  --err: #e56a5d;
+  --err-strong: #f0897e;
+  --err-soft: #381e1c;
+  --err-border: #68332f;
+
+  --purple: #b18ec0;
+  --purple-strong: #c8aad5;
+  --purple-soft: #2c2131;
+  --purple-border: #4f3a59;
+
+  --overlay-backdrop: rgba(12, 10, 9, 0.68);
+  --overlay-surface: rgba(20, 18, 16, 0.90);
+  --overlay-light: rgba(37, 33, 30, 0.92);
+  --focus-ring: rgba(228, 87, 46, 0.30);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.36);
+  --shadow-md: 0 8px 22px rgba(0, 0, 0, 0.44);
+  --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.56);
+}

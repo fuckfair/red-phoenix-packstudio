@@ -2,6 +2,7 @@
 import { onMounted, ref, watch } from "vue";
 import ActionButton from "./components/ActionButton.vue";
 import BatchNestingWorkspace from "./components/BatchNestingWorkspace.vue";
+import BrandWordmark from "./components/BrandWordmark.vue";
 import CaptureWorkspace from "./components/CaptureWorkspace.vue";
 import CostReportWorkspace from "./components/CostReportWorkspace.vue";
 import CrateLoadingWorkspace from "./components/CrateLoadingWorkspace.vue";
@@ -231,16 +232,32 @@ onMounted(() => {
 
 <template>
   <div class="shell">
+    <Transition name="splash-fade">
+      <div v-if="!sessionReady" class="startup-splash" role="status" aria-live="polite">
+        <div class="startup-splash__card">
+          <BrandWordmark
+            variant="light"
+            size="lg"
+            stacked
+            :version="appInfo?.version ?? null"
+            subtitle="尺寸单位统一 mm · 正在加载本地工作区…"
+          />
+          <div class="startup-splash__bar" aria-hidden="true">
+            <span class="startup-splash__bar-fill"></span>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
     <header class="topbar">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">PS</span>
-        <div>
-          <h1 class="brand-title">
-            PackStudio
-            <span v-if="appInfo" class="brand-version">v{{ appInfo.version }}</span>
-          </h1>
-          <p class="brand-sub">文物随型包装设计工具 · 尺寸单位 mm</p>
-        </div>
+        <BrandWordmark
+          variant="dark"
+          size="sm"
+          heading-tag="h1"
+          :version="appInfo?.version ?? null"
+          subtitle="尺寸单位 mm"
+        />
       </div>
 
       <nav class="tabs" role="tablist" aria-label="主工作区页签">
@@ -262,21 +279,21 @@ onMounted(() => {
           v-if="sidecarLoading"
           class="badge badge-neutral"
         >
-          正在连接侧车…
+          正在连接计算服务…
         </span>
         <span
           v-else-if="sidecarInfo"
           class="badge badge-ok"
-          :title="`${sidecarInfo.service} (PID ${sidecarInfo.pid})`"
+          :title="`${sidecarInfo.service} · Python ${sidecarInfo.python_version} (PID ${sidecarInfo.pid})`"
         >
-          Python 侧车 v{{ sidecarInfo.version }} (Python {{ sidecarInfo.python_version }})
+          计算服务 v{{ sidecarInfo.version }}
         </span>
         <span
           v-else
           class="badge badge-err"
           :title="sidecarError ?? ''"
         >
-          侧车未连接
+          计算服务未连接
         </span>
         <ActionButton
           type="button"
@@ -285,7 +302,7 @@ onMounted(() => {
           loading-text="检测中…"
           @click="loadSidecarVersion"
         >
-          检测侧车
+          检测服务
         </ActionButton>
       </div>
     </header>
@@ -385,22 +402,21 @@ onMounted(() => {
 
     <footer class="statusbar">
       <div class="status-item">
-        <span class="status-label">几何计算侧车：</span>
-        <span v-if="sidecarInfo">
-          {{ sidecarInfo.service }} v{{ sidecarInfo.version }} · 协议 v{{
-            sidecarInfo.protocol_version
-          }}
-          · PID {{ sidecarInfo.pid }} · 单位 {{ sidecarInfo.unit }}
+        <span class="status-label">计算服务：</span>
+        <span
+          v-if="sidecarInfo"
+          :title="`${sidecarInfo.service} · 协议 v${sidecarInfo.protocol_version} · PID ${sidecarInfo.pid}`"
+        >
+          运行正常 v{{ sidecarInfo.version }} · 单位 {{ sidecarInfo.unit }}
         </span>
         <span v-else-if="sidecarLoading">检测中…</span>
         <span v-else class="status-err">{{ sidecarError ?? "不可用" }}</span>
       </div>
 
       <div class="status-item">
-        <span class="status-label">本地 SQLite：</span>
+        <span class="status-label">本地数据：</span>
         <span v-if="dbStatus" :title="dbStatus.db_path">
-          SQLite {{ dbStatus.sqlite_version }} · 迁移 v{{ dbStatus.schema_version }}（已应用
-          {{ dbStatus.applied_migrations }} 项）
+          SQLite {{ dbStatus.sqlite_version }} · 数据版本 v{{ dbStatus.schema_version }}
         </span>
         <span v-else-if="dbError" class="status-err">{{ dbError }}</span>
         <span v-else>初始化中…</span>
@@ -418,71 +434,84 @@ onMounted(() => {
 
 <style scoped>
 .shell {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
   background: var(--bg-app);
 }
 
+/* Startup Splash Transition (Xuan Paper + Light Logo + Wordmark) */
+.startup-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-app);
+}
+
+.startup-splash__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-8);
+}
+
+.startup-splash__bar {
+  width: 168px;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  overflow: hidden;
+}
+
+.startup-splash__bar-fill {
+  display: block;
+  width: 48%;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  animation: splash-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes splash-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+.splash-fade-leave-active {
+  transition: opacity 0.24s ease;
+}
+
+.splash-fade-leave-to {
+  opacity: 0;
+}
+
+/* Warm Charcoal Topbar */
 .topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 12px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border);
+  gap: var(--space-2);
+  padding: 9px var(--space-3);
+  background: var(--bg-topbar);
+  border-bottom: 1px solid var(--border-topbar);
+  color: var(--text-topbar);
   min-width: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
   min-width: 0;
   flex-shrink: 0;
-}
-
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  flex-shrink: 0;
-  border-radius: 8px;
-  background: var(--accent);
-  color: #ffffff;
-  font-weight: 700;
-  font-size: 13px;
-  letter-spacing: 0.04em;
-}
-
-.brand-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.2;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.brand-version {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-}
-
-.brand-sub {
-  margin: 2px 0 0;
-  font-size: 11px;
-  color: var(--text-secondary);
-  white-space: nowrap;
 }
 
 .tabs {
@@ -490,8 +519,9 @@ onMounted(() => {
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: 10px;
-  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-topbar-elevated);
+  border: 1px solid var(--border-topbar);
   min-width: 0;
   flex: 0 1 auto;
   overflow-x: auto;
@@ -504,44 +534,53 @@ onMounted(() => {
 
 .tab-btn {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
   border: 0;
   background: transparent;
-  color: var(--text-secondary);
-  padding: 5px 7px;
-  border-radius: 7px;
-  font-size: 12px;
+  color: var(--text-topbar-muted);
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
   font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .tab-btn:hover {
-  color: var(--text-primary);
+  color: var(--text-topbar);
+  background: var(--bg-topbar-hover);
 }
 
 .tab-btn.active {
-  background: var(--bg-surface);
-  color: var(--accent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  background: var(--accent);
+  color: var(--text-on-accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
 }
 
 .sidecar-box {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   flex-shrink: 0;
   min-width: 0;
 }
 
 .badge {
-  display: inline-block;
-  padding: 4px 8px;
-  border-radius: 999px;
-  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
   font-weight: 500;
-  line-height: 1.3;
+  line-height: 1;
   white-space: nowrap;
   max-width: 190px;
   overflow: hidden;
@@ -549,35 +588,46 @@ onMounted(() => {
 }
 
 .badge-neutral {
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
+  background: var(--bg-topbar-elevated);
+  color: var(--text-topbar-muted);
+  border: 1px solid var(--border-topbar);
 }
 
 .badge-ok {
   background: var(--ok-soft);
-  color: var(--ok);
+  color: var(--ok-strong);
+  border: 1px solid var(--ok-border);
 }
 
 .badge-err {
   background: var(--err-soft);
-  color: var(--err);
+  color: var(--err-strong);
+  border: 1px solid var(--err-border);
 }
 
 .refresh-btn {
   appearance: none;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  border-radius: 6px;
-  padding: 4px 10px;
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  border: 1px solid var(--border-topbar);
+  background: var(--bg-topbar-elevated);
+  color: var(--text-topbar);
+  border-radius: var(--radius-sm);
+  padding: 0 12px;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .refresh-btn:hover:not(:disabled) {
-  background: var(--bg-subtle);
+  background: var(--bg-topbar-hover);
+  border-color: var(--accent-bright);
 }
 
 .refresh-btn:disabled {
@@ -591,8 +641,9 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 32px;
+  padding: var(--space-8);
   overflow: auto;
+  background: var(--bg-app);
 }
 
 .workspace-capture {
@@ -606,11 +657,11 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 8px 20px;
+  gap: var(--space-4);
+  padding: 7px var(--space-5);
   background: var(--bg-surface);
   border-top: 1px solid var(--border);
-  font-size: 12px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
 }
 
@@ -621,7 +672,7 @@ onMounted(() => {
 }
 
 .status-label {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-primary);
 }
 

@@ -57,14 +57,14 @@ function detectWebGLAvailability(): { ok: boolean; reason: string } {
     if (!gl) {
       return {
         ok: false,
-        reason: "当前图形环境未启用 WebGL，无法渲染三维模型（下方包围盒尺寸核对与模型信息仍可正常查看）",
+        reason: "当前图形环境暂不支持 3D 硬件加速，无法渲染三维模型（下方包围盒尺寸核对与模型信息仍可正常查看）",
       };
     }
     return { ok: true, reason: "" };
   } catch (err) {
     return {
       ok: false,
-      reason: err instanceof Error ? err.message : "检测 WebGL 环境失败",
+      reason: err instanceof Error ? err.message : "检测 3D 图形环境失败",
     };
   }
 }
@@ -344,7 +344,7 @@ function initThreeScene(): void {
 
     renderer.domElement.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
-      webglError.value = "三维视图 WebGL 上下文已丢失，请重新加载预览。";
+      webglError.value = "3D 画面暂时中断，请重新加载预览。";
     });
 
     const ambient = new THREE.AmbientLight(0xffffff, 0.72);
@@ -546,20 +546,20 @@ onBeforeUnmount(() => {
 
 .tb-btn.active {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--text-on-accent);
 }
 
 .toolbar-toggles {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .toggle-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
   cursor: pointer;
 }
@@ -568,7 +568,7 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
   height: 300px;
-  background: #f8fafc;
+  background: var(--bg-app);
 }
 
 .viewer-canvas-host {
@@ -599,15 +599,16 @@ onBeforeUnmount(() => {
 
 .fallback-msg {
   margin: 0 0 8px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   max-width: 380px;
 }
 
 .fallback-dims {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
   color: var(--accent);
+  font-variant-numeric: tabular-nums;
 }
 
 .viewer-hud {
@@ -620,12 +621,12 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid rgba(148, 163, 184, 0.45);
-  font-size: 11.5px;
-  color: #1e293b;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--overlay-light);
+  border: 1px solid var(--border);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
   pointer-events: none;
 }
 
@@ -640,9 +641,10 @@ onBeforeUnmount(() => {
 .hud-dims {
   font-weight: 600;
   color: var(--accent);
+  font-variant-numeric: tabular-nums;
 }
 
 .hud-tip {
-  color: #64748b;
+  color: var(--text-secondary);
 }
 </style>
