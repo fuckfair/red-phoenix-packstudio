@@ -4,9 +4,14 @@ import ActionButton from "./ActionButton.vue";
 import ScanModel3DViewer from "./ScanModel3DViewer.vue";
 import { runAsyncTask } from "../lib/asyncTask";
 import {
+  applyScanModelThreePointPose,
   computeDimensionComparison,
+  computePoseDeltaMatrix,
+  computeRotatedPreviewBbox,
   DEFAULT_SCANNER_MODEL,
   deleteTaskScanModel,
+  effectiveModelBbox,
+  effectiveModelDims,
   formatScanBytes,
   importDemoBottleScanModel,
   importTaskScanModel,
@@ -14,11 +19,15 @@ import {
   listTaskScanModels,
   loadScanModelPreview,
   pickScanModelFile,
+  resetScanModelPose,
+  saveScanModelPose,
   SCAN_DIM_DEVIATION_WARN_MM,
   setActiveTaskScanModel,
+  suggestScanModelPose,
   type ScanModelBboxMm,
   type ScanModelInspectPayload,
   type ScanModelInspectResponse,
+  type ScanModelPoseSuggestion,
   type ScanPreviewMesh,
   type TaskScanModel,
 } from "../lib/scanTauri";
@@ -76,36 +85,154 @@ async function loadScannerProfiles(): Promise<void> {
   scannerModelInput.value = pickDefaultScannerModel(profiles, scannerModelInput.value);
 }
 
+// Non-destructive pose state
+const draftAngles = ref<[number, number, number]>([0, 0, 0]);
+const suggestionPreview = ref<ScanModelPoseSuggestion | null>(null);
+const suggestingPose = ref<boolean>(false);
+const savingPose = ref<boolean>(false);
+const resettingPose = ref<boolean>(false);
+const threePointMode = ref<boolean>(false);
+const pickedPoints = ref<[number, number, number][]>([]);
+const computingThreePoint = ref<boolean>(false);
+
+function normalizeAngleTuple(raw: unknown): [number, number, number] {
+  if (!Array.isArray(raw) || raw.length < 3) return [0, 0, 0];
+  const clamp = (v: unknown) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(-3600, Math.min(3600, n)) : 0;
+  };
+  return [clamp(raw[0]), clamp(raw[1]), clamp(raw[2])];
+}
+
+function syncPoseStateFromModel(model: TaskScanModel | null): void {
+  suggestionPreview.value = null;
+  threePointMode.value = false;
+  pickedPoints.value = [];
+  if (model && model.pose_source && model.pose_source !== "none") {
+    draftAngles.value = normalizeAngleTuple([
+      model.pose_rotation_x_deg,
+      model.pose_rotation_y_deg,
+      model.pose_rotation_z_deg,
+    ]);
+  } else {
+    draftAngles.value = [0, 0, 0];
+  }
+}
+
+const savedPoseAngles = computed<[number, number, number]>(() => {
+  const m = activeModel.value;
+  if (!m || !m.pose_source || m.pose_source === "none") return [0, 0, 0];
+  return normalizeAngleTuple([
+    m.pose_rotation_x_deg,
+    m.pose_rotation_y_deg,
+    m.pose_rotation_z_deg,
+  ]);
+});
+
+const hasSavedPose = computed<boolean>(() => {
+  const m = activeModel.value;
+  return Boolean(m && m.pose_source && m.pose_source !== "none");
+});
+
+const poseSourceLabel = computed<string>(() => {
+  const src = activeModel.value?.pose_source || "none";
+  if (src === "auto") return "自动建议（已确认）";
+  if (src === "manual") return "手动微调（已保存）";
+  return "未摆正（原始导入方向）";
+});
+
+const savedPoseDisplayAngles = computed<string>(() => {
+  const a = savedPoseAngles.value;
+  return `X ${a[0].toFixed(1)}° / Y ${a[1].toFixed(1)}° / Z ${a[2].toFixed(1)}°`;
+});
+
+const suggestionLowConfidence = computed<boolean>(() => {
+  const s = suggestionPreview.value;
+  if (!s) return false;
+  return s.confidence === "low" || s.is_squat_wide || s.requires_manual_confirmation;
+});
+
+const savedUprightDimsText = computed<string>(() => {
+  const m = activeModel.value;
+  if (!m || !hasSavedPose.value) return "未摆正";
+  const d = effectiveModelDims(m);
+  return `${d.length_x_mm.toFixed(1)} × ${d.width_y_mm.toFixed(1)} × ${d.height_z_mm.toFixed(1)} mm`;
+});
+
+const draftDeltaMatrix = computed(() =>
+  computePoseDeltaMatrix(draftAngles.value, savedPoseAngles.value)
+);
+
+const isDraftDeltaIdentity = computed<boolean>(() => {
+  const m = draftDeltaMatrix.value;
+  return (
+    Math.abs(m[0] - 1) < 1e-6 &&
+    Math.abs(m[4] - 1) < 1e-6 &&
+    Math.abs(m[8] - 1) < 1e-6 &&
+    Math.abs(m[1]) < 1e-6 &&
+    Math.abs(m[2]) < 1e-6 &&
+    Math.abs(m[3]) < 1e-6 &&
+    Math.abs(m[5]) < 1e-6 &&
+    Math.abs(m[6]) < 1e-6 &&
+    Math.abs(m[7]) < 1e-6
+  );
+});
+
+const hasUnsavedDraft = computed<boolean>(() => {
+  if (!activeModel.value || pendingInspect.value || suggestionPreview.value) return false;
+  if (!isDraftDeltaIdentity.value) return true;
+  const saved = savedPoseAngles.value;
+  return (
+    Math.abs(draftAngles.value[0] - saved[0]) > 0.05 ||
+    Math.abs(draftAngles.value[1] - saved[1]) > 0.05 ||
+    Math.abs(draftAngles.value[2] - saved[2]) > 0.05
+  );
+});
+
 const displayedPreviewMesh = computed<ScanPreviewMesh | null>(() => {
   if (pendingInspect.value) {
     return pendingInspect.value.inspect.preview_mesh;
   }
+  if (suggestionPreview.value) {
+    return suggestionPreview.value.preview_mesh ?? activeInspect.value?.preview_mesh ?? null;
+  }
   return activeInspect.value?.preview_mesh ?? null;
 });
+
+const viewerRotationDeg = computed<[number, number, number]>(() =>
+  pendingInspect.value || suggestionPreview.value ? [0, 0, 0] : draftAngles.value
+);
+const viewerSavedRotationDeg = computed<[number, number, number]>(() =>
+  pendingInspect.value || suggestionPreview.value ? [0, 0, 0] : savedPoseAngles.value
+);
 
 const displayedBboxMm = computed<ScanModelBboxMm | null>(() => {
   if (pendingInspect.value) {
     return pendingInspect.value.inspect.bbox_mm;
   }
+  if (suggestionPreview.value) {
+    return suggestionPreview.value.after_bbox_mm;
+  }
   if (activeInspect.value) {
+    if (!isDraftDeltaIdentity.value) {
+      const rotated = computeRotatedPreviewBbox(
+        activeInspect.value.preview_mesh,
+        draftDeltaMatrix.value
+      );
+      if (rotated) return rotated;
+    }
     return activeInspect.value.bbox_mm;
   }
   if (activeModel.value) {
-    const m = activeModel.value;
-    return {
-      min_x_mm: m.bbox_min_x_mm,
-      min_y_mm: m.bbox_min_y_mm,
-      min_z_mm: m.bbox_min_z_mm,
-      max_x_mm: m.bbox_max_x_mm,
-      max_y_mm: m.bbox_max_y_mm,
-      max_z_mm: m.bbox_max_z_mm,
-      length_x_mm: m.length_x_mm,
-      width_y_mm: m.width_y_mm,
-      height_z_mm: m.height_z_mm,
-    };
+    return effectiveModelBbox(activeModel.value);
   }
   return null;
 });
+
+function versionDimsText(model: TaskScanModel): string {
+  const d = effectiveModelDims(model);
+  return `${d.length_x_mm.toFixed(1)}×${d.width_y_mm.toFixed(1)}×${d.height_z_mm.toFixed(1)} mm`;
+}
 
 const displayedLabel = computed<string>(() => {
   if (pendingInspect.value) {
@@ -176,6 +303,7 @@ async function loadPreviewForModel(modelId: number): Promise<void> {
     if (res && res.model) {
       activeModel.value = res.model;
       activeInspect.value = res.inspect;
+      syncPoseStateFromModel(res.model);
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
@@ -283,6 +411,7 @@ async function handleConfirmImport(): Promise<void> {
     unitChoiceConfirmed.value = false;
     activeModel.value = res.model;
     activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
     models.value = await listTaskScanModels(props.taskId);
     noticeMessage.value = `已存入任务：${res.model.source_filename}（v${res.model.version_no} · ${res.model.scanner_model} · ${res.model.length_x_mm.toFixed(1)} × ${res.model.width_y_mm.toFixed(1)} × ${res.model.height_z_mm.toFixed(1)} mm）。`;
     emit("db-updated");
@@ -315,12 +444,342 @@ async function handleImportDemoBottle(): Promise<void> {
     if (!res) return;
     activeModel.value = res.model;
     activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
     models.value = await listTaskScanModels(props.taskId);
     noticeMessage.value = `已一键导入合成瓶体演示模型：${res.model.source_filename}（预置 120.0 × 120.0 × 240.0 mm，实测包围盒 ${res.model.length_x_mm.toFixed(1)} × ${res.model.width_y_mm.toFixed(1)} × ${res.model.height_z_mm.toFixed(1)} mm，扫描仪 ${res.model.scanner_model}）。`;
     emit("db-updated");
     emit("model-updated", res.model);
   } finally {
     importingDemo.value = false;
+  }
+}
+
+function handleAngleInput(index: 0 | 1 | 2, event: Event): void {
+  const raw = (event.target as HTMLInputElement).value;
+  const val = raw.trim() === "" ? 0 : Number(raw);
+  const next = [...draftAngles.value] as [number, number, number];
+  next[index] = Number.isFinite(val) ? Math.max(-3600, Math.min(3600, val)) : 0;
+  suggestionPreview.value = null;
+  draftAngles.value = next;
+}
+
+function rotateAxis90(index: 0 | 1 | 2, direction: 1 | -1): void {
+  const next = [...draftAngles.value] as [number, number, number];
+  next[index] = Math.round((next[index] + direction * 90) * 100) / 100;
+  suggestionPreview.value = null;
+  draftAngles.value = next;
+}
+
+function handleDiscardDraft(): void {
+  if (savingPose.value || resettingPose.value) return;
+  suggestionPreview.value = null;
+  threePointMode.value = false;
+  pickedPoints.value = [];
+  draftAngles.value = [...savedPoseAngles.value] as [number, number, number];
+  noticeMessage.value = "已取消未保存的模型姿态微调，预览恢复为数据库已保存姿态。";
+  errorMessage.value = null;
+}
+
+function buildInspectDimsText(bb: ScanModelBboxMm | null | undefined): string {
+  if (!bb) return "";
+  return `${bb.length_x_mm.toFixed(1)} × ${bb.width_y_mm.toFixed(1)} × ${bb.height_z_mm.toFixed(1)} mm`;
+}
+
+async function handleSuggestAutoUpright(): Promise<void> {
+  if (!activeModel.value || props.isLocked || suggestingPose.value) return;
+  threePointMode.value = false;
+  pickedPoints.value = [];
+  suggestingPose.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const modelId = activeModel.value.id;
+    const res = await runAsyncTask(
+      {
+        key: "scan:suggest-pose",
+        label: "正在分析主轴与底面平面，生成自动摆正建议预览（不写入数据库）…",
+        errorTitle: "自动摆正建议生成失败",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () => suggestScanModelPose(modelId)
+    );
+    if (!res) return;
+    suggestionPreview.value = res;
+    draftAngles.value = normalizeAngleTuple(res.angles_deg);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    suggestingPose.value = false;
+  }
+}
+
+function handleCancelSuggestion(): void {
+  if (savingPose.value) return;
+  suggestionPreview.value = null;
+  draftAngles.value = [...savedPoseAngles.value] as [number, number, number];
+  errorMessage.value = null;
+  noticeMessage.value = "已取消自动摆正建议：未修改模型姿态，也未回填任务尺寸。";
+}
+
+async function handleConfirmSuggestion(): Promise<void> {
+  if (!suggestionPreview.value || !activeModel.value || props.isLocked || savingPose.value) return;
+  const suggestion = suggestionPreview.value;
+  const modelId = activeModel.value.id;
+  savingPose.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await runAsyncTask(
+      {
+        key: "scan:save-pose",
+        label: "正在确认自动摆正建议并回填任务尺寸（mm，Z 轴为高）…",
+        errorTitle: "保存摆正姿态失败",
+        successToast: (r) => {
+          const dims = buildInspectDimsText(r.inspect?.bbox_mm);
+          return `已确认自动摆正姿态${dims ? `（${dims}）` : ""}${r.dims_backfilled ? "并回填任务尺寸" : ""}`;
+        },
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () =>
+        saveScanModelPose({
+          model_id: modelId,
+          rotation_x_deg: suggestion.angles_deg[0],
+          rotation_y_deg: suggestion.angles_deg[1],
+          rotation_z_deg: suggestion.angles_deg[2],
+          source: "auto",
+          backfill_task_dims: true,
+        })
+    );
+    if (!res) return;
+    activeModel.value = res.model;
+    activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
+    models.value = await listTaskScanModels(props.taskId);
+    const dimsText = buildInspectDimsText(res.inspect?.bbox_mm);
+    const backfillText = res.dims_backfilled
+      ? "；摆正后尺寸已回填任务（长 × 宽 × 高，mm）"
+      : "；未回填任务尺寸";
+    noticeMessage.value = `已确认自动摆正姿态（来源：自动建议${suggestion.is_squat_wide ? " / 矮宽器物人工确认" : ""}）${dimsText ? `：${dimsText}` : ""}${backfillText}。`;
+    emit("db-updated");
+    emit("model-updated", res.model);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    savingPose.value = false;
+  }
+}
+
+async function handleSaveManualPose(): Promise<void> {
+  if (!activeModel.value || props.isLocked || savingPose.value) return;
+  const modelId = activeModel.value.id;
+  const angles = normalizeAngleTuple(draftAngles.value);
+  savingPose.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await runAsyncTask(
+      {
+        key: "scan:save-pose",
+        label: "正在保存手动模型姿态并回填任务尺寸（mm，Z 轴为高）…",
+        errorTitle: "保存手动姿态失败",
+        successToast: (r) => {
+          const dims = buildInspectDimsText(r.inspect?.bbox_mm);
+          return `已保存手动姿态${dims ? `（${dims}）` : ""}${r.dims_backfilled ? "并回填任务尺寸" : ""}`;
+        },
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () =>
+        saveScanModelPose({
+          model_id: modelId,
+          rotation_x_deg: angles[0],
+          rotation_y_deg: angles[1],
+          rotation_z_deg: angles[2],
+          source: "manual",
+          backfill_task_dims: true,
+        })
+    );
+    if (!res) return;
+    activeModel.value = res.model;
+    activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
+    models.value = await listTaskScanModels(props.taskId);
+    const dimsText = buildInspectDimsText(res.inspect?.bbox_mm);
+    const backfillText = res.dims_backfilled
+      ? "；摆正后尺寸已回填任务（长 × 宽 × 高，mm）"
+      : "；未回填任务尺寸";
+    noticeMessage.value = `已保存手动姿态（来源：手动微调）${dimsText ? `：${dimsText}` : ""}${backfillText}。`;
+    emit("db-updated");
+    emit("model-updated", res.model);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    savingPose.value = false;
+  }
+}
+
+async function handleResetPose(): Promise<void> {
+  if (!activeModel.value || props.isLocked || resettingPose.value) return;
+  const modelId = activeModel.value.id;
+  const originalDimsText = buildInspectDimsText({
+    min_x_mm: activeModel.value.bbox_min_x_mm,
+    min_y_mm: activeModel.value.bbox_min_y_mm,
+    min_z_mm: activeModel.value.bbox_min_z_mm,
+    max_x_mm: activeModel.value.bbox_max_x_mm,
+    max_y_mm: activeModel.value.bbox_max_y_mm,
+    max_z_mm: activeModel.value.bbox_max_z_mm,
+    length_x_mm: activeModel.value.length_x_mm,
+    width_y_mm: activeModel.value.width_y_mm,
+    height_z_mm: activeModel.value.height_z_mm,
+  });
+  resettingPose.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await runAsyncTask(
+      {
+        key: "scan:reset-pose",
+        label: "正在重置模型姿态并恢复原始导入方向…",
+        errorTitle: "重置姿态失败",
+        successToast: (r) =>
+          `已重置姿态为原始导入方向${r.dims_restored ? "，并恢复任务原始尺寸" : ""}`,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () => resetScanModelPose(modelId)
+    );
+    if (!res) return;
+    activeModel.value = res.model;
+    activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
+    models.value = await listTaskScanModels(props.taskId);
+    noticeMessage.value = `已重置姿态为原始导入方向（角度清零，摆正记录已清除），包围盒恢复为 ${originalDimsText}${
+      res.dims_restored ? "；任务尺寸已恢复为导入原始包围盒尺寸" : ""
+    }。`;
+    emit("db-updated");
+    emit("model-updated", res.model);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    resettingPose.value = false;
+  }
+}
+
+function beginThreePointMode(): void {
+  suggestionPreview.value = null;
+  draftAngles.value = [...savedPoseAngles.value] as [number, number, number];
+  pickedPoints.value = [];
+  threePointMode.value = true;
+  errorMessage.value = null;
+  noticeMessage.value =
+    "已进入三点定底面选点模式：请在 3D 视图模型底面依次点选 3 个不共线的点（可切换「仰视」视角查看底面）；选满 3 点后自动拟合平面并扶正，取消不修改数据。";
+}
+
+function handleToggleThreePointMode(): void {
+  if (props.isLocked || savingPose.value || resettingPose.value || suggestingPose.value || computingThreePoint.value) {
+    return;
+  }
+  if (threePointMode.value) {
+    handleCancelThreePoint();
+    return;
+  }
+  beginThreePointMode();
+}
+
+function handleStartThreePointFromSuggestion(): void {
+  if (props.isLocked || savingPose.value || resettingPose.value || computingThreePoint.value) return;
+  beginThreePointMode();
+}
+
+function handleCancelThreePoint(): void {
+  if (computingThreePoint.value) return;
+  threePointMode.value = false;
+  pickedPoints.value = [];
+  errorMessage.value = null;
+  noticeMessage.value = "已取消三点定底面选点，未修改模型姿态或任务数据。";
+}
+
+function handleClearPicks(): void {
+  if (computingThreePoint.value) return;
+  pickedPoints.value = [];
+}
+
+function handleUndoPick(): void {
+  if (computingThreePoint.value || pickedPoints.value.length === 0) return;
+  pickedPoints.value = pickedPoints.value.slice(0, -1);
+}
+
+function handleViewerPick(point: [number, number, number]): void {
+  if (!threePointMode.value || computingThreePoint.value || savingPose.value) return;
+  if (pickedPoints.value.length >= 3) return;
+  pickedPoints.value = [...pickedPoints.value, point];
+  if (pickedPoints.value.length === 3) {
+    void handleComputeThreePointPose();
+  }
+}
+
+async function handleComputeThreePointPose(): Promise<void> {
+  if (!activeModel.value || props.isLocked || computingThreePoint.value) return;
+  if (pickedPoints.value.length !== 3) {
+    errorMessage.value = "请先在模型底面点选 3 个不共线的点。";
+    return;
+  }
+  const modelId = activeModel.value.id;
+  const pts = pickedPoints.value.map((p) => [p[0], p[1], p[2]] as [number, number, number]);
+  computingThreePoint.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await runAsyncTask(
+      {
+        key: "scan:three-point-pose",
+        label: "正在按三点拟合底面平面法线并扶正到水平（Z 轴为高，mm）…",
+        errorTitle: "三点定底面扶正失败",
+        successToast: (r) => {
+          const dims = buildInspectDimsText(r.inspect?.bbox_mm);
+          return `已按三点定底面扶正${dims ? `（${dims}）` : ""}${r.dims_backfilled ? "并回填任务尺寸" : ""}`;
+        },
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () =>
+        applyScanModelThreePointPose({
+          model_id: modelId,
+          points_mm: pts,
+          backfill_task_dims: true,
+        })
+    );
+    if (!res) return;
+    activeModel.value = res.model;
+    activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
+    threePointMode.value = false;
+    pickedPoints.value = [];
+    models.value = await listTaskScanModels(props.taskId);
+    const dimsText = buildInspectDimsText(res.inspect?.bbox_mm);
+    const angles = res.angles_deg || [0, 0, 0];
+    const normal = res.plane_normal_current || [0, 0, -1];
+    const backfillText = res.dims_backfilled
+      ? "；摆正后尺寸已回填任务（长 × 宽 × 高，mm）"
+      : "；未回填任务尺寸";
+    noticeMessage.value = `已按三点定底面扶正（平面法线 [${normal
+      .map((v) => Number(v).toFixed(2))
+      .join(", ")}] → 水平底面向下；姿态 X ${angles[0].toFixed(1)}° / Y ${angles[1].toFixed(
+      1
+    )}° / Z ${angles[2].toFixed(1)}°）：${dimsText}${backfillText}。`;
+    emit("db-updated");
+    emit("model-updated", res.model);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    computingThreePoint.value = false;
   }
 }
 
@@ -360,6 +819,7 @@ watch(
   () => [props.taskId, props.reloadToken],
   () => {
     pendingInspect.value = null;
+    suggestionPreview.value = null;
     errorMessage.value = null;
     noticeMessage.value = null;
     void loadModelsAndActivePreview();
@@ -379,7 +839,7 @@ onMounted(() => {
         <div>
           <h4 class="scan-title">三维扫描模型导入与尺寸核对（mm）</h4>
           <p class="scan-sub">
-            支持 POP 4 / Revo Scan 等设备导出的 STL、OBJ、网格 PLY（点云 PLY 将提示先建网）。扫描仪型号从设备库选择，本阶段只做导入、预览与包围盒核对。
+            支持 POP 4 / Revo Scan 等设备导出的 STL、OBJ、网格 PLY（点云 PLY 将提示先建网）。扫描仪型号从设备库选择；原始模型文件永不改写，摆正姿态以旋转角度保存到数据库（Z 轴为高，尺寸单位 mm）。
           </p>
         </div>
         <span class="scanner-badge">扫描仪：{{ scannerModelInput || DEFAULT_SCANNER_MODEL }}</span>
@@ -406,6 +866,18 @@ onMounted(() => {
           @click="handleImportDemoBottle"
         >
           一键导入演示瓶体 STL (120×120×240 mm)
+        </ActionButton>
+
+        <ActionButton
+          type="button"
+          class="btn btn-accent-outline"
+          data-testid="scan-auto-upright-btn"
+          :loading="suggestingPose"
+          loading-text="分析中…"
+          :disabled="isLocked || !activeModel || inspectingFile || importingFile || importingDemo || savingPose || resettingPose || computingThreePoint"
+          @click="handleSuggestAutoUpright"
+        >
+          自动摆正（仅建议预览）
         </ActionButton>
 
         <label class="scanner-input-wrap">
@@ -548,7 +1020,389 @@ onMounted(() => {
         :preview-mesh="displayedPreviewMesh"
         :bbox-mm="displayedBboxMm"
         :model-label="displayedLabel"
+        :rotation-deg="viewerRotationDeg"
+        :saved-rotation-deg="viewerSavedRotationDeg"
+        :pick-mode="threePointMode && !pendingInspect && !suggestionPreview"
+        :pick-points="pickedPoints"
+        @pick="handleViewerPick"
       />
+
+      <!-- Auto upright suggestion (preview only; confirm to save & backfill) -->
+      <section
+        v-if="suggestionPreview && !pendingInspect"
+        class="pose-card suggestion-card"
+        :class="{ 'suggestion-low-confidence': suggestionPreview.confidence === 'low' }"
+        data-testid="scan-pose-suggestion"
+      >
+        <div class="pose-card-head">
+          <h5>自动摆正建议（仅建议预览，确认后才保存并回填任务）</h5>
+          <span
+            :class="[
+              'pill',
+              suggestionPreview.confidence === 'high'
+                ? 'pill-ok'
+                : suggestionPreview.confidence === 'medium'
+                  ? 'pill-warn'
+                  : 'pill-low',
+            ]"
+            data-testid="scan-pose-confidence"
+          >
+            置信度：{{ suggestionPreview.confidence_label }}
+          </span>
+        </div>
+
+        <div
+          v-if="suggestionPreview.is_squat_wide"
+          class="squat-warning"
+          data-testid="scan-squat-warning"
+        >
+          矮宽器物提示：检测到高明显小于长宽的矮宽器形（如碗/盘），已降低置信度；不会自动将器物立起，请人工确认或手动微调后再保存。
+        </div>
+
+        <div
+          v-if="suggestionLowConfidence"
+          class="three-point-guide"
+          data-testid="scan-three-point-guidance"
+        >
+          <div class="guide-title">自动摆正置信度较低，建议改用「三点定底面」</div>
+          <p class="guide-text">
+            异形器物可旋转到模型底面（可使用「仰视」视角），在底面点选 3 个不共线的点；软件按三点拟合底面平面法线并扶正到水平，结果更可控。
+          </p>
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="scan-suggestion-three-point-btn"
+            :disabled="isLocked || savingPose || resettingPose"
+            @click="handleStartThreePointFromSuggestion"
+          >
+            改用三点定底面（推荐）
+          </button>
+        </div>
+
+        <div class="suggestion-compare" data-testid="scan-suggestion-compare">
+          <div class="sugg-bbox">
+            <span class="sugg-label">摆正前（原始包围盒，长×宽×高）</span>
+            <span class="sugg-dims" data-testid="scan-suggestion-before">
+              {{ suggestionPreview.before_bbox_mm.length_x_mm.toFixed(1) }} ×
+              {{ suggestionPreview.before_bbox_mm.width_y_mm.toFixed(1) }} ×
+              {{ suggestionPreview.before_bbox_mm.height_z_mm.toFixed(1) }} mm
+            </span>
+          </div>
+          <span class="sugg-arrow">→</span>
+          <div class="sugg-bbox">
+            <span class="sugg-label">建议摆正后（Z 轴为高，长×宽×高）</span>
+            <span class="sugg-dims sugg-dims-strong" data-testid="scan-suggestion-after">
+              {{ suggestionPreview.after_bbox_mm.length_x_mm.toFixed(1) }} ×
+              {{ suggestionPreview.after_bbox_mm.width_y_mm.toFixed(1) }} ×
+              {{ suggestionPreview.after_bbox_mm.height_z_mm.toFixed(1) }} mm
+            </span>
+          </div>
+          <span
+            v-if="suggestionPreview.bbox_change.volume_reduction_percent > 0.05"
+            class="shrink-pill"
+            data-testid="scan-suggestion-shrink"
+          >
+            包围盒体积缩小 {{ suggestionPreview.bbox_change.volume_reduction_percent.toFixed(1) }}%
+          </span>
+        </div>
+
+        <div class="suggestion-angles" data-testid="scan-suggestion-angles">
+          建议姿态旋转：X {{ suggestionPreview.angles_deg[0].toFixed(1) }}° / Y
+          {{ suggestionPreview.angles_deg[1].toFixed(1) }}° / Z
+          {{ suggestionPreview.angles_deg[2].toFixed(1) }}°
+          <span v-if="suggestionPreview.base_plane.detected">
+            · 底面拟合面积 {{ suggestionPreview.base_plane.area_mm2.toFixed(0) }} mm²
+          </span>
+        </div>
+
+        <ul class="pose-notes" data-testid="scan-suggestion-notes">
+          <li v-for="(note, idx) in suggestionPreview.notes" :key="idx">{{ note }}</li>
+        </ul>
+
+        <div class="pose-actions">
+          <ActionButton
+            type="button"
+            :class="['btn', suggestionLowConfidence ? 'btn-subtle' : 'btn-primary']"
+            data-testid="scan-confirm-suggestion-btn"
+            :loading="savingPose"
+            loading-text="确认保存中…"
+            :disabled="isLocked || savingPose || resettingPose"
+            @click="handleConfirmSuggestion"
+          >
+            {{ suggestionLowConfidence ? "仍采用自动建议并回填（需人工确认）" : "确认采用并回填任务尺寸" }}
+          </ActionButton>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            data-testid="scan-cancel-suggestion-btn"
+            :disabled="savingPose"
+            @click="handleCancelSuggestion"
+          >
+            取消（不保存）
+          </button>
+        </div>
+      </section>
+
+      <!-- Three-point base plane picking mode -->
+      <section
+        v-if="threePointMode && activeModel && !pendingInspect"
+        class="pose-card three-point-card"
+        data-testid="scan-three-point-panel"
+      >
+        <div class="pose-card-head">
+          <h5>三点定底面（手动选点扶正，保存到数据库）</h5>
+          <span class="pill pill-ok" data-testid="scan-three-point-count">
+            已选 {{ pickedPoints.length }} / 3
+          </span>
+        </div>
+        <p class="pose-desc">
+          在 3D 视图中查看模型底面（可点击「仰视」并拖拽旋转查看视角），依次点击底面 3
+          个不共线的点；选满 3 点后自动拟合平面法线并扶正到水平（Z 轴为高，单位
+          mm），保存姿态并回填任务长宽高。取消选点不会修改数据。
+        </p>
+        <ul v-if="pickedPoints.length > 0" class="picked-point-list" data-testid="scan-picked-points">
+          <li v-for="(p, i) in pickedPoints" :key="i">
+            点 {{ i + 1 }}：X {{ p[0].toFixed(2) }} / Y {{ p[1].toFixed(2) }} / Z
+            {{ p[2].toFixed(2) }} mm
+          </li>
+        </ul>
+        <div v-else class="pick-empty-hint">
+          尚未选点：请先在 3D 视图模型表面点击 3 个点（建议先切到「仰视」查看底面）。
+        </div>
+        <div class="pose-actions">
+          <ActionButton
+            type="button"
+            class="btn btn-primary"
+            data-testid="scan-three-point-apply-btn"
+            :loading="computingThreePoint"
+            loading-text="计算扶正中…"
+            :disabled="isLocked || computingThreePoint || pickedPoints.length !== 3"
+            @click="handleComputeThreePointPose"
+          >
+            按三点扶正并回填任务
+          </ActionButton>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            data-testid="scan-three-point-undo-btn"
+            :disabled="computingThreePoint || pickedPoints.length === 0"
+            @click="handleUndoPick"
+          >
+            撤销上一点
+          </button>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            data-testid="scan-three-point-clear-btn"
+            :disabled="computingThreePoint || pickedPoints.length === 0"
+            @click="handleClearPicks"
+          >
+            清空重选
+          </button>
+          <button
+            type="button"
+            class="btn btn-accent-outline"
+            data-testid="scan-three-point-cancel-btn"
+            :disabled="computingThreePoint"
+            @click="handleCancelThreePoint"
+          >
+            取消三点选点
+          </button>
+          <span v-if="computingThreePoint" class="draft-hint">
+            正在根据 3 点拟合底面平面法线并生成扶正预览…
+          </span>
+        </div>
+      </section>
+
+      <!-- Model pose manual fine-tuning (distinct from camera orbit) -->
+      <section
+        v-if="activeModel && !pendingInspect"
+        class="pose-card"
+        data-testid="scan-pose-controls"
+      >
+        <div class="pose-card-head">
+          <h5>模型姿态（手动微调，写入数据库；非查看视角）</h5>
+          <span
+            :class="['pill', hasSavedPose ? 'pill-ok' : 'pill-neutral']"
+            data-testid="scan-pose-saved-badge"
+          >
+            {{ poseSourceLabel }}
+          </span>
+        </div>
+
+        <p class="pose-desc">
+          3D 视图的鼠标拖拽 / 预设按钮只改变「查看视角」，不会修改模型；下方 XYZ 角度输入与 90°
+          翻转快捷按钮改变的是「模型姿态」。保存后以旋转角度写入数据库，并回填任务长宽高（Z 轴为高，mm），原始模型文件保持不变。
+        </p>
+
+        <div v-if="hasSavedPose && activeModel" class="pose-saved-summary" data-testid="scan-pose-saved-summary">
+          已保存姿态（{{ poseSourceLabel }}）：{{ savedPoseDisplayAngles }} · 摆正后
+          {{ savedUprightDimsText }} · 确认时间 {{ activeModel.pose_confirmed_at || "—" }}
+        </div>
+
+        <div class="angle-grid">
+          <label class="angle-field">
+            <span>X 轴角度 (°)</span>
+            <div class="angle-input-row">
+              <input
+                type="number"
+                step="1"
+                min="-3600"
+                max="3600"
+                :value="draftAngles[0]"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                data-testid="scan-angle-x"
+                @input="handleAngleInput(0, $event)"
+              />
+              <button
+                type="button"
+                class="angle-step"
+                data-testid="scan-flip-x-minus"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                title="绕 X 轴翻转 -90°"
+                aria-label="绕 X 轴翻转 -90°"
+                @click="rotateAxis90(0, -1)"
+              >
+                −90°
+              </button>
+              <button
+                type="button"
+                class="angle-step"
+                data-testid="scan-flip-x-plus"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                title="绕 X 轴翻转 +90°"
+                aria-label="绕 X 轴翻转 +90°"
+                @click="rotateAxis90(0, 1)"
+              >
+                +90°
+              </button>
+            </div>
+          </label>
+
+          <label class="angle-field">
+            <span>Y 轴角度 (°)</span>
+            <div class="angle-input-row">
+              <input
+                type="number"
+                step="1"
+                min="-3600"
+                max="3600"
+                :value="draftAngles[1]"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                data-testid="scan-angle-y"
+                @input="handleAngleInput(1, $event)"
+              />
+              <button
+                type="button"
+                class="angle-step"
+                data-testid="scan-flip-y-minus"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                title="绕 Y 轴翻转 -90°"
+                aria-label="绕 Y 轴翻转 -90°"
+                @click="rotateAxis90(1, -1)"
+              >
+                −90°
+              </button>
+              <button
+                type="button"
+                class="angle-step"
+                data-testid="scan-flip-y-plus"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                title="绕 Y 轴翻转 +90°"
+                aria-label="绕 Y 轴翻转 +90°"
+                @click="rotateAxis90(1, 1)"
+              >
+                +90°
+              </button>
+            </div>
+          </label>
+
+          <label class="angle-field">
+            <span>Z 轴角度 (°，Z 为高)</span>
+            <div class="angle-input-row">
+              <input
+                type="number"
+                step="1"
+                min="-3600"
+                max="3600"
+                :value="draftAngles[2]"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                data-testid="scan-angle-z"
+                @input="handleAngleInput(2, $event)"
+              />
+              <button
+                type="button"
+                class="angle-step"
+                data-testid="scan-flip-z-minus"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                title="绕 Z 轴翻转 -90°"
+                aria-label="绕 Z 轴翻转 -90°"
+                @click="rotateAxis90(2, -1)"
+              >
+                −90°
+              </button>
+              <button
+                type="button"
+                class="angle-step"
+                data-testid="scan-flip-z-plus"
+                :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+                title="绕 Z 轴翻转 +90°"
+                aria-label="绕 Z 轴翻转 +90°"
+                @click="rotateAxis90(2, 1)"
+              >
+                +90°
+              </button>
+            </div>
+          </label>
+        </div>
+
+        <div class="pose-actions">
+          <ActionButton
+            type="button"
+            class="btn btn-primary"
+            data-testid="scan-save-manual-pose-btn"
+            :loading="savingPose"
+            loading-text="保存中…"
+            :disabled="isLocked || savingPose || resettingPose || suggestingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+            @click="handleSaveManualPose"
+          >
+            保存手动姿态并回填任务
+          </ActionButton>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            data-testid="scan-discard-draft-btn"
+            :disabled="isLocked || savingPose || resettingPose || !hasUnsavedDraft"
+            @click="handleDiscardDraft"
+          >
+            取消未保存修改
+          </button>
+          <button
+            type="button"
+            class="btn btn-accent-outline"
+            data-testid="scan-reset-pose-btn"
+            :disabled="isLocked || savingPose || resettingPose || Boolean(suggestionPreview) || threePointMode || computingThreePoint"
+            @click="handleResetPose"
+          >
+            {{ resettingPose ? "重置中…" : "重置姿态（恢复原始方向）" }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-accent-outline"
+            data-testid="scan-three-point-btn"
+            :disabled="isLocked || savingPose || resettingPose || suggestingPose || computingThreePoint"
+            @click="handleToggleThreePointMode"
+          >
+            {{ threePointMode ? "退出三点定底面" : "三点定底面" }}
+          </button>
+          <span v-if="hasUnsavedDraft" class="draft-hint" data-testid="scan-pose-dirty-hint">
+            当前角度仅作实时预览，尚未写入数据库；点击「保存手动姿态并回填任务」后生效
+          </span>
+          <span v-if="suggestionPreview" class="draft-hint">
+            请先确认或取消上方自动摆正建议，再进行手动微调
+          </span>
+        </div>
+      </section>
 
       <!-- Bounding box & task recorded dimension comparison table -->
       <section v-if="dimComparison" class="compare-card" data-testid="scan-dim-compare">
@@ -603,7 +1457,7 @@ onMounted(() => {
         </table>
 
         <p v-if="dimComparison.axis_order_mismatch_hint" class="axis-hint">
-          提示：按三边长短排序后与任务尺寸偏差在 5 mm 内，可能是扫描坐标系朝向与录入长宽高顺序不同（姿态调整将在下一切片提供）。
+          提示：按三边长短排序后与任务尺寸偏差在 5 mm 内，可能是扫描坐标系朝向与录入长宽高顺序不同；可使用「自动摆正」建议预览或下方手动姿态微调，确认后回填任务尺寸。
         </p>
       </section>
 
@@ -642,6 +1496,29 @@ onMounted(() => {
             <span class="meta-k">单位换算</span>
             <span class="meta-v">{{ activeModel.unit_note }}</span>
           </div>
+          <div class="meta-item">
+            <span class="meta-k">姿态来源</span>
+            <span class="meta-v" data-testid="scan-meta-pose-source">{{ poseSourceLabel }}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-k">姿态角度（X / Y / Z）</span>
+            <span class="meta-v" data-testid="scan-meta-pose-angles">{{ savedPoseDisplayAngles }}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-k">摆正后尺寸（长×宽×高 Z，mm）</span>
+            <span class="meta-v" data-testid="scan-meta-upright-dims">{{ savedUprightDimsText }}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-k">姿态确认时间</span>
+            <span class="meta-v" data-testid="scan-meta-pose-confirmed">{{ activeModel.pose_confirmed_at || "未确认" }}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-k">导入原始包围盒（长×宽×高，mm）</span>
+            <span class="meta-v">
+              {{ activeModel.length_x_mm.toFixed(1) }} × {{ activeModel.width_y_mm.toFixed(1) }} ×
+              {{ activeModel.height_z_mm.toFixed(1) }} mm
+            </span>
+          </div>
         </div>
       </section>
 
@@ -657,12 +1534,7 @@ onMounted(() => {
             <button type="button" class="version-select" @click="handleSwitchVersion(item)">
               <span class="ver-tag">v{{ item.version_no }}</span>
               <span class="ver-name">{{ item.source_filename }}</span>
-              <span class="ver-dims">
-                {{ item.length_x_mm.toFixed(1) }}×{{ item.width_y_mm.toFixed(1) }}×{{
-                  item.height_z_mm.toFixed(1)
-                }}
-                mm
-              </span>
+              <span class="ver-dims">{{ versionDimsText(item) }}</span>
               <span v-if="item.is_active" class="ver-active-dot">当前</span>
             </button>
             <button
@@ -699,6 +1571,7 @@ onMounted(() => {
 
 .scan-head-card,
 .pending-card,
+.pose-card,
 .compare-card,
 .meta-card,
 .versions-card {
@@ -1210,5 +2083,240 @@ onMounted(() => {
   font-size: var(--text-sm);
   color: var(--text-secondary);
   line-height: 1.55;
+}
+
+.pose-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pose-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pose-card-head h5 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+
+.suggestion-card {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+}
+
+.suggestion-card.suggestion-low-confidence {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.pill-low {
+  background: var(--err-soft);
+  color: var(--err);
+  border: 1px solid var(--err-border);
+}
+
+.squat-warning {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.suggestion-compare {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.sugg-bbox {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.sugg-label {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.sugg-dims {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sugg-dims-strong {
+  color: var(--accent);
+}
+
+.sugg-arrow {
+  font-size: var(--text-lg);
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.shrink-pill {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--ok-soft);
+  color: var(--ok);
+  border: 1px solid var(--ok-border);
+}
+
+.suggestion-angles {
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pose-notes {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.pose-desc {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.pose-saved-summary {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.angle-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.angle-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.angle-input-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.angle-input-row input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.angle-step {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 5px 5px;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.angle-step:disabled,
+.angle-input-row input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pose-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-btn-gap);
+}
+
+.draft-hint {
+  font-size: var(--text-xs);
+  color: var(--warn-strong);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+}
+
+.three-point-guide {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--warn-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.guide-title {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--warn-strong);
+}
+
+.guide-text {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.three-point-card {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.picked-point-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+}
+
+.pick-empty-hint {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
 }
 </style>

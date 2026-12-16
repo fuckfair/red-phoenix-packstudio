@@ -777,8 +777,14 @@ def inspect_scan_model(
     include_preview: bool = True,
     max_preview_triangles: int = DEFAULT_MAX_PREVIEW_TRIANGLES,
     task_dims_mm: Mapping[str, float | None] | None = None,
+    pose_rotation_deg: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Parse STL/OBJ/PLY model file, compute vertex/face counts, bbox (mm), unit check, and preview mesh."""
+    """Parse STL/OBJ/PLY model file, compute vertex/face counts, bbox (mm), unit check, and preview mesh.
+
+    When pose_rotation_deg is provided, the same non-destructive pose rotation
+    transform is applied to vertices before computing bbox_mm and preview_mesh;
+    the original file is never written and raw_bbox_mm remains unscaled raw data.
+    """
     path = Path(file_path)
     if not path.is_file():
         raise ScanModelError("FILE_NOT_FOUND", f"模型文件不存在：{file_path}")
@@ -806,8 +812,28 @@ def inspect_scan_model(
         verts, faces, variant = _parse_ply_bytes(data)
 
     raw_bbox_mm = _compute_bbox_mm(verts)
-    scaled_verts = verts * np.float32(scale) if abs(scale - 1.0) > 1e-12 else verts
-    bbox_mm = _compute_bbox_mm(scaled_verts)
+    scaled_verts_f64 = verts.astype(np.float64) * scale
+    raw_scaled_bbox_mm = _compute_bbox_mm(scaled_verts_f64)
+    applied_angles: list[float] = [0.0, 0.0, 0.0]
+    use_pose = False
+    if pose_rotation_deg is not None:
+        if len(pose_rotation_deg) != 3:
+            raise ScanModelError("INVALID_ROTATION", "姿态旋转必须包含 X/Y/Z 三个角度值。")
+        parsed_angles = [float(v) for v in pose_rotation_deg]
+        if not all(math.isfinite(v) for v in parsed_angles):
+            raise ScanModelError("INVALID_ROTATION", "姿态旋转角度必须为有限数值。")
+        applied_angles = parsed_angles
+        use_pose = any(abs(v) > 1e-9 for v in applied_angles)
+    bbox_reference = scaled_verts_f64
+    if use_pose:
+        from .mesh_pose import apply_pose_rotation
+
+        posed_verts, _ = apply_pose_rotation(scaled_verts_f64, applied_angles)
+        bbox_reference = posed_verts
+        view_verts = posed_verts.astype(np.float32)
+    else:
+        view_verts = scaled_verts_f64.astype(np.float32)
+    bbox_mm = _compute_bbox_mm(bbox_reference)
     unit_check = validate_model_units(raw_bbox_mm, task_dims_mm=task_dims_mm)
 
     result: dict[str, Any] = {
@@ -821,17 +847,68 @@ def inspect_scan_model(
         "face_count": int(faces.shape[0]),
         "scale_factor": scale,
         "raw_bbox_mm": raw_bbox_mm,
+        "raw_scaled_bbox_mm": raw_scaled_bbox_mm,
         "bbox_mm": bbox_mm,
+        "pose_rotation_deg": [round(v, 6) for v in applied_angles],
+        "pose_applied": use_pose,
         "unit_check": unit_check,
         "preview_mesh": None,
     }
 
     if include_preview:
         result["preview_mesh"] = _build_preview_mesh(
-            scaled_verts, faces, max_preview_triangles=max_preview_triangles
+            view_verts, faces, max_preview_triangles=max_preview_triangles
         )
 
     return result
+
+
+def parse_scan_mesh_file(
+    file_path: str,
+    scale_factor: float = 1.0,
+) -> dict[str, Any]:
+    """Parse a scan mesh file and return raw and scaled-mm vertices plus faces.
+
+    Geometry is never modified; shared by inspection, pose suggestion and
+    non-destructive pose preview rendering.
+    """
+    path = Path(file_path)
+    if not path.is_file():
+        raise ScanModelError("FILE_NOT_FOUND", f"模型文件不存在：{file_path}")
+    ext = path.suffix.lower().lstrip(".")
+    if ext not in SUPPORTED_SCAN_FORMATS:
+        raise ScanModelError(
+            "UNSUPPORTED_FORMAT",
+            f"不支持的三维模型格式「.{ext or '未知'}」，仅支持 STL、OBJ、PLY 格式。",
+        )
+    scale = float(scale_factor)
+    if not math.isfinite(scale) or scale <= 0.0 or scale > 100_000.0:
+        raise ScanModelError("INVALID_SCALE", "换算倍率必须为大于 0 的有限数值。")
+    data = path.read_bytes()
+    if len(data) == 0:
+        raise ScanModelError("EMPTY_FILE", "模型文件为空（0 字节）。")
+    if ext == "stl":
+        verts, faces, variant = _parse_stl_bytes(data)
+    elif ext == "obj":
+        verts, faces, variant = _parse_obj_bytes(data)
+    else:
+        verts, faces, variant = _parse_ply_bytes(data)
+    raw_bbox_mm = _compute_bbox_mm(verts)
+    raw_vertices = verts.astype(np.float64, copy=True)
+    scaled_vertices = raw_vertices * scale if abs(scale - 1.0) > 1e-12 else raw_vertices.copy()
+    return {
+        "unit": "mm",
+        "file_path": str(path),
+        "filename": path.name,
+        "file_format": ext,
+        "format_variant": variant,
+        "file_size_bytes": len(data),
+        "raw_vertices": raw_vertices,
+        "scaled_vertices": scaled_vertices,
+        "faces": faces.astype(np.int64, copy=False),
+        "raw_bbox_mm": raw_bbox_mm,
+        "scale_factor": scale,
+    }
 
 
 def _bottle_profile_points(

@@ -97,6 +97,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0017_scan_equipment",
         sql: include_str!("../migrations/0017_scan_equipment.sql"),
     },
+    Migration {
+        version: 18,
+        name: "0018_scan_model_pose",
+        sql: include_str!("../migrations/0018_scan_model_pose.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -2686,14 +2691,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 17);
+        assert_eq!(v1, 18);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 17);
+        assert_eq!(v2, 18);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 17);
-        assert_eq!(status.applied_migrations, 17);
+        assert_eq!(status.schema_version, 18);
+        assert_eq!(status.applied_migrations, 18);
         assert!(!status.sqlite_version.is_empty());
 
         let cal_presets = list_calibration_presets_conn(&conn)
@@ -3097,7 +3102,7 @@ mod tests {
         .unwrap();
 
         let ver = run_migrations(&mut conn).expect("upgrade to latest schema should succeed");
-        assert_eq!(ver, 17);
+        assert_eq!(ver, 18);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects

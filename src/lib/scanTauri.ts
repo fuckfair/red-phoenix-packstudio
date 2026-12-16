@@ -54,6 +54,42 @@ export interface ScanPreviewMesh {
   center_offset_mm: [number, number, number];
 }
 
+export interface ScanModelPoseSuggestion {
+  unit: "mm";
+  file_path: string;
+  filename: string;
+  scale_factor: number;
+  angles_deg: [number, number, number];
+  rotation_matrix: number[][];
+  before_bbox_mm: ScanModelBboxMm;
+  after_bbox_mm: ScanModelBboxMm;
+  bbox_change: {
+    volume_before_mm3: number;
+    volume_after_mm3: number;
+    volume_reduction_percent: number;
+  };
+  confidence: "high" | "medium" | "low";
+  confidence_label: string;
+  is_squat_wide: boolean;
+  requires_manual_confirmation: boolean;
+  notes: string[];
+  method: string;
+  base_plane: {
+    detected: boolean;
+    area_mm2: number;
+    area_ratio: number;
+    rms_mm: number | null;
+    normal: number[] | null;
+  };
+  principal_extents_mm: {
+    major: number;
+    middle: number;
+    minor: number;
+  };
+  preview_mesh: ScanPreviewMesh | null;
+  persisted: boolean;
+}
+
 export interface ScanModelInspectPayload {
   unit: "mm";
   file_path: string;
@@ -65,7 +101,10 @@ export interface ScanModelInspectPayload {
   face_count: number;
   scale_factor: number;
   raw_bbox_mm: ScanModelBboxMm;
+  raw_scaled_bbox_mm?: ScanModelBboxMm;
   bbox_mm: ScanModelBboxMm;
+  pose_rotation_deg?: [number, number, number];
+  pose_applied?: boolean;
   unit_check: ScanUnitCheck;
   preview_mesh: ScanPreviewMesh | null;
 }
@@ -100,6 +139,14 @@ export interface TaskScanModel {
   is_demo: boolean;
   imported_at: string;
   updated_at: string;
+  pose_rotation_x_deg: number;
+  pose_rotation_y_deg: number;
+  pose_rotation_z_deg: number;
+  pose_source: "none" | "auto" | "manual";
+  upright_length_mm: number | null;
+  upright_width_mm: number | null;
+  upright_height_mm: number | null;
+  pose_confirmed_at: string | null;
 }
 
 export interface MatchingScanModelSummary {
@@ -121,6 +168,54 @@ export interface ScanModelInspectResponse {
 export interface ScanModelWithPreviewResponse {
   model: TaskScanModel;
   inspect: ScanModelInspectPayload;
+}
+
+export interface SaveScanModelPoseInput {
+  model_id: number;
+  rotation_x_deg: number;
+  rotation_y_deg: number;
+  rotation_z_deg: number;
+  source: "auto" | "manual";
+  backfill_task_dims?: boolean;
+}
+
+export interface TaskDimsBackfillSummary {
+  length_mm: number | null;
+  width_mm: number | null;
+  height_mm: number | null;
+  model_mm?: {
+    length_x_mm: number;
+    width_y_mm: number;
+    height_z_mm: number;
+  };
+}
+
+export interface SaveScanModelPoseResponse extends ScanModelWithPreviewResponse {
+  dims_backfilled: boolean;
+  task_dims_mm: TaskDimsBackfillSummary | null;
+}
+
+export interface ResetScanModelPoseResponse extends ScanModelWithPreviewResponse {
+  dims_restored: boolean;
+  task_dims_mm: {
+    length_mm: number | null;
+    width_mm: number | null;
+    height_mm: number | null;
+  } | null;
+}
+
+export interface ApplyThreePointPoseInput {
+  model_id: number;
+  points_mm: [number, number, number][];
+  backfill_task_dims?: boolean;
+}
+
+export interface ApplyThreePointPoseResponse extends ScanModelWithPreviewResponse {
+  angles_deg: [number, number, number];
+  plane_normal_current: [number, number, number];
+  triangle_area_mm2: number;
+  dims_backfilled: boolean;
+  task_dims_mm: TaskDimsBackfillSummary | null;
 }
 
 export interface CreateTaskAndImportScanResponse {
@@ -393,5 +488,222 @@ export async function listenScanWatchDetected(
     for (const fn of cleanups) {
       fn();
     }
+  };
+}
+
+
+export function effectiveModelDims(model: {
+  pose_source?: string;
+  upright_length_mm?: number | null;
+  upright_width_mm?: number | null;
+  upright_height_mm?: number | null;
+  length_x_mm: number;
+  width_y_mm: number;
+  height_z_mm: number;
+}): { length_x_mm: number; width_y_mm: number; height_z_mm: number } {
+  if (
+    model.pose_source &&
+    model.pose_source !== "none" &&
+    typeof model.upright_length_mm === "number" &&
+    typeof model.upright_width_mm === "number" &&
+    typeof model.upright_height_mm === "number"
+  ) {
+    return {
+      length_x_mm: model.upright_length_mm,
+      width_y_mm: model.upright_width_mm,
+      height_z_mm: model.upright_height_mm,
+    };
+  }
+  return {
+    length_x_mm: model.length_x_mm,
+    width_y_mm: model.width_y_mm,
+    height_z_mm: model.height_z_mm,
+  };
+}
+
+export function effectiveModelBbox(model: {
+  pose_source?: string;
+  upright_length_mm?: number | null;
+  upright_width_mm?: number | null;
+  upright_height_mm?: number | null;
+  length_x_mm: number;
+  width_y_mm: number;
+  height_z_mm: number;
+  bbox_min_x_mm: number;
+  bbox_min_y_mm: number;
+  bbox_min_z_mm: number;
+  bbox_max_x_mm: number;
+  bbox_max_y_mm: number;
+  bbox_max_z_mm: number;
+}): ScanModelBboxMm {
+  const d = effectiveModelDims(model);
+  if (d.length_x_mm === model.length_x_mm && d.width_y_mm === model.width_y_mm && d.height_z_mm === model.height_z_mm) {
+    return {
+      min_x_mm: model.bbox_min_x_mm,
+      min_y_mm: model.bbox_min_y_mm,
+      min_z_mm: model.bbox_min_z_mm,
+      max_x_mm: model.bbox_max_x_mm,
+      max_y_mm: model.bbox_max_y_mm,
+      max_z_mm: model.bbox_max_z_mm,
+      ...d,
+    };
+  }
+  return {
+    min_x_mm: -d.length_x_mm / 2,
+    min_y_mm: -d.width_y_mm / 2,
+    min_z_mm: 0,
+    max_x_mm: d.length_x_mm / 2,
+    max_y_mm: d.width_y_mm / 2,
+    max_z_mm: d.height_z_mm,
+    ...d,
+  };
+}
+
+export async function suggestScanModelPose(modelId: number): Promise<ScanModelPoseSuggestion> {
+  return invoke<ScanModelPoseSuggestion>("suggest_scan_model_pose", { modelId });
+}
+
+export async function saveScanModelPose(
+  input: SaveScanModelPoseInput
+): Promise<SaveScanModelPoseResponse> {
+  return invoke<SaveScanModelPoseResponse>("save_scan_model_pose", { input });
+}
+
+export async function applyScanModelThreePointPose(
+  input: ApplyThreePointPoseInput
+): Promise<ApplyThreePointPoseResponse> {
+  return invoke<ApplyThreePointPoseResponse>("apply_scan_model_three_point_pose", { input });
+}
+
+export async function resetScanModelPose(
+  modelId: number,
+  actor?: string
+): Promise<ResetScanModelPoseResponse> {
+  return invoke<ResetScanModelPoseResponse>("reset_scan_model_pose", {
+    modelId,
+    actor: actor ?? null,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Pose rotation helpers (must stay identical to sidecar R = Rz @ Ry @ Rx)
+// ---------------------------------------------------------------------------
+
+export type Matrix3 = [number, number, number, number, number, number, number, number, number];
+
+export function rotationMatrixFromXyzDeg(angles: [number, number, number]): Matrix3 {
+  const [rxDeg, ryDeg, rzDeg] = angles;
+  const rx = (rxDeg * Math.PI) / 180;
+  const ry = (ryDeg * Math.PI) / 180;
+  const rz = (rzDeg * Math.PI) / 180;
+  const cx = Math.cos(rx);
+  const sx = Math.sin(rx);
+  const cy = Math.cos(ry);
+  const sy = Math.sin(ry);
+  const cz = Math.cos(rz);
+  const sz = Math.sin(rz);
+  // Rz @ Ry @ Rx, row-major
+  return [
+    cz * cy,
+    cz * sy * sx - sz * cx,
+    cz * sy * cx + sz * sx,
+    sz * cy,
+    sz * sy * sx + cz * cx,
+    sz * sy * cx - cz * sx,
+    -sy,
+    cy * sx,
+    cy * cx,
+  ];
+}
+
+export function transposeMatrix3(m: Matrix3): Matrix3 {
+  return [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
+}
+
+export function multiplyMatrix3(a: Matrix3, b: Matrix3): Matrix3 {
+  const out = new Array<number>(9).fill(0);
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      out[r * 3 + c] =
+        a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+    }
+  }
+  return out as Matrix3;
+}
+
+/**
+ * Preview meshes returned from backend already include the saved pose rotation.
+ * Delta rotation transforms saved pose -> draft pose: R_draft @ R_saved^T.
+ */
+export function computePoseDeltaMatrix(
+  draftAngles: [number, number, number],
+  savedAngles: [number, number, number]
+): Matrix3 {
+  const rDraft = rotationMatrixFromXyzDeg(draftAngles);
+  const rSaved = rotationMatrixFromXyzDeg(savedAngles);
+  return multiplyMatrix3(rDraft, transposeMatrix3(rSaved));
+}
+
+const decodedPreviewVertices = new WeakMap<ScanPreviewMesh, Float32Array>();
+
+function decodePreviewVerts(mesh: ScanPreviewMesh): Float32Array {
+  const cached = decodedPreviewVertices.get(mesh);
+  if (cached) return cached;
+  const binary = window.atob(mesh.vertices_f32_b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const verts = new Float32Array(bytes.buffer);
+  decodedPreviewVertices.set(mesh, verts);
+  return verts;
+}
+
+export function computeRotatedPreviewBbox(
+  mesh: ScanPreviewMesh | null | undefined,
+  deltaMatrix: Matrix3
+): ScanModelBboxMm | null {
+  if (!mesh) return null;
+  const verts = decodePreviewVerts(mesh);
+  const count = Math.floor(verts.length / 3);
+  if (count <= 0) return null;
+  const m = deltaMatrix;
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const x = verts[i * 3];
+    const y = verts[i * 3 + 1];
+    const z = verts[i * 3 + 2];
+    const rx = m[0] * x + m[1] * y + m[2] * z;
+    const ry = m[3] * x + m[4] * y + m[5] * z;
+    const rz = m[6] * x + m[7] * y + m[8] * z;
+    if (rx < minX) minX = rx;
+    if (rx > maxX) maxX = rx;
+    if (ry < minY) minY = ry;
+    if (ry > maxY) maxY = ry;
+    if (rz < minZ) minZ = rz;
+    if (rz > maxZ) maxZ = rz;
+  }
+  const lx = maxX - minX;
+  const wy = maxY - minY;
+  const hz = maxZ - minZ;
+  // Recenter XY and put base at Z=0 for display consistency.
+  const ox = -(minX + maxX) * 0.5;
+  const oy = -(minY + maxY) * 0.5;
+  const oz = -minZ;
+  return {
+    min_x_mm: Number((minX + ox).toFixed(3)),
+    min_y_mm: Number((minY + oy).toFixed(3)),
+    min_z_mm: Number((minZ + oz).toFixed(3)),
+    max_x_mm: Number((maxX + ox).toFixed(3)),
+    max_y_mm: Number((maxY + oy).toFixed(3)),
+    max_z_mm: Number((maxZ + oz).toFixed(3)),
+    length_x_mm: Number(lx.toFixed(3)),
+    width_y_mm: Number(wy.toFixed(3)),
+    height_z_mm: Number(hz.toFixed(3)),
   };
 }

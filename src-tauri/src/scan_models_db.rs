@@ -42,6 +42,16 @@ pub struct TaskScanModel {
     pub is_demo: bool,
     pub imported_at: String,
     pub updated_at: String,
+    // Non-destructive pose stored as XYZ rotation (degrees); original file is never rewritten.
+    pub pose_rotation_x_deg: f64,
+    pub pose_rotation_y_deg: f64,
+    pub pose_rotation_z_deg: f64,
+    /// "none" (raw import orientation) | "auto" (confirmed auto suggestion) | "manual"
+    pub pose_source: String,
+    pub upright_length_mm: Option<f64>,
+    pub upright_width_mm: Option<f64>,
+    pub upright_height_mm: Option<f64>,
+    pub pose_confirmed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,11 +99,32 @@ pub struct PersistedScanWatchSettings {
     pub watch_dir: String,
 }
 
+
+trait ScanModelActorExt {
+    fn assignee_or_empty(&self, conn: &Connection) -> Result<String, String>;
+}
+
+impl ScanModelActorExt for TaskScanModel {
+    fn assignee_or_empty(&self, conn: &Connection) -> Result<String, String> {
+        let assignee: Option<String> = conn
+            .query_row(
+                "SELECT assignee FROM packaging_tasks WHERE id = ?1",
+                params![self.task_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("查询任务负责人失败：{err}"))?;
+        Ok(assignee.unwrap_or_default())
+    }
+}
+
 const SCAN_MODEL_COLUMNS: &str = "id, task_id, version_no, is_active, source_filename, source_path, \
     stored_path, file_format, file_size_bytes, scanner_model, vertex_count, face_count, \
     unit_scale_factor, unit_note, raw_length_x_mm, raw_width_y_mm, raw_height_z_mm, \
     length_x_mm, width_y_mm, height_z_mm, bbox_min_x_mm, bbox_min_y_mm, bbox_min_z_mm, \
-    bbox_max_x_mm, bbox_max_y_mm, bbox_max_z_mm, is_demo, imported_at, updated_at";
+    bbox_max_x_mm, bbox_max_y_mm, bbox_max_z_mm, is_demo, imported_at, updated_at, \
+    pose_rotation_x_deg, pose_rotation_y_deg, pose_rotation_z_deg, pose_source, \
+    upright_length_mm, upright_width_mm, upright_height_mm, pose_confirmed_at";
 
 fn row_to_scan_model(row: &Row<'_>) -> rusqlite::Result<TaskScanModel> {
     Ok(TaskScanModel {
@@ -126,6 +157,14 @@ fn row_to_scan_model(row: &Row<'_>) -> rusqlite::Result<TaskScanModel> {
         is_demo: row.get::<_, i64>(26)? != 0,
         imported_at: row.get(27)?,
         updated_at: row.get(28)?,
+        pose_rotation_x_deg: row.get(29)?,
+        pose_rotation_y_deg: row.get(30)?,
+        pose_rotation_z_deg: row.get(31)?,
+        pose_source: row.get(32)?,
+        upright_length_mm: row.get(33)?,
+        upright_width_mm: row.get(34)?,
+        upright_height_mm: row.get(35)?,
+        pose_confirmed_at: row.get(36)?,
     })
 }
 
@@ -312,6 +351,14 @@ pub fn save_task_scan_model_conn(
                      bbox_max_y_mm = ?21,
                      bbox_max_z_mm = ?22,
                      is_demo = ?23,
+                     pose_rotation_x_deg = 0.0,
+                     pose_rotation_y_deg = 0.0,
+                     pose_rotation_z_deg = 0.0,
+                     pose_source = 'none',
+                     upright_length_mm = NULL,
+                     upright_width_mm = NULL,
+                     upright_height_mm = NULL,
+                     pose_confirmed_at = NULL,
                      imported_at = datetime('now'),
                      updated_at = datetime('now')
                  WHERE id = ?24",
@@ -580,4 +627,265 @@ pub fn delete_scan_model_conn(conn: &mut Connection, model_id: i64) -> Result<St
     tx.commit()
         .map_err(|err| format!("提交删除模型事务失败：{err}"))?;
     Ok(existing.stored_path)
+}
+
+
+/// Persist a confirmed pose rotation (non-destructive; never modifies scan files).
+/// ``source`` must be "auto" or "manual".
+pub fn save_scan_model_pose_conn(
+    conn: &mut Connection,
+    model_id: i64,
+    rotation_x_deg: f64,
+    rotation_y_deg: f64,
+    rotation_z_deg: f64,
+    source: &str,
+    upright_length_mm: f64,
+    upright_width_mm: f64,
+    upright_height_mm: f64,
+    actor: &str,
+) -> Result<TaskScanModel, String> {
+    let source_norm = source.trim().to_ascii_lowercase();
+    if source_norm != "auto" && source_norm != "manual" {
+        return Err(format!("不支持的姿态来源：{source}（仅支持 auto / manual）"));
+    }
+    for (val, label) in [
+        (rotation_x_deg, "X 轴角度"),
+        (rotation_y_deg, "Y 轴角度"),
+        (rotation_z_deg, "Z 轴角度"),
+    ] {
+        if !val.is_finite() || val.abs() > 3600.0 {
+            return Err(format!("{label}必须为 ±3600° 以内的有限数值"));
+        }
+    }
+    for (val, label) in [
+        (upright_length_mm, "摆正后长 (X)"),
+        (upright_width_mm, "摆正后宽 (Y)"),
+        (upright_height_mm, "摆正后高 (Z)"),
+    ] {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(format!("{label}必须为大于 0 的毫米数值"));
+        }
+    }
+    let existing = get_scan_model_conn(conn, model_id)?;
+    let (_, _, _, is_locked) = get_task_dims_mm_conn(conn, existing.task_id)?;
+    if is_locked {
+        return Err("当前任务已定稿锁定，不能修改扫描模型姿态；请先「新建版本」。".to_string());
+    }
+    let effective_actor = if actor.trim().is_empty() {
+        existing.assignee_or_empty(conn)?
+    } else {
+        actor.trim().to_string()
+    };
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("开启扫描模型姿态事务失败：{err}"))?;
+    tx.execute(
+        "UPDATE task_scan_models
+         SET pose_rotation_x_deg = ?1,
+             pose_rotation_y_deg = ?2,
+             pose_rotation_z_deg = ?3,
+             pose_source = ?4,
+             upright_length_mm = ?5,
+             upright_width_mm = ?6,
+             upright_height_mm = ?7,
+             pose_confirmed_at = datetime('now'),
+             updated_at = datetime('now')
+         WHERE id = ?8",
+        params![
+            rotation_x_deg,
+            rotation_y_deg,
+            rotation_z_deg,
+            source_norm,
+            upright_length_mm,
+            upright_width_mm,
+            upright_height_mm,
+            model_id,
+        ],
+    )
+    .map_err(|err| format!("保存扫描模型姿态失败：{err}"))?;
+
+    let details = json!({
+        "model_id": model_id,
+        "pose_source": source_norm,
+        "pose_rotation_deg": [rotation_x_deg, rotation_y_deg, rotation_z_deg],
+        "upright_length_mm": upright_length_mm,
+        "upright_width_mm": upright_width_mm,
+        "upright_height_mm": upright_height_mm,
+    })
+    .to_string();
+    insert_audit_log_conn(
+        &tx,
+        existing.task_id,
+        "scan_pose_saved",
+        &effective_actor,
+        "",
+        "",
+        &format!(
+            "确认扫描模型 {} v{} 摆正姿态（{}，X {:.1}° / Y {:.1}° / Z {:.1}°，摆正后 {:.1}×{:.1}×{:.1} mm）",
+            existing.source_filename,
+            existing.version_no,
+            if source_norm == "auto" { "自动建议" } else { "手动微调" },
+            rotation_x_deg,
+            rotation_y_deg,
+            rotation_z_deg,
+            upright_length_mm,
+            upright_width_mm,
+            upright_height_mm,
+        ),
+        Some(&details),
+    )?;
+    tx.commit()
+        .map_err(|err| format!("提交扫描模型姿态事务失败：{err}"))?;
+    get_scan_model_conn(conn, model_id)
+}
+
+/// Reset stored pose back to original raw import orientation. Returns (old_model, new_model).
+pub fn reset_scan_model_pose_conn(
+    conn: &mut Connection,
+    model_id: i64,
+    actor: &str,
+) -> Result<(TaskScanModel, TaskScanModel), String> {
+    let existing = get_scan_model_conn(conn, model_id)?;
+    let (_, _, _, is_locked) = get_task_dims_mm_conn(conn, existing.task_id)?;
+    if is_locked {
+        return Err("当前任务已定稿锁定，不能重置扫描模型姿态；请先「新建版本」。".to_string());
+    }
+    let effective_actor = if actor.trim().is_empty() {
+        existing.assignee_or_empty(conn)?
+    } else {
+        actor.trim().to_string()
+    };
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("开启重置姿态事务失败：{err}"))?;
+    tx.execute(
+        "UPDATE task_scan_models
+         SET pose_rotation_x_deg = 0.0,
+             pose_rotation_y_deg = 0.0,
+             pose_rotation_z_deg = 0.0,
+             pose_source = 'none',
+             upright_length_mm = NULL,
+             upright_width_mm = NULL,
+             upright_height_mm = NULL,
+             pose_confirmed_at = NULL,
+             updated_at = datetime('now')
+         WHERE id = ?1",
+        params![model_id],
+    )
+    .map_err(|err| format!("重置扫描模型姿态失败：{err}"))?;
+
+    let details = json!({
+        "model_id": model_id,
+        "previous_pose_source": existing.pose_source,
+        "previous_pose_rotation_deg": [
+            existing.pose_rotation_x_deg,
+            existing.pose_rotation_y_deg,
+            existing.pose_rotation_z_deg,
+        ],
+        "previous_upright_mm": [
+            existing.upright_length_mm,
+            existing.upright_width_mm,
+            existing.upright_height_mm,
+        ],
+    })
+    .to_string();
+    insert_audit_log_conn(
+        &tx,
+        existing.task_id,
+        "scan_pose_reset",
+        &effective_actor,
+        "",
+        "",
+        &format!(
+            "重置扫描模型 {} v{} 姿态，恢复原始导入方向",
+            existing.source_filename, existing.version_no
+        ),
+        Some(&details),
+    )?;
+    tx.commit()
+        .map_err(|err| format!("提交重置姿态事务失败：{err}"))?;
+    let updated = get_scan_model_conn(conn, model_id)?;
+    Ok((existing, updated))
+}
+
+/// Backfill explicit upright/restored dimensions to the packaging task and record audit log.
+pub fn backfill_task_dims_conn(
+    conn: &mut Connection,
+    task_id: i64,
+    model_id: i64,
+    length_mm: f64,
+    width_mm: f64,
+    height_mm: f64,
+    actor: &str,
+    reason_label: &str,
+) -> Result<crate::tasks_db::TaskDetail, String> {
+    for (val, label) in [
+        (length_mm, "回填长 (X)"),
+        (width_mm, "回填宽 (Y)"),
+        (height_mm, "回填高 (Z)"),
+    ] {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(format!("{label}必须为大于 0 的毫米数值"));
+        }
+    }
+    let model = get_scan_model_conn(conn, model_id)?;
+    if model.task_id != task_id {
+        return Err("指定三维模型不属于当前任务。".to_string());
+    }
+    let existing = crate::tasks_db::get_task_conn(conn, task_id)?;
+    if existing.is_locked {
+        return Err(format!(
+            "任务 {} (v{}) 已定稿锁定，不能回填尺寸；请先新建版本。",
+            existing.task_code, existing.version_no
+        ));
+    }
+    let input = crate::tasks_db::TaskInput {
+        artifact_name: existing.artifact_name.clone(),
+        task_code: existing.task_code.clone(),
+        artifact_type: existing.artifact_type.clone(),
+        length_mm: Some(length_mm),
+        width_mm: Some(width_mm),
+        height_mm: Some(height_mm),
+        weight_g: existing.weight_g,
+        packaging_level: existing.packaging_level.clone(),
+        status: existing.status.clone(),
+        assignee: existing.assignee.clone(),
+        notes: existing.notes.clone(),
+        orientation_notes: existing.orientation_notes.clone(),
+        orientation_decided_by: existing.orientation_decided_by.clone(),
+        material_id: existing.material_id,
+        equipment_id: existing.equipment_id,
+    };
+    let _ = crate::tasks_db::update_task_conn(conn, task_id, &input)?;
+
+    let effective_actor = if actor.trim().is_empty() {
+        existing.assignee.as_str()
+    } else {
+        actor.trim()
+    };
+    let details = json!({
+        "model_id": model_id,
+        "source_filename": model.source_filename,
+        "length_mm": length_mm,
+        "width_mm": width_mm,
+        "height_mm": height_mm,
+        "previous_length_mm": existing.length_mm,
+        "previous_width_mm": existing.width_mm,
+        "previous_height_mm": existing.height_mm,
+    })
+    .to_string();
+    insert_audit_log_conn(
+        conn,
+        task_id,
+        "scan_dims_backfilled",
+        effective_actor,
+        "",
+        "",
+        &format!(
+            "{}：{}（长 {:.1} × 宽 {:.1} × 高 {:.1} mm）",
+            reason_label, model.source_filename, length_mm, width_mm, height_mm
+        ),
+        Some(&details),
+    )?;
+    crate::tasks_db::get_task_detail_conn(conn, task_id)
 }
