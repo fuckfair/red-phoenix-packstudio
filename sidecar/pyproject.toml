@@ -1,6 +1,6 @@
 [project]
 name = "packstudio-sidecar"
-version = "1.0.0"
+version = "1.1.0"
 description = "PackStudio Python geometry computation sidecar"
 requires-python = "==3.13.17"
 dependencies = [

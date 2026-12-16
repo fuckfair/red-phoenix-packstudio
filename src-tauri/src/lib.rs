@@ -5167,7 +5167,7 @@ os._exit(137)
             assert_eq!(cfg.mode_label(), "bundled_runtime");
             let bundled_mgr = SidecarManager::from_config(cfg);
             let ver = bundled_mgr.get_version().expect("bundled sidecar RPC");
-            assert_eq!(ver.version, "1.0.0");
+            assert_eq!(ver.version, env!("CARGO_PKG_VERSION"));
             assert_eq!(ver.unit, "mm");
             bundled_mgr.shutdown();
         }
