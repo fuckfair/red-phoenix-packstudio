@@ -687,8 +687,10 @@ onMounted(() => {
   display: flex;
   flex: 1;
   width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
   min-height: 0;
+  margin: 0 auto;
   overflow: hidden;
   background: var(--bg-app);
 }
@@ -773,6 +775,8 @@ onMounted(() => {
 
 .mat-table {
   width: 100%;
+  min-width: 980px;
+  table-layout: fixed;
   border-collapse: collapse;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -780,6 +784,17 @@ onMounted(() => {
   overflow: hidden;
   font-size: var(--text-base);
 }
+
+.mat-table th:nth-child(1) { width: auto; }
+.mat-table th:nth-child(2) { width: 78px; }
+.mat-table th:nth-child(3) { width: 170px; }
+.mat-table th:nth-child(4) { width: 100px; }
+.mat-table th:nth-child(5) { width: 100px; }
+.mat-table th:nth-child(6) { width: 150px; }
+.mat-table th:nth-child(7) { width: 58px; }
+.mat-table th:nth-child(8) { width: 180px; }
+.mat-table th:nth-child(9) { width: 78px; }
+.mat-table td { overflow-wrap: anywhere; }
 
 .mat-table th {
   text-align: left;

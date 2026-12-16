@@ -22,6 +22,7 @@ const TYPE_LABELS: Record<EquipmentType, string> = {
   cnc_mill: "数控铣",
   laser: "激光",
   outsource: "外协",
+  scanner: "三维扫描仪",
 };
 
 const OUTPUT_LABELS: Record<EquipmentOutputFormat, string> = {
@@ -69,7 +70,21 @@ function toTrimmedString(value: unknown): string {
 }
 
 // Enforce equipment type constraints when type changes in form
-watch(formType, (nextType) => {
+watch(formType, (nextType, prevType) => {
+  if (nextType === "scanner") {
+    formOutputFormat.value = "none";
+    formBedLengthMm.value = 0;
+    formBedWidthMm.value = 0;
+    formMaxThicknessMm.value = 0;
+    formKerfMm.value = 0;
+    return;
+  }
+  if (prevType === "scanner" && Number(formBedLengthMm.value) <= 0) {
+    formBedLengthMm.value = 2500;
+    formBedWidthMm.value = 1600;
+    formMaxThicknessMm.value = 50;
+    formKerfMm.value = 0.2;
+  }
   if (nextType === "cnc_mill") {
     formOutputFormat.value = "none";
   } else if (nextType === "outsource" && formOutputFormat.value === "none") {
@@ -121,7 +136,10 @@ function populateFormFromEquipment(item: EquipmentProfile): void {
   formBedWidthMm.value = item.bed_width_mm;
   formMaxThicknessMm.value = item.max_thickness_mm;
   formKerfMm.value = item.kerf_mm;
-  formOutputFormat.value = item.equipment_type === "cnc_mill" ? "none" : item.output_format;
+  formOutputFormat.value =
+    item.equipment_type === "cnc_mill" || item.equipment_type === "scanner"
+      ? "none"
+      : item.output_format;
   formStatus.value = item.status;
   errorMessage.value = null;
   noticeMessage.value = null;
@@ -173,6 +191,19 @@ function buildPayload(): EquipmentInput {
   const name = toTrimmedString(formName.value);
   if (!name) {
     throw new Error("请填写设备名称。");
+  }
+  if (formType.value === "scanner") {
+    return {
+      name,
+      equipment_type: "scanner",
+      model: toTrimmedString(formModel.value),
+      bed_length_mm: 0,
+      bed_width_mm: 0,
+      max_thickness_mm: 0,
+      kerf_mm: 0,
+      output_format: "none",
+      status: formStatus.value,
+    };
   }
   const bedLengthMm = parsePositiveMm(formBedLengthMm.value, "台面长度");
   const bedWidthMm = parsePositiveMm(formBedWidthMm.value, "台面宽度");
@@ -305,6 +336,7 @@ onMounted(() => {
             <option value="cnc_mill">数控铣</option>
             <option value="laser">激光</option>
             <option value="outsource">外协</option>
+            <option value="scanner">三维扫描仪</option>
           </select>
 
           <select v-model="filterStatus" class="filter-select" aria-label="按设备状态筛选">
@@ -358,6 +390,9 @@ onMounted(() => {
                   <span v-if="item.equipment_type === 'cnc_mill'" class="inline-info-tag">
                     不生成刀路
                   </span>
+                  <span v-if="item.equipment_type === 'scanner'" class="inline-info-tag">
+                    扫描仪档案
+                  </span>
                 </div>
                 <div class="cell-sub">{{ item.model || "未填型号" }}</div>
               </td>
@@ -365,10 +400,19 @@ onMounted(() => {
                 <span class="type-pill">{{ TYPE_LABELS[item.equipment_type] }}</span>
               </td>
               <td class="num-cell">
-                {{ item.bed_length_mm.toFixed(0) }} × {{ item.bed_width_mm.toFixed(0) }} mm
+                <template v-if="item.equipment_type === 'scanner'">—</template>
+                <template v-else>
+                  {{ item.bed_length_mm.toFixed(0) }} × {{ item.bed_width_mm.toFixed(0) }} mm
+                </template>
               </td>
-              <td class="num-cell">{{ item.max_thickness_mm.toFixed(1) }} mm</td>
-              <td class="num-cell">{{ item.kerf_mm.toFixed(2) }} mm</td>
+              <td class="num-cell">
+                <template v-if="item.equipment_type === 'scanner'">—</template>
+                <template v-else>{{ item.max_thickness_mm.toFixed(1) }} mm</template>
+              </td>
+              <td class="num-cell">
+                <template v-if="item.equipment_type === 'scanner'">—</template>
+                <template v-else>{{ item.kerf_mm.toFixed(2) }} mm</template>
+              </td>
               <td>
                 <span class="fmt-pill">{{ OUTPUT_LABELS[item.output_format] }}</span>
               </td>
@@ -396,7 +440,7 @@ onMounted(() => {
           <h3 class="editor-title">
             {{ isCreatingNew ? "新建设备档案" : `编辑设备档案 #${editingId ?? ""}` }}
           </h3>
-          <p class="editor-sub">内置占位档案：振动刀-默认（DXF）、外协-默认（外协包）· 单位 mm</p>
+          <p class="editor-sub">内置占位档案：振动刀-默认（DXF）、外协-默认（外协包）及 POP 4 / POP 3 Plus / 创想 Otter / 创想 Raptor / 先临 EinScan 扫描仪档案 · 单位 mm</p>
         </div>
         <span :class="['status-pill', `status-${formStatus}`]">
           {{ STATUS_LABELS[formStatus] }}
@@ -411,6 +455,11 @@ onMounted(() => {
       <div v-if="formType === 'cnc_mill'" class="info-banner">
         <strong>约束说明（数控铣）：</strong>
         数控铣设备当前<strong>仅建档案、不生成刀路（G-code）</strong>，输出格式已锁定为「仅建档案（不生成刀路）」。
+      </div>
+
+      <div v-if="formType === 'scanner'" class="info-banner">
+        <strong>三维扫描仪档案：</strong>
+        仅用于新建向导 / 任务三维扫描面板 / 监听目录导入时选择绑定扫描仪型号，不参与排版与刀路计算，也无需填写台面尺寸。
       </div>
 
       <div v-if="errorMessage" class="alert-err">{{ errorMessage }}</div>
@@ -437,6 +486,7 @@ onMounted(() => {
               <option value="cnc_mill">数控铣</option>
               <option value="laser">激光</option>
               <option value="outsource">外协</option>
+              <option value="scanner">三维扫描仪</option>
             </select>
           </div>
 
@@ -451,16 +501,23 @@ onMounted(() => {
         </div>
 
         <div class="form-field">
-          <label class="field-label" for="eq-model">型号 / 备注</label>
+          <label class="field-label" for="eq-model">
+            {{ formType === "scanner" ? "扫描仪型号 / 品牌" : "型号 / 备注" }}
+          </label>
           <input
             id="eq-model"
             v-model="formModel"
             type="text"
             class="text-input"
-            placeholder="例如 Zünd G3 / 经纬 CB03 / 外协加工厂 A"
+            :placeholder="
+              formType === 'scanner'
+                ? '例如 POP 4 / Otter / EinScan'
+                : '例如 Zünd G3 / 经纬 CB03 / 外协加工厂 A'
+            "
           />
         </div>
 
+        <template v-if="formType !== 'scanner'">
         <div class="form-grid-2">
           <div class="form-field">
             <label class="field-label" for="eq-bed-len">台面长度 (X, mm) *</label>
@@ -544,6 +601,7 @@ onMounted(() => {
             <option value="none">仅建档案（不生成刀路）</option>
           </select>
         </div>
+        </template>
 
         <div class="form-actions">
           <button type="submit" class="btn btn-primary btn-grow" :disabled="saving">
@@ -606,8 +664,10 @@ onMounted(() => {
   display: flex;
   flex: 1;
   width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
   min-height: 0;
+  margin: 0 auto;
   overflow: hidden;
   background: var(--bg-app);
 }
@@ -692,6 +752,8 @@ onMounted(() => {
 
 .eq-table {
   width: 100%;
+  min-width: 860px;
+  table-layout: fixed;
   border-collapse: collapse;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -699,6 +761,15 @@ onMounted(() => {
   overflow: hidden;
   font-size: var(--text-base);
 }
+
+.eq-table th:nth-child(1) { width: auto; }
+.eq-table th:nth-child(2) { width: 104px; }
+.eq-table th:nth-child(3) { width: 140px; }
+.eq-table th:nth-child(4) { width: 104px; }
+.eq-table th:nth-child(5) { width: 100px; }
+.eq-table th:nth-child(6) { width: 138px; }
+.eq-table th:nth-child(7) { width: 88px; }
+.eq-table td { overflow-wrap: anywhere; }
 
 .eq-table th {
   text-align: left;

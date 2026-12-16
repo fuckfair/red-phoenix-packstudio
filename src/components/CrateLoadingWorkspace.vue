@@ -1914,8 +1914,10 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
   min-height: 0;
+  margin: 0 auto;
   background: var(--bg-app);
 }
 
@@ -2610,8 +2612,14 @@ onMounted(() => {
 
 .data-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--text-base);
+}
+
+.data-table th,
+.data-table td {
+  overflow-wrap: anywhere;
 }
 
 .data-table th,

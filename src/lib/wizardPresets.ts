@@ -281,6 +281,7 @@ export interface WizardDraftState {
   savedAt: string;
   step: number;
   presetKey: ArtifactPresetKey | null;
+  captureMode?: "photo" | "scan";
   taskId: number | null;
   projectId: number | null;
   params: WizardAdvancedParams;

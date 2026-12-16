@@ -9,6 +9,9 @@
 :root {
   color-scheme: light;
 
+  /* --- Layout: centered max content width for full-screen wide windows --- */
+  --page-max-width: 1680px;
+
   /* --- Brand Surfaces (Light) --- */
   --bg-app: #faf6f0;
   --bg-surface: #fffdf9;

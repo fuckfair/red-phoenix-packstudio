@@ -620,6 +620,7 @@ fn resolve_default_equipment_id(
     let default_id: Option<i64> = conn
         .query_row(
             "SELECT id FROM equipment_profiles
+             WHERE equipment_type != 'scanner'
              ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,
                       CASE WHEN name = '振动刀-默认' THEN 0 ELSE 1 END,
                       id ASC

@@ -26,6 +26,13 @@ pub const STD_EQ_CNC: &str = "数控铣-默认";
 pub const STD_EQ_LASER: &str = "激光切割机-默认";
 pub const STD_EQ_OUTSOURCE: &str = "外协-默认";
 
+pub const STD_SCANNER_POP4: &str = "POP 4";
+pub const STD_SCANNER_POP3_PLUS: &str = "POP 3 Plus";
+pub const STD_SCANNER_OTTER: &str = "创想 Otter";
+pub const STD_SCANNER_RAPTOR: &str = "创想 Raptor";
+pub const STD_SCANNER_EINSCAN: &str = "先临 EinScan";
+
+
 pub const STD_CRATE_SMALL: &str = "标准木箱-小型";
 pub const STD_CRATE_MEDIUM: &str = "标准木箱-中型";
 pub const STD_CRATE_LARGE: &str = "标准木箱-大型";
@@ -246,6 +253,66 @@ fn standard_equipment_specs() -> [StandardEquipmentSpec; 4] {
     ]
 }
 
+fn standard_scanner_specs() -> [StandardEquipmentSpec; 5] {
+    [
+        StandardEquipmentSpec {
+            name: STD_SCANNER_POP4,
+            equipment_type: "scanner",
+            model: "POP 4",
+            bed_length_mm: 0.0,
+            bed_width_mm: 0.0,
+            max_thickness_mm: 0.0,
+            kerf_mm: 0.0,
+            output_format: "none",
+            status: "active",
+        },
+        StandardEquipmentSpec {
+            name: STD_SCANNER_POP3_PLUS,
+            equipment_type: "scanner",
+            model: "POP 3 Plus",
+            bed_length_mm: 0.0,
+            bed_width_mm: 0.0,
+            max_thickness_mm: 0.0,
+            kerf_mm: 0.0,
+            output_format: "none",
+            status: "active",
+        },
+        StandardEquipmentSpec {
+            name: STD_SCANNER_OTTER,
+            equipment_type: "scanner",
+            model: "Otter",
+            bed_length_mm: 0.0,
+            bed_width_mm: 0.0,
+            max_thickness_mm: 0.0,
+            kerf_mm: 0.0,
+            output_format: "none",
+            status: "active",
+        },
+        StandardEquipmentSpec {
+            name: STD_SCANNER_RAPTOR,
+            equipment_type: "scanner",
+            model: "Raptor",
+            bed_length_mm: 0.0,
+            bed_width_mm: 0.0,
+            max_thickness_mm: 0.0,
+            kerf_mm: 0.0,
+            output_format: "none",
+            status: "active",
+        },
+        StandardEquipmentSpec {
+            name: STD_SCANNER_EINSCAN,
+            equipment_type: "scanner",
+            model: "EinScan",
+            bed_length_mm: 0.0,
+            bed_width_mm: 0.0,
+            max_thickness_mm: 0.0,
+            kerf_mm: 0.0,
+            output_format: "none",
+            status: "active",
+        },
+    ]
+}
+
 fn standard_crate_specs() -> [StandardCrateSpec; 4] {
     [
         StandardCrateSpec {
@@ -362,7 +429,7 @@ pub fn ensure_standard_defaults_conn(conn: &Connection) -> Result<(i64, i64, i64
     }
 
     let mut eq_created = 0i64;
-    for spec in standard_equipment_specs() {
+    for spec in standard_equipment_specs().into_iter().chain(standard_scanner_specs()) {
         let exists: Option<i64> = conn
             .query_row(
                 "SELECT id FROM equipment_profiles WHERE name = ?1 LIMIT 1",
@@ -523,8 +590,19 @@ pub fn preview_clean_old_data_conn(
         .map_err(|err| format!("统计自定义材料失败：{err}"))?;
     let custom_equipment: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM equipment_profiles WHERE name NOT IN (?1, ?2, ?3, ?4)",
-            params![STD_EQ_KNIFE, STD_EQ_CNC, STD_EQ_LASER, STD_EQ_OUTSOURCE],
+            "SELECT COUNT(*) FROM equipment_profiles
+             WHERE name NOT IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                STD_EQ_KNIFE,
+                STD_EQ_CNC,
+                STD_EQ_LASER,
+                STD_EQ_OUTSOURCE,
+                STD_SCANNER_POP4,
+                STD_SCANNER_POP3_PLUS,
+                STD_SCANNER_OTTER,
+                STD_SCANNER_RAPTOR,
+                STD_SCANNER_EINSCAN
+            ],
             |r| r.get(0),
         )
         .map_err(|err| format!("统计自定义设备失败：{err}"))?;

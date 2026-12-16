@@ -22,6 +22,12 @@ import {
   type ScanPreviewMesh,
   type TaskScanModel,
 } from "../lib/scanTauri";
+import {
+  listScannerEquipment,
+  pickDefaultScannerModel,
+  resolveScannerModelOptions,
+} from "../lib/scannerEquipment";
+import type { EquipmentProfile } from "../lib/tauri";
 
 const props = defineProps<{
   taskId: number;
@@ -36,7 +42,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "db-updated"): void;
-  (e: "model-updated"): void;
+  (e: "model-updated", model?: TaskScanModel): void;
 }>();
 
 const models = ref<TaskScanModel[]>([]);
@@ -59,6 +65,16 @@ const pendingScaleFactor = ref<number>(1.0);
 const pendingUnitNote = ref<string>("mm (原值)");
 const pendingConflictMode = ref<"new_version" | "overwrite">("new_version");
 const scannerModelInput = ref<string>(DEFAULT_SCANNER_MODEL);
+const scannerProfiles = ref<EquipmentProfile[]>([]);
+const scannerModelChoices = computed<string[]>(() =>
+  resolveScannerModelOptions(scannerProfiles.value, scannerModelInput.value)
+);
+
+async function loadScannerProfiles(): Promise<void> {
+  const profiles = await listScannerEquipment();
+  scannerProfiles.value = profiles;
+  scannerModelInput.value = pickDefaultScannerModel(profiles, scannerModelInput.value);
+}
 
 const displayedPreviewMesh = computed<ScanPreviewMesh | null>(() => {
   if (pendingInspect.value) {
@@ -136,6 +152,12 @@ async function loadModelsAndActivePreview(): Promise<void> {
     const chosen = list.find((m) => m.is_active) ?? list[0] ?? null;
     activeModel.value = chosen;
     activeInspect.value = null;
+    if (chosen?.scanner_model && !props.isLocked) {
+      const options = resolveScannerModelOptions(scannerProfiles.value, chosen.scanner_model);
+      if (options.includes(chosen.scanner_model)) {
+        scannerModelInput.value = chosen.scanner_model;
+      }
+    }
     if (chosen) {
       await loadPreviewForModel(chosen.id);
     }
@@ -264,7 +286,7 @@ async function handleConfirmImport(): Promise<void> {
     models.value = await listTaskScanModels(props.taskId);
     noticeMessage.value = `已存入任务：${res.model.source_filename}（v${res.model.version_no} · ${res.model.scanner_model} · ${res.model.length_x_mm.toFixed(1)} × ${res.model.width_y_mm.toFixed(1)} × ${res.model.height_z_mm.toFixed(1)} mm）。`;
     emit("db-updated");
-    emit("model-updated");
+    emit("model-updated", res.model);
   } finally {
     importingFile.value = false;
   }
@@ -296,7 +318,7 @@ async function handleImportDemoBottle(): Promise<void> {
     models.value = await listTaskScanModels(props.taskId);
     noticeMessage.value = `已一键导入合成瓶体演示模型：${res.model.source_filename}（预置 120.0 × 120.0 × 240.0 mm，实测包围盒 ${res.model.length_x_mm.toFixed(1)} × ${res.model.width_y_mm.toFixed(1)} × ${res.model.height_z_mm.toFixed(1)} mm，扫描仪 ${res.model.scanner_model}）。`;
     emit("db-updated");
-    emit("model-updated");
+    emit("model-updated", res.model);
   } finally {
     importingDemo.value = false;
   }
@@ -326,7 +348,7 @@ async function handleDeleteModel(model: TaskScanModel): Promise<void> {
     await loadModelsAndActivePreview();
     noticeMessage.value = `已删除三维模型版本 v${model.version_no}（${model.source_filename}）。`;
     emit("db-updated");
-    emit("model-updated");
+    emit("model-updated", activeModel.value ?? undefined);
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -345,7 +367,7 @@ watch(
 );
 
 onMounted(() => {
-  void loadModelsAndActivePreview();
+  void loadScannerProfiles().then(() => loadModelsAndActivePreview());
 });
 </script>
 
@@ -357,10 +379,10 @@ onMounted(() => {
         <div>
           <h4 class="scan-title">三维扫描模型导入与尺寸核对（mm）</h4>
           <p class="scan-sub">
-            支持 POP 4 / Revo Scan 导出的 STL、OBJ、网格 PLY（点云 PLY 将提示先建网）。本阶段只做导入、预览与包围盒核对。
+            支持 POP 4 / Revo Scan 等设备导出的 STL、OBJ、网格 PLY（点云 PLY 将提示先建网）。扫描仪型号从设备库选择，本阶段只做导入、预览与包围盒核对。
           </p>
         </div>
-        <span class="scanner-badge">扫描仪：{{ scannerModelInput || "POP 4" }}</span>
+        <span class="scanner-badge">扫描仪：{{ scannerModelInput || DEFAULT_SCANNER_MODEL }}</span>
       </div>
 
       <div class="scan-controls">
@@ -387,14 +409,17 @@ onMounted(() => {
         </ActionButton>
 
         <label class="scanner-input-wrap">
-          <span>扫描仪型号</span>
-          <input
+          <span>绑定扫描仪型号（设备库）</span>
+          <select
             v-model="scannerModelInput"
-            type="text"
-            class="scanner-input"
+            class="scanner-select"
+            data-testid="scan-scanner-select"
             :disabled="isLocked"
-            placeholder="POP 4"
-          />
+          >
+            <option v-for="name in scannerModelChoices" :key="name" :value="name">
+              {{ name }}
+            </option>
+          </select>
         </label>
       </div>
 
@@ -732,8 +757,9 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 
+.scanner-select,
 .scanner-input {
-  width: 96px;
+  min-width: 120px;
   padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);

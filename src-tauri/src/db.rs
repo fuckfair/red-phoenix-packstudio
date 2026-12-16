@@ -92,6 +92,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0016_scan_models",
         sql: include_str!("../migrations/0016_scan_models.sql"),
     },
+    Migration {
+        version: 17,
+        name: "0017_scan_equipment",
+        sql: include_str!("../migrations/0017_scan_equipment.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -2392,12 +2397,12 @@ fn validate_equipment_input(input: &EquipmentInput) -> Result<ValidatedEquipment
     }
 
     let equipment_type = match input.equipment_type.trim() {
-        "oscillating_knife" | "cnc_mill" | "laser" | "outsource" => {
+        "oscillating_knife" | "cnc_mill" | "laser" | "outsource" | "scanner" => {
             input.equipment_type.trim().to_string()
         }
         other => {
             return Err(format!(
-                "不支持的设备类型：{other}（仅支持 oscillating_knife/cnc_mill/laser/outsource）"
+                "不支持的设备类型：{other}（仅支持 oscillating_knife/cnc_mill/laser/outsource/scanner）"
             ))
         }
     };
@@ -2411,20 +2416,35 @@ fn validate_equipment_input(input: &EquipmentInput) -> Result<ValidatedEquipment
         }
     };
 
-    if !input.bed_length_mm.is_finite() || input.bed_length_mm <= 0.0 {
-        return Err("台面长度必须为大于 0 的毫米（mm）数值".to_string());
-    }
-    if !input.bed_width_mm.is_finite() || input.bed_width_mm <= 0.0 {
-        return Err("台面宽度必须为大于 0 的毫米（mm）数值".to_string());
-    }
-    if !input.max_thickness_mm.is_finite() || input.max_thickness_mm <= 0.0 {
-        return Err("最大切厚必须为大于 0 的毫米（mm）数值".to_string());
-    }
-    if !input.kerf_mm.is_finite() || input.kerf_mm < 0.0 {
-        return Err("刀宽补偿必须为大于等于 0 的毫米（mm）数值".to_string());
+    // Scanner profiles only store the scanner model/brand; cutting-only fields are unused and may be 0.
+    if equipment_type == "scanner" {
+        if !input.bed_length_mm.is_finite()
+            || input.bed_length_mm < 0.0
+            || !input.bed_width_mm.is_finite()
+            || input.bed_width_mm < 0.0
+            || !input.max_thickness_mm.is_finite()
+            || input.max_thickness_mm < 0.0
+            || !input.kerf_mm.is_finite()
+            || input.kerf_mm < 0.0
+        {
+            return Err("扫描仪档案的辅助尺寸字段必须为大于等于 0 的毫米（mm）数值".to_string());
+        }
+    } else {
+        if !input.bed_length_mm.is_finite() || input.bed_length_mm <= 0.0 {
+            return Err("台面长度必须为大于 0 的毫米（mm）数值".to_string());
+        }
+        if !input.bed_width_mm.is_finite() || input.bed_width_mm <= 0.0 {
+            return Err("台面宽度必须为大于 0 的毫米（mm）数值".to_string());
+        }
+        if !input.max_thickness_mm.is_finite() || input.max_thickness_mm <= 0.0 {
+            return Err("最大切厚必须为大于 0 的毫米（mm）数值".to_string());
+        }
+        if !input.kerf_mm.is_finite() || input.kerf_mm < 0.0 {
+            return Err("刀宽补偿必须为大于等于 0 的毫米（mm）数值".to_string());
+        }
     }
 
-    let output_format = match input.output_format.trim() {
+    let mut output_format = match input.output_format.trim() {
         "dxf" | "outsource_zip" | "none" => input.output_format.trim().to_string(),
         other => {
             return Err(format!(
@@ -2432,6 +2452,10 @@ fn validate_equipment_input(input: &EquipmentInput) -> Result<ValidatedEquipment
             ))
         }
     };
+
+    if equipment_type == "scanner" {
+        output_format = "none".to_string();
+    }
 
     if equipment_type == "cnc_mill" && output_format != "none" {
         return Err(
@@ -2662,14 +2686,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 16);
+        assert_eq!(v1, 17);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 16);
+        assert_eq!(v2, 17);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 16);
-        assert_eq!(status.applied_migrations, 16);
+        assert_eq!(status.schema_version, 17);
+        assert_eq!(status.applied_migrations, 17);
         assert!(!status.sqlite_version.is_empty());
 
         let cal_presets = list_calibration_presets_conn(&conn)
@@ -3073,7 +3097,7 @@ mod tests {
         .unwrap();
 
         let ver = run_migrations(&mut conn).expect("upgrade to latest schema should succeed");
-        assert_eq!(ver, 16);
+        assert_eq!(ver, 17);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects
@@ -3258,9 +3282,15 @@ mod tests {
 
         delete_equipment_conn(&conn, created.id).expect("delete equipment should succeed");
         let remaining = list_equipment_conn(&conn).expect("list equipment should succeed");
-        assert_eq!(remaining.len(), 2);
+        // 2 seed placeholder cutting profiles + 5 built-in 3D scanner profiles from migration 0017.
+        assert_eq!(remaining.len(), 7);
         assert!(remaining.iter().any(|e| e.name == "振动刀-默认"));
         assert!(remaining.iter().any(|e| e.name == "外协-默认"));
+        let scanner = remaining
+            .iter()
+            .find(|e| e.equipment_type == "scanner" && e.name == "POP 4")
+            .expect("built-in POP 4 scanner profile should be seeded");
+        assert_eq!(scanner.output_format, "none");
     }
 
     #[test]

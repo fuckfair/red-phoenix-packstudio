@@ -5,6 +5,7 @@ import ResizableRightPane from "./ResizableRightPane.vue";
 import RulesAssistPanel from "./RulesAssistPanel.vue";
 import RulesCheckDialog from "./RulesCheckDialog.vue";
 import SideViewEditor from "./SideViewEditor.vue";
+import TaskScanModelPanel from "./TaskScanModelPanel.vue";
 import VisualHull3DPreview from "./VisualHull3DPreview.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
@@ -116,6 +117,7 @@ const EQUIPMENT_TYPE_LABELS: Record<EquipmentType, string> = {
   cnc_mill: "数控铣",
   laser: "激光",
   outsource: "外协",
+  scanner: "三维扫描仪",
 };
 
 const EQUIPMENT_OUTPUT_LABELS: Record<EquipmentOutputFormat, string> = {
@@ -1938,7 +1940,7 @@ function chooseDefaultEquipment(list: EquipmentProfile[]): EquipmentProfile | nu
 
 async function loadEquipmentCatalog(): Promise<void> {
   try {
-    const list = await listEquipment();
+    const list = (await listEquipment()).filter((e) => e.equipment_type !== "scanner");
     equipmentList.value = list;
     if (
       selectedEquipmentId.value === null ||
@@ -1957,6 +1959,15 @@ function handleEquipmentChange(event: Event): void {
   const nextId = Number(select.value);
   selectedEquipmentId.value = Number.isFinite(nextId) ? nextId : null;
   scheduleAutoSave();
+}
+
+async function handleCaptureScanModelUpdated(): Promise<void> {
+  if (activeProjectId.value === null) return;
+  try {
+    boundTask.value = await getTaskByCaptureProject(activeProjectId.value);
+  } catch {
+    // Non-fatal refresh failure
+  }
 }
 
 function fillSheetSizeFromEquipment(): void {
@@ -4228,7 +4239,7 @@ onBeforeUnmount(() => {
     <RulesCheckDialog ref="rulesGate" />
     <!-- Three-View Switcher Bar + Photo-Route Upper-Bound Disclaimer -->
     <div class="three-view-bar">
-      <div class="tv-tabs" role="tablist" aria-label="三视图切换">
+      <div class="tv-tabs" role="tablist" aria-label="取型视图切换（三视图 / 扫描模型）">
         <button
           type="button"
           role="tab"
@@ -4272,6 +4283,20 @@ onBeforeUnmount(() => {
           type="button"
           role="tab"
           class="tv-tab"
+          :class="{ active: activeView === 'scan' }"
+          :aria-selected="activeView === 'scan'"
+          data-testid="tab-scan-model"
+          @click="activeView = 'scan'"
+        >
+          <span>扫描模型</span>
+          <span class="tv-tab-status" :class="{ ok: Boolean(boundTask) }">
+            {{ boundTask ? "已绑定任务" : "待绑定任务" }}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tv-tab"
           :class="{ active: activeView === 'preview3d' }"
           :aria-selected="activeView === 'preview3d'"
           data-testid="tab-visual-hull-3d"
@@ -4288,6 +4313,48 @@ onBeforeUnmount(() => {
         ⓘ 三视图为照片路线上限 · 复杂曲面 / 空腔 / 贵重件请走三维扫描
       </div>
     </div>
+
+    <!-- 3D Scan Model Entry (side-by-side with three-view tabs) -->
+    <section
+      v-if="activeView === 'scan'"
+      class="capture-scan-view"
+      data-testid="capture-scan-view"
+    >
+      <div v-if="boundTask" class="capture-scan-inner">
+        <div class="capture-scan-head">
+          <div>
+            <h3>三维扫描模型（任务 {{ boundTask.task_code }} · {{ boundTask.artifact_name }}）</h3>
+            <p class="capture-scan-sub">
+              与三视图并列查看扫描模型与包围盒尺寸；导入逻辑与任务详情页「三维扫描」完全复用。
+            </p>
+          </div>
+          <button type="button" class="btn btn-subtle" @click="activeView = 'top'">
+            ← 返回三视图
+          </button>
+        </div>
+        <TaskScanModelPanel
+          :task-id="boundTask.id"
+          :task-code="boundTask.task_code"
+          :artifact-name="boundTask.artifact_name"
+          :task-length-mm="boundTask.length_mm"
+          :task-width-mm="boundTask.width_mm"
+          :task-height-mm="boundTask.height_mm"
+          :is-locked="isTaskLocked"
+          :reload-token="boundTask.id"
+          @db-updated="emit('db-updated')"
+          @model-updated="handleCaptureScanModelUpdated"
+        />
+      </div>
+      <div v-else class="capture-scan-empty">
+        <h3>当前取型项目尚未绑定包装任务</h3>
+        <p>
+          三维扫描模型随任务档案保存。请先在「新建向导」选择「三维扫描」取型方式，或在任务详情页的「三维扫描」子页签中导入模型后再回到这里查看。
+        </p>
+        <button type="button" class="btn btn-secondary" @click="activeView = 'top'">
+          返回三视图取型
+        </button>
+      </div>
+    </section>
 
     <!-- Approximate 3D Visual Hull Preview -->
     <VisualHull3DPreview
@@ -7297,7 +7364,10 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   flex: 1;
+  width: 100%;
+  max-width: var(--page-max-width);
   min-height: 0;
+  margin: 0 auto;
   overflow: hidden;
 }
 .three-view-bar {
@@ -7379,6 +7449,62 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-pill);
   padding: 3px 10px;
 }
+.capture-scan-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 18px;
+  background: var(--bg-app);
+}
+.capture-scan-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.capture-scan-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.capture-scan-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.capture-scan-sub {
+  margin: 4px 0 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.capture-scan-empty {
+  max-width: 620px;
+  margin: 48px auto;
+  padding: 28px;
+  text-align: center;
+  background: var(--bg-surface);
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.capture-scan-empty h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.capture-scan-empty p {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
 .task-ctx-orient {
   font-size: var(--text-xs);
   color: var(--ok-strong);

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import ActionButton from "./ActionButton.vue";
+import ScanModel3DViewer from "./ScanModel3DViewer.vue";
 import { computeBoxCalculationPreview, BOX_TYPE_META } from "../lib/boxCalc";
 import {
   ARTIFACT_TYPE_PRESETS,
@@ -44,6 +45,7 @@ import {
   type BoxCalculationResult,
   type BoxTypeCode,
   type CaptureProject,
+  type CaptureViewTab,
   type ContourExtractionResult,
   type EquipmentProfile,
   type ForegroundMode,
@@ -58,6 +60,25 @@ import {
   type StoredThreeViewData,
   type VisualHull3DResult,
 } from "../lib/tauri";
+import {
+  createTaskAndImportScanModel,
+  DEFAULT_SCANNER_MODEL,
+  formatScanBytes,
+  inspectScanModelFile,
+  listTaskScanModels,
+  loadScanModelPreview,
+  pickScanModelFile,
+  SCAN_DIM_DEVIATION_WARN_MM,
+  type ScanModelBboxMm,
+  type ScanModelInspectPayload,
+  type ScanModelInspectResponse,
+  type TaskScanModel,
+} from "../lib/scanTauri";
+import {
+  listScannerEquipment,
+  pickDefaultScannerModel,
+  resolveScannerModelOptions,
+} from "../lib/scannerEquipment";
 
 const props = defineProps<{
   initialDraftJson?: string | null;
@@ -67,17 +88,23 @@ const emit = defineEmits<{
   (e: "draft-changed", draftJson: string | null): void;
   (e: "db-updated"): void;
   (e: "open-task", taskId: number): void;
-  (e: "open-task-design", task: PackagingTask): void;
+  (e: "open-task-design", task: PackagingTask, viewTab?: CaptureViewTab): void;
   (e: "open-tab", tab: "tasks" | "capture" | "guide"): void;
 }>();
 
-const WIZARD_STEPS = [
-  { num: 1, title: "选器物类型" },
-  { num: 2, title: "拍/导入三视图" },
-  { num: 3, title: "标定与轮廓" },
-  { num: 4, title: "分层与排版" },
-  { num: 5, title: "预览确认" },
-  { num: 6, title: "生成作业单" },
+type WizardCaptureMode = "photo" | "scan";
+
+const PHOTO_WIZARD_STEPS = [
+  { stage: 1, title: "类型与取型方式" },
+  { stage: 2, title: "准备取型资料" },
+  { stage: 3, title: "分层与排版" },
+  { stage: 4, title: "预览与生成作业单" },
+] as const;
+
+const SCAN_WIZARD_STEPS = [
+  { stage: 1, title: "类型与取型方式" },
+  { stage: 2, title: "导入扫描模型" },
+  { stage: 3, title: "核对尺寸并建档" },
 ] as const;
 
 const RULER_CHOICES_MM = [50, 100, 200, 300];
@@ -100,6 +127,20 @@ const loadingCatalog = ref<boolean>(false);
 // Wizard progression & draft recovery
 const currentStep = ref<number>(1);
 const selectedPresetKey = ref<ArtifactPresetKey | null>(null);
+const captureMode = ref<WizardCaptureMode>("photo");
+const scanModel = ref<TaskScanModel | null>(null);
+const scanScannerProfiles = ref<EquipmentProfile[]>([]);
+const scanScannerModel = ref<string>(DEFAULT_SCANNER_MODEL);
+const scanScannerChoices = computed<string[]>(() =>
+  resolveScannerModelOptions(scanScannerProfiles.value, scanScannerModel.value)
+);
+const scanPendingInspect = ref<ScanModelInspectResponse | null>(null);
+const scanPendingScaleFactor = ref<number>(1.0);
+const scanPendingUnitNote = ref<string>("mm (原值)");
+const scanUnitChoiceConfirmed = ref<boolean>(false);
+const scanInspecting = ref<boolean>(false);
+const scanImporting = ref<boolean>(false);
+const scanInspectPayload = ref<ScanModelInspectPayload | null>(null);
 const taskId = ref<number | null>(null);
 const projectId = ref<number | null>(null);
 const activeTask = ref<PackagingTask | null>(null);
@@ -194,6 +235,65 @@ let suppressAdvancedWatch = false;
 const selectedPreset = computed<ArtifactTypePreset | null>(() =>
   findArtifactPreset(selectedPresetKey.value)
 );
+
+const wizardSteps = computed(() =>
+  captureMode.value === "scan" ? SCAN_WIZARD_STEPS : PHOTO_WIZARD_STEPS
+);
+const totalStages = computed<number>(() => wizardSteps.value.length);
+const currentStage = computed<number>(() => {
+  if (captureMode.value === "scan") {
+    if (currentStep.value <= 1) return 1;
+    return scanModel.value ? 3 : 2;
+  }
+  if (currentStep.value <= 1) return 1;
+  if (currentStep.value <= 3) return 2;
+  if (currentStep.value === 4) return 3;
+  return 4;
+});
+const currentStageTitle = computed<string>(
+  () => wizardSteps.value.find((item) => item.stage === currentStage.value)?.title ?? ""
+);
+const progressPct = computed<number>(() =>
+  Math.round((currentStage.value / Math.max(1, totalStages.value)) * 100)
+);
+const scanDisplayedInspect = computed<ScanModelInspectPayload | null>(
+  () => scanPendingInspect.value?.inspect ?? scanInspectPayload.value
+);
+const scanDisplayedMesh = computed(() => scanDisplayedInspect.value?.preview_mesh ?? null);
+const scanDisplayedBbox = computed<ScanModelBboxMm | null>(
+  () => scanDisplayedInspect.value?.bbox_mm ?? null
+);
+const scanDisplayedLabel = computed<string>(() => {
+  if (scanPendingInspect.value) return `待确认：${scanPendingInspect.value.inspect.filename}`;
+  if (scanModel.value) {
+    return `${scanModel.value.source_filename} (v${scanModel.value.version_no})`;
+  }
+  return "";
+});
+const scanUnitNeedsChoice = computed<boolean>(
+  () => scanPendingInspect.value?.inspect?.unit_check?.status === "warning"
+);
+const scanDimComparison = computed(() => {
+  const bb = scanDisplayedBbox.value;
+  if (!bb) return null;
+  const dims = [
+    { key: "length", label: "长 (X)", model: bb.length_x_mm, task: activeTask.value?.length_mm ?? null },
+    { key: "width", label: "宽 (Y)", model: bb.width_y_mm, task: activeTask.value?.width_mm ?? null },
+    { key: "height", label: "高 (Z)", model: bb.height_z_mm, task: activeTask.value?.height_mm ?? null },
+  ];
+  return dims.map((row) => {
+    const taskVal =
+      row.task !== null && Number.isFinite(row.task) && row.task > 0 ? row.task : null;
+    const diff = taskVal !== null ? Number((row.model - taskVal).toFixed(2)) : null;
+    const absDiff = diff !== null ? Math.abs(diff) : null;
+    return {
+      ...row,
+      taskVal,
+      diff,
+      exceeds: absDiff !== null && absDiff > SCAN_DIM_DEVIATION_WARN_MM,
+    };
+  });
+});
 
 const selectedMaterial = computed<MaterialProfile | null>(
   () => materials.value.find((m) => m.id === params.value.materialId) ?? null
@@ -369,6 +469,7 @@ function buildDraftPayload(): WizardDraftState {
     savedAt: new Date().toLocaleString("zh-CN", { hour12: false }),
     step: currentStep.value,
     presetKey: selectedPresetKey.value,
+    captureMode: captureMode.value,
     taskId: taskId.value,
     projectId: projectId.value,
     params: { ...params.value },
@@ -410,6 +511,8 @@ function resetWizardState(): void {
   revokePreviewUrls();
   currentStep.value = 1;
   selectedPresetKey.value = null;
+  captureMode.value = "photo";
+  scanModel.value = null;
   taskId.value = null;
   projectId.value = null;
   activeTask.value = null;
@@ -452,6 +555,7 @@ async function handleResumeSavedDraft(): Promise<void> {
   try {
     suppressAdvancedWatch = true;
     selectedPresetKey.value = draft.presetKey;
+    captureMode.value = draft.captureMode === "scan" ? "scan" : "photo";
     params.value = { ...params.value, ...draft.params };
     taskId.value = draft.taskId;
     projectId.value = draft.projectId;
@@ -466,10 +570,14 @@ async function handleResumeSavedDraft(): Promise<void> {
         activeProject.value = detail.project;
         projectId.value = detail.project.id;
         await hydrateFromProject(detail.project);
+        if (captureMode.value === "scan") {
+          await loadActiveScanModel();
+        }
       } catch {
         // Underlying task may have been deleted; stay on step 1 or 2 safely
         taskId.value = null;
         projectId.value = null;
+        scanModel.value = null;
         if (currentStep.value > 2) currentStep.value = 2;
       }
     }
@@ -594,7 +702,10 @@ async function ensureTaskCreated(): Promise<{ tId: number; pId: number }> {
     packaging_level: preset.packagingLevel,
     status: "designing",
     assignee: "向导建档",
-    notes: `通过新建向导（${preset.label}预设）自动创建。`,
+    notes:
+      captureMode.value === "scan"
+        ? `通过新建向导（${preset.label}预设 · 三维扫描取型）自动创建。`
+        : `通过新建向导（${preset.label}预设）自动创建。`,
     orientation_notes: `${preset.label}默认摆放朝向记录（请文保人员现场复核）。`,
     orientation_decided_by: "待文保复核",
     material_id: params.value.materialId,
@@ -674,8 +785,174 @@ async function handleLoadSamplePhotos(): Promise<void> {
 async function goStep2(): Promise<void> {
   if (!selectedPreset.value) return;
   errorMessage.value = null;
+  noticeMessage.value = null;
   currentStep.value = 2;
   await persistDraft();
+  if (captureMode.value === "scan" && taskId.value) {
+    await loadActiveScanModel();
+  }
+}
+
+async function loadActiveScanModel(): Promise<void> {
+  if (!taskId.value) {
+    scanModel.value = null;
+    scanInspectPayload.value = null;
+    return;
+  }
+  try {
+    const list = await listTaskScanModels(taskId.value);
+    const chosen = list.find((item) => item.is_active) ?? list[0] ?? null;
+    scanModel.value = chosen;
+    if (chosen) {
+      params.value.artifactHeightMm = Math.round(chosen.height_z_mm * 10) / 10;
+      try {
+        const preview = await loadScanModelPreview(chosen.id);
+        if (preview?.model) scanModel.value = preview.model;
+        scanInspectPayload.value = preview?.inspect ?? null;
+      } catch {
+        scanInspectPayload.value = null;
+      }
+    }
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function handlePickScanModelFile(): Promise<void> {
+  if (scanInspecting.value || scanImporting.value || busy.value) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const picked = await pickScanModelFile();
+    if (!picked) return;
+    await inspectScanCandidateFile(picked, 1.0, "mm (原值)", false);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function inspectScanCandidateFile(
+  filePath: string,
+  scaleFactor: number,
+  unitNote: string,
+  confirmedUnit: boolean
+): Promise<void> {
+  scanInspecting.value = true;
+  errorMessage.value = null;
+  try {
+    const res = await inspectScanModelFile({
+      filePath,
+      scaleFactor,
+      taskId: taskId.value,
+      includePreview: true,
+    });
+    scanPendingInspect.value = res;
+    scanPendingScaleFactor.value = scaleFactor;
+    scanPendingUnitNote.value = unitNote;
+    scanUnitChoiceConfirmed.value =
+      confirmedUnit || res.inspect.unit_check.status === "ok";
+  } catch (err) {
+    scanPendingInspect.value = null;
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    scanInspecting.value = false;
+  }
+}
+
+async function handleScanUnitChoice(scaleFactor: number, label: string): Promise<void> {
+  if (!scanPendingInspect.value || scanInspecting.value) return;
+  await inspectScanCandidateFile(
+    scanPendingInspect.value.inspect.file_path,
+    scaleFactor,
+    label,
+    true
+  );
+}
+
+function handleCancelScanPending(): void {
+  scanPendingInspect.value = null;
+  scanPendingScaleFactor.value = 1.0;
+  scanPendingUnitNote.value = "mm (原值)";
+  scanUnitChoiceConfirmed.value = false;
+  errorMessage.value = null;
+}
+
+async function handleConfirmScanImport(): Promise<void> {
+  const preset = selectedPreset.value;
+  const pending = scanPendingInspect.value;
+  if (!preset || !pending || scanImporting.value) return;
+  if (scanUnitNeedsChoice.value && !scanUnitChoiceConfirmed.value) {
+    errorMessage.value = "检测到单位异常，请先点击一个换算倍率（或保持原值）确认后再导入。";
+    return;
+  }
+  scanImporting.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await createTaskAndImportScanModel({
+      file_path: pending.inspect.file_path,
+      artifact_name: params.value.artifactName.trim() || `${preset.label}包装任务`,
+      task_code: params.value.taskCode.trim() || generateAutoTaskCode(preset.key),
+      artifact_type: preset.artifactType,
+      scale_factor: scanPendingScaleFactor.value,
+      unit_note: scanPendingUnitNote.value,
+      scanner_model: scanScannerModel.value.trim() || DEFAULT_SCANNER_MODEL,
+      notes: `通过新建向导（${preset.label}预设 · 三维扫描取型）自动创建。`,
+    });
+    taskId.value = res.detail.task.id;
+    projectId.value = res.detail.project.id;
+    activeTask.value = res.detail.task;
+    activeProject.value = res.detail.project;
+    scanModel.value = res.model;
+    scanInspectPayload.value = res.inspect;
+    scanPendingInspect.value = null;
+    scanUnitChoiceConfirmed.value = false;
+    params.value.artifactHeightMm = Math.round(res.model.height_z_mm * 10) / 10;
+    emit("db-updated");
+    await persistDraft();
+    // Preserve preset bindings (material / cutting equipment / weight) on the newly created task.
+    try {
+      const updated = await updateTask(res.detail.task.id, {
+        artifact_name: res.detail.task.artifact_name,
+        task_code: res.detail.task.task_code,
+        artifact_type: preset.artifactType,
+        length_mm: res.model.length_x_mm,
+        width_mm: res.model.width_y_mm,
+        height_mm: res.model.height_z_mm,
+        weight_g: params.value.weightG,
+        packaging_level: preset.packagingLevel,
+        status: res.detail.task.status === "draft" ? "designing" : res.detail.task.status,
+        assignee: res.detail.task.assignee || "向导建档",
+        notes: res.detail.task.notes,
+        orientation_notes: res.detail.task.orientation_notes,
+        orientation_decided_by: res.detail.task.orientation_decided_by,
+        material_id: params.value.materialId,
+        equipment_id: params.value.equipmentId,
+      });
+      if (updated && updated.task) {
+        activeTask.value = updated.task;
+      }
+    } catch {
+      // Task dimensions were already stored by create_task_and_import_scan_model; preset enrichment is best-effort.
+    }
+    noticeMessage.value = `已按扫描模型包围盒自动填入任务长宽高：${res.model.length_x_mm.toFixed(1)} × ${res.model.width_y_mm.toFixed(1)} × ${res.model.height_z_mm.toFixed(1)} mm。`;
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    scanImporting.value = false;
+  }
+}
+
+function selectCaptureMode(mode: WizardCaptureMode): void {
+  if (captureMode.value === mode) return;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  captureMode.value = mode;
+  if (mode === "photo") {
+    scanModel.value = null;
+    scanInspectPayload.value = null;
+    scanPendingInspect.value = null;
+  }
 }
 
 async function goStep3(): Promise<void> {
@@ -1402,9 +1679,16 @@ watch(
 onMounted(async () => {
   loadingCatalog.value = true;
   try {
-    const [mats, eqs] = await Promise.all([listMaterials(), listEquipment()]);
+    const [mats, eqs, scanProfiles] = await Promise.all([
+      listMaterials(),
+      listEquipment(),
+      listScannerEquipment(),
+    ]);
     materials.value = mats;
-    equipmentList.value = eqs;
+    // Scanner profiles are bound via the 3D scan import panel, not the cutting equipment preset.
+    equipmentList.value = eqs.filter((e) => e.equipment_type !== "scanner");
+    scanScannerProfiles.value = scanProfiles;
+    scanScannerModel.value = pickDefaultScannerModel(scanProfiles, scanScannerModel.value);
   } catch {
     // Non-fatal
   } finally {
@@ -1438,7 +1722,7 @@ onBeforeUnmount(() => {
         <div>
           <h2 class="wizard-title">新建包装任务向导</h2>
           <p class="wizard-sub">
-            选器物类型即可自动带出材料、板厚、间隙、设备与箱体余量预设，一条线走到生成作业单（单位 mm）。
+            少步骤向导：选类型与取型方式后一路自动推进，每步一句话说明，进度实时可见（单位 mm）。
           </p>
         </div>
         <div class="wizard-header-actions">
@@ -1461,23 +1745,43 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <!-- Linear 6-step progress bar -->
-      <ol class="stepper" aria-label="向导进度">
+      <!-- Compact stage stepper + visible numeric progress -->
+      <ol
+        class="stepper"
+        aria-label="向导进度"
+        :data-total="totalStages"
+        :data-current="currentStage"
+      >
         <li
-          v-for="s in WIZARD_STEPS"
-          :key="s.num"
+          v-for="s in wizardSteps"
+          :key="s.stage"
           :class="[
             'step-node',
             {
-              active: currentStep === s.num,
-              done: currentStep > s.num,
+              active: currentStage === s.stage,
+              done: currentStage > s.stage,
             },
           ]"
         >
-          <span class="step-dot">{{ currentStep > s.num ? "✓" : s.num }}</span>
+          <span class="step-dot">{{ currentStage > s.stage ? "✓" : s.stage }}</span>
           <span class="step-label">{{ s.title }}</span>
         </li>
       </ol>
+      <div class="wizard-progress" data-testid="wizard-progress">
+        <div class="wizard-progress-meta">
+          <span>第 {{ currentStage }} / {{ totalStages }} 步 · {{ currentStageTitle }}</span>
+          <strong>{{ progressPct }}%</strong>
+        </div>
+        <div
+          class="wizard-progress-track"
+          role="progressbar"
+          :aria-valuenow="progressPct"
+          aria-valuemin="0"
+          aria-valuemax="100"
+        >
+          <span class="wizard-progress-fill" :style="{ width: `${progressPct}%` }" />
+        </div>
+      </div>
 
       <!-- Resume saved draft banner -->
       <div
@@ -1522,8 +1826,8 @@ onBeforeUnmount(() => {
       <!-- STEP 1: 选器物类型 -->
       <section v-if="currentStep === 1" class="step-card" data-testid="wizard-step-1">
         <div class="step-head">
-          <h3>第 1 步：选择器物类型</h3>
-          <p class="step-desc">点选最接近当前文物的器物类型，系统自动配置全部默认参数，无需手填。</p>
+          <h3>第 1 步 / 共 {{ totalStages }} 步：选择器物类型与取型方式</h3>
+          <p class="step-desc">先点选最接近当前文物的类型，再决定「拍照三视图」或「三维扫描模型」取型；其余预设自动带出。</p>
         </div>
 
         <div class="preset-grid">
@@ -1625,19 +1929,58 @@ onBeforeUnmount(() => {
             :disabled="!selectedPreset || loadingCatalog"
             @click="goStep2"
           >
-            下一步：拍/导入三视图 →
+            {{ captureMode === "scan" ? "下一步：导入扫描模型 →" : "下一步：拍/导入三视图 →" }}
           </ActionButton>
+        </div>
+
+        <div
+          v-if="selectedPreset"
+          class="capture-mode-block"
+          data-testid="wizard-capture-mode"
+        >
+          <div class="capture-mode-title">取型方式（选类型后二选一）</div>
+          <div class="capture-mode-grid">
+            <button
+              type="button"
+              :class="['capture-mode-card', { active: captureMode === 'photo' }]"
+              data-testid="wizard-mode-photo"
+              @click="selectCaptureMode('photo')"
+            >
+              <strong>拍照三视图</strong>
+              <span>拍/导入正俯、正面、侧面照片，自动标定、提取轮廓并逐层排版。</span>
+            </button>
+            <button
+              type="button"
+              :class="['capture-mode-card', { active: captureMode === 'scan' }]"
+              data-testid="wizard-mode-scan"
+              @click="selectCaptureMode('scan')"
+            >
+              <strong>三维扫描（导入扫描模型）</strong>
+              <span>导入 STL / OBJ / PLY 模型，自动用包围盒长宽高回填任务尺寸。</span>
+            </button>
+          </div>
         </div>
       </section>
 
-      <!-- STEP 2: 拍/导入三视图 -->
+      <!-- STEP 2: 取型资料（拍照三视图 或 三维扫描模型导入） -->
       <section v-else-if="currentStep === 2 && selectedPreset" class="step-card" data-testid="wizard-step-2">
         <div class="step-head">
           <div>
-            <h3>第 2 步：拍 / 导入三视图（{{ selectedPreset.label }}）</h3>
-            <p class="step-desc">{{ selectedPreset.viewGuidance }}</p>
+            <h3 v-if="captureMode === 'scan'">
+              {{
+                scanModel
+                  ? `第 ${currentStage} 步 / 共 ${totalStages} 步：核对扫描模型尺寸并建档`
+                  : `第 ${currentStage} 步 / 共 ${totalStages} 步：导入三维扫描模型（${selectedPreset.label}）`
+              }}
+            </h3>
+            <h3 v-else>第 2 步 / 共 {{ totalStages }} 步：拍 / 导入三视图（{{ selectedPreset.label }}）</h3>
+            <p v-if="captureMode === 'scan'" class="step-desc">
+              从设备库选择扫描仪型号后导入 STL / OBJ / PLY，包围盒长宽高会自动写入任务。
+            </p>
+            <p v-else class="step-desc">{{ selectedPreset.viewGuidance }}</p>
           </div>
           <ActionButton
+            v-if="captureMode === 'photo'"
             type="button"
             class="btn-secondary"
             data-testid="wizard-load-sample-photos"
@@ -1648,6 +1991,7 @@ onBeforeUnmount(() => {
           </ActionButton>
         </div>
 
+        <template v-if="captureMode === 'photo'">
         <div class="views-grid">
           <div
             v-for="view in (['top', 'front', 'side'] as WizardViewKey[])"
@@ -1724,15 +2068,199 @@ onBeforeUnmount(() => {
             下一步：自动标定与轮廓识别 →
           </ActionButton>
         </div>
+        </template>
+
+        <template v-else>
+          <div class="wizard-scan-block" data-testid="wizard-scan-import">
+            <div class="wizard-scan-controls">
+              <label class="wizard-scan-scanner">
+                <span>绑定扫描仪型号（设备库）</span>
+                <select
+                  v-model="scanScannerModel"
+                  class="wizard-select"
+                  data-testid="wizard-scan-scanner-select"
+                  :disabled="scanImporting"
+                >
+                  <option v-for="name in scanScannerChoices" :key="name" :value="name">
+                    {{ name }}
+                  </option>
+                </select>
+              </label>
+              <ActionButton
+                type="button"
+                class="btn-primary"
+                data-testid="wizard-scan-import-btn"
+                :loading="scanInspecting"
+                loading-text="解析中…"
+                :disabled="scanImporting"
+                @click="handlePickScanModelFile"
+              >
+                导入 STL / OBJ / PLY
+              </ActionButton>
+            </div>
+            <p class="wizard-scan-hint">
+              复用任务三维扫描的解析与单位校验逻辑：导入前需确认单位，导入后自动建档并回填长宽高（mm）。
+            </p>
+
+            <section
+              v-if="scanPendingInspect"
+              class="wizard-scan-pending"
+              :class="{ 'pending-warn': scanUnitNeedsChoice }"
+              data-testid="wizard-scan-pending-import"
+            >
+              <div class="pending-head">
+                <div>
+                  <strong>待确认导入：{{ scanPendingInspect.inspect.filename }}</strong>
+                  <span class="pending-meta">
+                    {{ scanPendingInspect.inspect.file_format.toUpperCase() }} ·
+                    {{ scanPendingInspect.inspect.vertex_count.toLocaleString() }} 顶点 ·
+                    {{ scanPendingInspect.inspect.face_count.toLocaleString() }} 三角面 ·
+                    {{ formatScanBytes(scanPendingInspect.inspect.file_size_bytes) }}
+                  </span>
+                </div>
+                <button type="button" class="btn-ghost btn-sm" @click="handleCancelScanPending">取消</button>
+              </div>
+
+              <div
+                v-if="scanPendingInspect.inspect.unit_check.status === 'warning'"
+                class="wizard-unit-warning"
+                data-testid="wizard-scan-unit-warning"
+              >
+                <strong>{{ scanPendingInspect.inspect.unit_check.title }}</strong>
+                <p>{{ scanPendingInspect.inspect.unit_check.message }}</p>
+                <div class="wizard-unit-options">
+                  <button
+                    v-for="opt in scanPendingInspect.inspect.unit_check.options"
+                    :key="opt.scale_factor"
+                    type="button"
+                    :class="[
+                      'wizard-unit-opt',
+                      {
+                        selected:
+                          scanUnitChoiceConfirmed &&
+                          Math.abs(scanPendingScaleFactor - opt.scale_factor) < 1e-6,
+                      },
+                    ]"
+                    :disabled="scanInspecting"
+                    @click="handleScanUnitChoice(opt.scale_factor, opt.label)"
+                  >
+                    <strong>{{ opt.label }}{{ opt.recommended ? "（推荐）" : "" }}</strong>
+                    <span>
+                      {{ opt.preview_bbox_mm.length_x_mm.toFixed(1) }} ×
+                      {{ opt.preview_bbox_mm.width_y_mm.toFixed(1) }} ×
+                      {{ opt.preview_bbox_mm.height_z_mm.toFixed(1) }} mm
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <div v-else class="wizard-unit-ok">
+                ✓ 单位校验正常（mm）：包围盒
+                {{ scanPendingInspect.inspect.bbox_mm.length_x_mm.toFixed(1) }} ×
+                {{ scanPendingInspect.inspect.bbox_mm.width_y_mm.toFixed(1) }} ×
+                {{ scanPendingInspect.inspect.bbox_mm.height_z_mm.toFixed(1) }} mm
+              </div>
+
+              <div class="pending-actions">
+                <ActionButton
+                  type="button"
+                  class="btn-primary"
+                  data-testid="wizard-scan-confirm-import"
+                  :loading="scanImporting"
+                  loading-text="导入建档中…"
+                  :disabled="scanInspecting || (scanUnitNeedsChoice && !scanUnitChoiceConfirmed)"
+                  @click="handleConfirmScanImport"
+                >
+                  {{
+                    scanUnitNeedsChoice && !scanUnitChoiceConfirmed
+                      ? "请先点击上方换算选项确认单位"
+                      : `确认导入并存入任务（${scanPendingUnitNote}）`
+                  }}
+                </ActionButton>
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  :disabled="scanImporting"
+                  @click="handleCancelScanPending"
+                >
+                  取消
+                </button>
+              </div>
+            </section>
+
+            <div
+              v-if="scanDisplayedBbox && scanDisplayedInspect"
+              class="wizard-scan-preview"
+              data-testid="wizard-scan-preview"
+            >
+              <ScanModel3DViewer
+                :preview-mesh="scanDisplayedMesh"
+                :bbox-mm="scanDisplayedBbox"
+                :model-label="scanDisplayedLabel"
+              />
+              <div v-if="scanDimComparison" class="wizard-scan-compare" data-testid="wizard-scan-dim-compare">
+                <div class="wizard-scan-compare-title">包围盒尺寸与任务尺寸核对（mm）</div>
+                <div
+                  v-for="row in scanDimComparison"
+                  :key="row.key"
+                  :class="['wizard-scan-compare-row', { warn: row.exceeds }]"
+                >
+                  <span>{{ row.label }}</span>
+                  <strong>{{ row.model.toFixed(1) }}</strong>
+                  <span>任务：{{ row.taskVal !== null ? row.taskVal.toFixed(1) : "待写入" }}</span>
+                  <span v-if="row.exceeds" class="warn-tag">偏差超 {{ SCAN_DIM_DEVIATION_WARN_MM }} mm</span>
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-if="scanModel"
+              class="wizard-scan-dims"
+              data-testid="wizard-scan-dims-summary"
+            >
+              <strong>✓ 已按扫描模型包围盒自动填入任务长宽高</strong>
+              <span>
+                长 X {{ (activeTask?.length_mm ?? scanModel.length_x_mm).toFixed(1) }} × 宽 Y
+                {{ (activeTask?.width_mm ?? scanModel.width_y_mm).toFixed(1) }} × 高 Z
+                {{ (activeTask?.height_mm ?? scanModel.height_z_mm).toFixed(1) }} mm · 扫描仪：{{ scanModel.scanner_model }}
+              </span>
+            </div>
+          </div>
+
+          <div class="step-footer">
+            <button type="button" class="btn-secondary" @click="currentStep = 1">
+              ← 上一步：重选取型方式
+            </button>
+            <div class="footer-right-actions">
+              <button
+                v-if="taskId"
+                type="button"
+                class="btn-secondary"
+                data-testid="wizard-scan-open-task"
+                @click="emit('open-task', taskId!)"
+              >
+                打开任务详情
+              </button>
+              <button
+                v-if="activeTask"
+                type="button"
+                class="btn-primary"
+                data-testid="wizard-scan-open-capture"
+                @click="emit('open-task-design', activeTask!, 'scan')"
+              >
+                去取型页查看扫描模型 →
+              </button>
+            </div>
+          </div>
+        </template>
       </section>
 
-      <!-- STEP 3: 自动标定与轮廓识别 -->
+      <!-- STEP 3 (same stage 2 as above): 自动标定与轮廓识别 -->
       <section v-else-if="currentStep === 3 && selectedPreset" class="step-card" data-testid="wizard-step-3">
         <div class="step-head">
           <div>
-            <h3>第 3 步：自动标定与轮廓识别</h3>
+            <h3>自动标定与轮廓识别</h3>
             <p class="step-desc">
-              系统自动执行标定与背景分割；识别成功直接进入下一步，仅在自动识别失败时才需人工修正。
+              自动完成标定与轮廓提取；仅在识别失败时才展开人工修正。
             </p>
           </div>
           <div class="head-inline-actions">
@@ -1928,11 +2456,9 @@ onBeforeUnmount(() => {
       <section v-else-if="currentStep === 4 && selectedPreset" class="step-card" data-testid="wizard-step-4">
         <div class="step-head">
           <div>
-            <h3>第 4 步：自动分层与排版（按「{{ selectedPreset.label }}」预设）</h3>
+            <h3>第 3 步 / 共 {{ totalStages }} 步：自动分层与排版（按「{{ selectedPreset.label }}」预设）</h3>
             <p class="step-desc">
-              已按预设材料（{{ materialUsageSummary.materialName }}）与设备（{{
-                materialUsageSummary.equipmentName
-              }}）自动配层与排版；可点选板厚切换方案，改动即时生效。
+              已按预设材料与设备自动配层排版，点选板厚即可切换方案并即时生效。
             </p>
           </div>
           <div class="choice-row" aria-label="快速切换板厚规格">
@@ -2051,9 +2577,9 @@ onBeforeUnmount(() => {
       <section v-else-if="currentStep === 5 && selectedPreset" class="step-card" data-testid="wizard-step-5">
         <div class="step-head">
           <div>
-            <h3>第 5 步：预览确认（近似 3D + 箱体尺寸 + 材料用量）</h3>
+            <h3>第 4 步 / 共 {{ totalStages }} 步：预览确认（近似 3D + 箱体尺寸 + 材料用量）</h3>
             <p class="step-desc">
-              确认近似三维形态、GB/T 23862 囊匣/木箱外尺寸与材料耗用；如需微调可展开底部「高级设置」，改动即时反映到本页预览。
+              一眼确认近似三维形态、GB/T 23862 箱体尺寸与材料耗用，需要微调时展开「高级设置」即可。
             </p>
           </div>
         </div>
@@ -2225,9 +2751,9 @@ onBeforeUnmount(() => {
       <section v-else-if="currentStep === 6 && selectedPreset" class="step-card" data-testid="wizard-step-6">
         <div class="step-head">
           <div>
-            <h3>第 6 步：生成作业单与交付图纸</h3>
+            <h3>第 4 步 / 共 {{ totalStages }} 步：生成作业单与交付图纸</h3>
             <p class="step-desc">
-              任务「{{ params.taskCode }} · {{ params.artifactName }}」已建档保存，可直接一键生成 A4 生产作业单 PDF。
+              任务「{{ params.taskCode }} · {{ params.artifactName }}」已建档保存，一键生成 A4 作业单或导出排版 DXF 即可交付。
             </p>
           </div>
         </div>
@@ -2526,7 +3052,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .wizard-page {
   width: 100%;
+  max-width: var(--page-max-width);
   height: 100%;
+  margin: 0 auto;
   overflow-y: auto;
   background: var(--bg-app);
   padding: 18px 24px 36px;
@@ -2564,6 +3092,251 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: var(--space-btn-gap);
+}
+
+.wizard-progress {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+.wizard-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+.wizard-progress-meta strong {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.wizard-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.wizard-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.capture-mode-block {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.capture-mode-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.capture-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.capture-mode-card {
+  appearance: none;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.capture-mode-card strong {
+  font-size: var(--text-md);
+}
+.capture-mode-card span {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.capture-mode-card:hover {
+  border-color: var(--accent-border);
+}
+.capture-mode-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.wizard-scan-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wizard-scan-dims {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-strong);
+  font-size: var(--text-sm);
+}
+
+.wizard-scan-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.wizard-scan-scanner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.wizard-select {
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+.wizard-scan-hint {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.wizard-scan-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+.wizard-scan-pending.pending-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+.pending-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+.pending-meta {
+  display: block;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+.wizard-unit-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: var(--text-sm);
+  color: var(--warn-strong);
+}
+.wizard-unit-warning p {
+  margin: 0;
+  line-height: 1.5;
+}
+.wizard-unit-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+}
+.wizard-unit-opt {
+  appearance: none;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: var(--text-xs);
+}
+.wizard-unit-opt.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.wizard-unit-ok {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-strong);
+  font-size: var(--text-sm);
+}
+.pending-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wizard-scan-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(220px, 1fr);
+  gap: 12px;
+  align-items: stretch;
+}
+.wizard-scan-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  font-size: var(--text-sm);
+}
+.wizard-scan-compare-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.wizard-scan-compare-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.wizard-scan-compare-row.warn {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+}
+.warn-tag {
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+@media (max-width: 760px) {
+  .wizard-scan-preview {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .stepper {

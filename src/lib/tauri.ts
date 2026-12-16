@@ -23,7 +23,7 @@ export type BoardPreset = "A4" | "A3" | "custom";
 export type MaterialType = "surface" | "cushion" | "barrier" | "case";
 export type MaterialStatus = "active" | "draft" | "retired";
 export type LayerExportMode = "multi_layer" | "per_file";
-export type EquipmentType = "oscillating_knife" | "cnc_mill" | "laser" | "outsource";
+export type EquipmentType = "oscillating_knife" | "cnc_mill" | "laser" | "outsource" | "scanner";
 export type EquipmentOutputFormat = "dxf" | "outsource_zip" | "none";
 export type EquipmentStatus = "active" | "draft" | "retired";
 
@@ -339,7 +339,7 @@ export interface MaterialInput {
 export type LayerScaleSource = "auto_profile" | "manual" | "default";
 export type SupportBlockShape = "rect" | "circle" | "polygon";
 export type ThreeViewKind = "top" | "front" | "side";
-export type CaptureViewTab = "top" | "front" | "side" | "preview3d";
+export type CaptureViewTab = "top" | "front" | "side" | "preview3d" | "scan";
 export type SideViewKind = "front" | "side";
 export type SideCalibrationReference = "vertical_board" | "steel_ruler";
 
