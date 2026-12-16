@@ -1,0 +1,397 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { TaskDetail } from "./tauri";
+
+export const SCAN_DIM_DEVIATION_WARN_MM = 5.0;
+export const DEFAULT_SCANNER_MODEL = "POP 4";
+export const DEMO_BOTTLE_PRESET_DIMS_MM = {
+  length_x_mm: 120.0,
+  width_y_mm: 120.0,
+  height_z_mm: 240.0,
+} as const;
+
+export interface ScanModelBboxMm {
+  min_x_mm: number;
+  min_y_mm: number;
+  min_z_mm: number;
+  max_x_mm: number;
+  max_y_mm: number;
+  max_z_mm: number;
+  length_x_mm: number;
+  width_y_mm: number;
+  height_z_mm: number;
+}
+
+export interface ScanUnitOption {
+  scale_factor: number;
+  label: string;
+  unit_from: string;
+  recommended: boolean;
+  preview_bbox_mm: {
+    length_x_mm: number;
+    width_y_mm: number;
+    height_z_mm: number;
+  };
+}
+
+export interface ScanUnitCheck {
+  status: "ok" | "warning";
+  severity: "ok" | "warning";
+  suspected_unit: string;
+  suggested_scale_factor: number;
+  reason_code: string;
+  title: string;
+  message: string;
+  options: ScanUnitOption[];
+}
+
+export interface ScanPreviewMesh {
+  vertices_f32_b64: string;
+  indices_u32_b64: string;
+  preview_vertex_count: number;
+  preview_triangle_count: number;
+  is_decimated: boolean;
+  center_offset_mm: [number, number, number];
+}
+
+export interface ScanModelInspectPayload {
+  unit: "mm";
+  file_path: string;
+  filename: string;
+  file_format: "stl" | "obj" | "ply";
+  format_variant: string;
+  file_size_bytes: number;
+  vertex_count: number;
+  face_count: number;
+  scale_factor: number;
+  raw_bbox_mm: ScanModelBboxMm;
+  bbox_mm: ScanModelBboxMm;
+  unit_check: ScanUnitCheck;
+  preview_mesh: ScanPreviewMesh | null;
+}
+
+export interface TaskScanModel {
+  id: number;
+  task_id: number;
+  version_no: number;
+  is_active: boolean;
+  source_filename: string;
+  source_path: string;
+  stored_path: string;
+  file_format: "stl" | "obj" | "ply";
+  file_size_bytes: number;
+  scanner_model: string;
+  vertex_count: number;
+  face_count: number;
+  unit_scale_factor: number;
+  unit_note: string;
+  raw_length_x_mm: number;
+  raw_width_y_mm: number;
+  raw_height_z_mm: number;
+  length_x_mm: number;
+  width_y_mm: number;
+  height_z_mm: number;
+  bbox_min_x_mm: number;
+  bbox_min_y_mm: number;
+  bbox_min_z_mm: number;
+  bbox_max_x_mm: number;
+  bbox_max_y_mm: number;
+  bbox_max_z_mm: number;
+  is_demo: boolean;
+  imported_at: string;
+  updated_at: string;
+}
+
+export interface MatchingScanModelSummary {
+  id: number;
+  task_id: number;
+  task_code: string;
+  artifact_name: string;
+  version_no: number;
+  source_filename: string;
+  imported_at: string;
+}
+
+export interface ScanModelInspectResponse {
+  inspect: ScanModelInspectPayload;
+  matching_models: MatchingScanModelSummary[];
+  has_same_name_in_task: boolean;
+}
+
+export interface ScanModelWithPreviewResponse {
+  model: TaskScanModel;
+  inspect: ScanModelInspectPayload;
+}
+
+export interface CreateTaskAndImportScanResponse {
+  detail: TaskDetail;
+  model: TaskScanModel;
+  inspect: ScanModelInspectPayload;
+}
+
+export interface ScanWatchConfig {
+  enabled: boolean;
+  watch_dir: string;
+  dir_exists: boolean;
+  is_running: boolean;
+  supported_extensions: string[];
+  last_event_at: string | null;
+  last_detected_filename: string | null;
+  last_error: string | null;
+}
+
+export interface ScanWatchDetectedEvent {
+  file_path: string;
+  filename: string;
+  file_format: "stl" | "obj" | "ply";
+  file_size_bytes: number;
+  modified_epoch_ms: number;
+  event_kind: "created" | "updated";
+  matching_models: MatchingScanModelSummary[];
+}
+
+export interface DimensionDiffRow {
+  key: "length" | "width" | "height";
+  label: string;
+  axis: "X" | "Y" | "Z";
+  model_mm: number;
+  task_mm: number | null;
+  diff_mm: number | null;
+  abs_diff_mm: number | null;
+  exceeds_threshold: boolean;
+}
+
+export interface DimensionComparisonResult {
+  rows: DimensionDiffRow[];
+  has_task_dims: boolean;
+  has_deviation_warning: boolean;
+  max_abs_diff_mm: number | null;
+  axis_order_mismatch_hint: boolean;
+}
+
+export function computeDimensionComparison(
+  modelDims: { length_x_mm: number; width_y_mm: number; height_z_mm: number },
+  taskDims: { length_mm: number | null; width_mm: number | null; height_mm: number | null },
+  thresholdMm: number = SCAN_DIM_DEVIATION_WARN_MM
+): DimensionComparisonResult {
+  const specs: Array<{
+    key: "length" | "width" | "height";
+    label: string;
+    axis: "X" | "Y" | "Z";
+    modelVal: number;
+    taskVal: number | null;
+  }> = [
+    { key: "length", label: "长 (X)", axis: "X", modelVal: modelDims.length_x_mm, taskVal: taskDims.length_mm },
+    { key: "width", label: "宽 (Y)", axis: "Y", modelVal: modelDims.width_y_mm, taskVal: taskDims.width_mm },
+    { key: "height", label: "高 (Z)", axis: "Z", modelVal: modelDims.height_z_mm, taskVal: taskDims.height_mm },
+  ];
+
+  let maxAbs: number | null = null;
+  let hasTaskDims = false;
+
+  const rows: DimensionDiffRow[] = specs.map((s) => {
+    const validTask =
+      s.taskVal !== null && s.taskVal !== undefined && Number.isFinite(s.taskVal) && s.taskVal > 0
+        ? s.taskVal
+        : null;
+    if (validTask !== null) {
+      hasTaskDims = true;
+    }
+    const diff = validTask !== null ? Number((s.modelVal - validTask).toFixed(2)) : null;
+    const absDiff = diff !== null ? Math.abs(diff) : null;
+    if (absDiff !== null) {
+      maxAbs = maxAbs === null ? absDiff : Math.max(maxAbs, absDiff);
+    }
+    return {
+      key: s.key,
+      label: s.label,
+      axis: s.axis,
+      model_mm: Number(s.modelVal.toFixed(2)),
+      task_mm: validTask !== null ? Number(validTask.toFixed(2)) : null,
+      diff_mm: diff,
+      abs_diff_mm: absDiff,
+      exceeds_threshold: absDiff !== null && absDiff > thresholdMm,
+    };
+  });
+
+  const hasDeviationWarning = rows.some((r) => r.exceeds_threshold);
+
+  let axisOrderMismatchHint = false;
+  if (
+    hasDeviationWarning &&
+    taskDims.length_mm !== null &&
+    taskDims.width_mm !== null &&
+    taskDims.height_mm !== null &&
+    taskDims.length_mm > 0 &&
+    taskDims.width_mm > 0 &&
+    taskDims.height_mm > 0
+  ) {
+    const mSorted = [modelDims.length_x_mm, modelDims.width_y_mm, modelDims.height_z_mm].sort((a, b) => a - b);
+    const tSorted = [taskDims.length_mm, taskDims.width_mm, taskDims.height_mm].sort((a, b) => a - b);
+    const sortedMaxDiff = Math.max(
+      Math.abs(mSorted[0] - tSorted[0]),
+      Math.abs(mSorted[1] - tSorted[1]),
+      Math.abs(mSorted[2] - tSorted[2])
+    );
+    if (sortedMaxDiff <= thresholdMm) {
+      axisOrderMismatchHint = true;
+    }
+  }
+
+  return {
+    rows,
+    has_task_dims: hasTaskDims,
+    has_deviation_warning: hasDeviationWarning,
+    max_abs_diff_mm: maxAbs,
+    axis_order_mismatch_hint: axisOrderMismatchHint,
+  };
+}
+
+export function formatScanBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export async function pickScanModelFile(): Promise<string | null> {
+  return invoke<string | null>("pick_scan_model_file");
+}
+
+export async function pickScanWatchDirectory(): Promise<string | null> {
+  return invoke<string | null>("pick_scan_watch_directory");
+}
+
+export async function inspectScanModelFile(params: {
+  filePath: string;
+  scaleFactor?: number;
+  taskId?: number | null;
+  includePreview?: boolean;
+}): Promise<ScanModelInspectResponse> {
+  return invoke<ScanModelInspectResponse>("inspect_scan_model_file", {
+    filePath: params.filePath,
+    scaleFactor: params.scaleFactor ?? 1.0,
+    taskId: params.taskId ?? null,
+    includePreview: params.includePreview ?? true,
+  });
+}
+
+export async function importTaskScanModel(input: {
+  task_id: number;
+  file_path: string;
+  scale_factor?: number;
+  unit_note?: string;
+  scanner_model?: string;
+  conflict_mode?: "new_version" | "overwrite";
+  is_demo?: boolean;
+}): Promise<ScanModelWithPreviewResponse> {
+  return invoke<ScanModelWithPreviewResponse>("import_task_scan_model", { input });
+}
+
+export async function importDemoBottleScanModel(
+  taskId: number,
+  conflictMode: "new_version" | "overwrite" = "new_version"
+): Promise<ScanModelWithPreviewResponse> {
+  return invoke<ScanModelWithPreviewResponse>("import_demo_bottle_scan_model", {
+    taskId,
+    conflictMode,
+  });
+}
+
+export async function listTaskScanModels(taskId: number): Promise<TaskScanModel[]> {
+  const res = await invoke<TaskScanModel[] | null>("list_task_scan_models", { taskId });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function loadScanModelPreview(modelId: number): Promise<ScanModelWithPreviewResponse> {
+  return invoke<ScanModelWithPreviewResponse>("load_scan_model_preview", { modelId });
+}
+
+export async function setActiveTaskScanModel(
+  taskId: number,
+  modelId: number
+): Promise<TaskScanModel> {
+  return invoke<TaskScanModel>("set_active_task_scan_model", { taskId, modelId });
+}
+
+export async function deleteTaskScanModel(modelId: number): Promise<void> {
+  await invoke<void>("delete_task_scan_model", { modelId });
+}
+
+export async function createTaskAndImportScanModel(input: {
+  file_path: string;
+  artifact_name: string;
+  task_code: string;
+  artifact_type?: string;
+  scale_factor?: number;
+  unit_note?: string;
+  scanner_model?: string;
+  notes?: string;
+}): Promise<CreateTaskAndImportScanResponse> {
+  return invoke<CreateTaskAndImportScanResponse>("create_task_and_import_scan_model", { input });
+}
+
+export async function getScanWatchConfig(): Promise<ScanWatchConfig | null> {
+  const res = await invoke<ScanWatchConfig | null>("get_scan_watch_config");
+  return res && typeof res === "object" ? res : null;
+}
+
+export async function saveScanWatchConfig(input: {
+  enabled: boolean;
+  watch_dir: string;
+}): Promise<ScanWatchConfig> {
+  return invoke<ScanWatchConfig>("save_scan_watch_config", { input });
+}
+
+/**
+ * Subscribe to `scan-watch-file-detected` from the Rust folder watcher.
+ * Also supports a DOM CustomEvent fallback (`packstudio:scan-watch-detected`) for automated E2E tests.
+ */
+export async function listenScanWatchDetected(
+  handler: (event: ScanWatchDetectedEvent) => void
+): Promise<() => void> {
+  const cleanups: Array<() => void> = [];
+
+  if (typeof window !== "undefined") {
+    const domListener = (ev: Event) => {
+      const detail = (ev as CustomEvent<ScanWatchDetectedEvent>).detail;
+      if (detail && typeof detail.file_path === "string" && typeof detail.filename === "string") {
+        handler(detail);
+      }
+    };
+    window.addEventListener("packstudio:scan-watch-detected", domListener);
+    cleanups.push(() => window.removeEventListener("packstudio:scan-watch-detected", domListener));
+  }
+
+  if (
+    typeof window !== "undefined" &&
+    (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown })
+      .__TAURI_EVENT_PLUGIN_INTERNALS__
+  ) {
+    try {
+      const rawUnlisten = await listen<ScanWatchDetectedEvent>(
+        "scan-watch-file-detected",
+        (event) => {
+          if (event.payload && typeof event.payload.file_path === "string") {
+            handler(event.payload);
+          }
+        }
+      );
+      cleanups.push(() => {
+        try {
+          rawUnlisten();
+        } catch {
+          // ignore cleanup errors outside Tauri runtime
+        }
+      });
+    } catch {
+      // Non-fatal outside Tauri runtime
+    }
+  }
+
+  return () => {
+    for (const fn of cleanups) {
+      fn();
+    }
+  };
+}

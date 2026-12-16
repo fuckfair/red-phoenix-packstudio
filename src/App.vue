@@ -9,6 +9,7 @@ import EquipmentWorkspace from "./components/EquipmentWorkspace.vue";
 import GlobalFeedbackOverlay from "./components/GlobalFeedbackOverlay.vue";
 import MaterialsWorkspace from "./components/MaterialsWorkspace.vue";
 import NewTaskWizardWorkspace from "./components/NewTaskWizardWorkspace.vue";
+import ScanWatchPromptModal from "./components/ScanWatchPromptModal.vue";
 import SettingsWorkspace from "./components/SettingsWorkspace.vue";
 import TasksWorkspace from "./components/TasksWorkspace.vue";
 import WorkflowGuideWorkspace from "./components/WorkflowGuideWorkspace.vue";
@@ -70,6 +71,7 @@ const activeLoadingPlanId = ref<number | null>(null);
 const activeReportMonth = ref<string | null>(null);
 const sessionReady = ref<boolean>(false);
 const restoreEpoch = ref<number>(0);
+const scanFocusSignal = ref<{ taskId: number; token: number } | null>(null);
 
 const appInfo = ref<AppRuntimeInfo | null>(null);
 const sidecarLoading = ref<boolean>(false);
@@ -103,6 +105,16 @@ function handleBackToTask(taskId: number, subTab?: TaskSubTab | null): void {
   selectedTaskId.value = taskId;
   activeTaskSubTab.value = subTab ?? null;
   activeTab.value = "tasks";
+}
+
+function handleOpenTaskScan(taskId: number): void {
+  selectedTaskId.value = taskId;
+  activeTaskSubTab.value = null;
+  activeTab.value = "tasks";
+  scanFocusSignal.value = {
+    taskId,
+    token: (scanFocusSignal.value?.token ?? 0) + 1,
+  };
 }
 
 function handleOpenBatchNesting(taskIds: number[]): void {
@@ -299,6 +311,7 @@ onMounted(() => {
           :selected-task-id="selectedTaskId"
           :initial-draft-json="recoveredTaskDraftJson"
           :initial-sub-tab="activeTaskSubTab"
+          :focus-scan-signal="scanFocusSignal"
           @select-task="(id) => (selectedTaskId = id)"
           @open-task-design="(task) => handleOpenTaskDesign(task)"
           @open-batch-nesting="handleOpenBatchNesting"
@@ -395,6 +408,11 @@ onMounted(() => {
     </footer>
 
     <GlobalFeedbackOverlay />
+    <ScanWatchPromptModal
+      :selected-task-id="selectedTaskId"
+      @open-task-scan="handleOpenTaskScan"
+      @db-updated="loadDatabaseStatus"
+    />
   </div>
 </template>
 

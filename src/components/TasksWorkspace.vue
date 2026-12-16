@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
 import RulesCheckDialog from "./RulesCheckDialog.vue";
+import TaskScanModelPanel from "./TaskScanModelPanel.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   BOX_TYPE_META,
@@ -63,7 +64,8 @@ import {
 const props = defineProps<{
   selectedTaskId?: number | null;
   initialDraftJson?: string | null;
-  initialSubTab?: "info" | "box" | "trials" | "audit" | null;
+  initialSubTab?: "info" | "scan" | "box" | "trials" | "audit" | null;
+  focusScanSignal?: { taskId: number; token: number } | null;
 }>();
 
 const emit = defineEmits<{
@@ -122,6 +124,8 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   calibration_recorded: "现场标定留痕",
   rules_yellow_acknowledged: "黄色项确认后定稿",
   rules_yellow_acknowledged_export: "黄色项确认后导出",
+  scan_model_imported: "导入三维扫描模型",
+  scan_model_overwritten: "覆盖三维扫描模型",
 };
 
 interface ParsedFailureFix {
@@ -239,7 +243,7 @@ const filterLevel = ref<"all" | PackagingLevel>("all");
 
 // Right pane mode & sub-tab
 const isCreatingNew = ref<boolean>(false);
-const detailSubTab = ref<"info" | "box" | "trials" | "audit">("info");
+const detailSubTab = ref<"info" | "scan" | "box" | "trials" | "audit">("info");
 const confirmDeleteId = ref<number | null>(null);
 
 // Box / Clamshell calculation form state (all dimensions strictly in mm)
@@ -1801,8 +1805,27 @@ watch(
 );
 
 onMounted(() => {
-  void loadAll(props.selectedTaskId ?? null);
+  const focus = props.focusScanSignal;
+  if (focus && focus.taskId) {
+    void loadAll(focus.taskId).then(() => {
+      detailSubTab.value = "scan";
+    });
+  } else {
+    void loadAll(props.selectedTaskId ?? null);
+  }
 });
+
+watch(
+  () => props.focusScanSignal?.token,
+  () => {
+    const focus = props.focusScanSignal;
+    if (focus && focus.taskId) {
+      void loadAll(focus.taskId).then(() => {
+        detailSubTab.value = "scan";
+      });
+    }
+  }
+);
 
 onBeforeUnmount(() => {
   flushTaskFormDraftNow();
@@ -2177,6 +2200,13 @@ onBeforeUnmount(() => {
               @click="detailSubTab = 'info'"
             >
               基本信息
+            </button>
+            <button
+              type="button"
+              :class="['subtab-btn', { active: detailSubTab === 'scan' }]"
+              @click="detailSubTab = 'scan'"
+            >
+              三维扫描
             </button>
             <button
               type="button"
@@ -2682,6 +2712,21 @@ onBeforeUnmount(() => {
             </template>
           </div>
         </form>
+
+        <!-- SUB-TAB: 3D Scan Model Import & Verification -->
+        <TaskScanModelPanel
+          v-else-if="selectedDetail && detailSubTab === 'scan'"
+          :task-id="selectedDetail.task.id"
+          :task-code="selectedDetail.task.task_code"
+          :artifact-name="selectedDetail.task.artifact_name"
+          :task-length-mm="selectedDetail.task.length_mm"
+          :task-width-mm="selectedDetail.task.width_mm"
+          :task-height-mm="selectedDetail.task.height_mm"
+          :is-locked="isSelectedLocked"
+          :reload-token="props.focusScanSignal?.token ?? 0"
+          @db-updated="emit('db-updated')"
+          @model-updated="loadAll(selectedDetail.task.id)"
+        />
 
         <!-- SUB-TAB 2: Box / Clamshell Dimension Calculator (mm, GB/T 23862) -->
         <div v-else-if="selectedDetail && detailSubTab === 'box'" class="box-section">

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import ActionButton from "./ActionButton.vue";
 import RulesThresholdCard from "./RulesThresholdCard.vue";
+import ScanWatchSettingsCard from "./ScanWatchSettingsCard.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   backupAndResetToStandard,
@@ -607,6 +608,8 @@ onMounted(() => {
       </section>
 
       <RulesThresholdCard />
+
+      <ScanWatchSettingsCard />
 
       <div class="settings-grid">
         <!-- Left column: Backup & Restore -->
