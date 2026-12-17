@@ -63,6 +63,7 @@ from .rules_engine import (
 )
 from .project_package import export_rppack, unpack_rppack
 from .mesh_pose import pose_from_three_points, suggest_scan_model_pose
+from .mesh_slice import generate_scan_model_layer_plan
 from .scan_model import (
     DEFAULT_MAX_PREVIEW_TRIANGLES,
     DEMO_BOTTLE_HEIGHT_Z_MM,
@@ -746,6 +747,20 @@ def handle_request(
                 max_preview_triangles=int(
                     params.get("max_preview_triangles", DEFAULT_MAX_PREVIEW_TRIANGLES)
                 ),
+            )
+            return ({"id": req_id, "ok": True, "result": result}, False)
+
+        if method == "generate_scan_model_layer_plan":
+            params = _require_params(request)
+            raw_pose = params.get("pose_rotation_deg")
+            pose_rotation = raw_pose if isinstance(raw_pose, list) else [0.0, 0.0, 0.0]
+            result = generate_scan_model_layer_plan(
+                file_path=str(params.get("file_path") or params.get("source_path")),
+                scale_factor=float(params.get("scale_factor", 1.0)),
+                pose_rotation_deg=pose_rotation,
+                sheet_thickness_mm=float(params["sheet_thickness_mm"]),
+                default_offset_mm=float(params.get("default_offset_mm", 0.0)),
+                tolerance_mm=float(params.get("tolerance_mm", 0.5)),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

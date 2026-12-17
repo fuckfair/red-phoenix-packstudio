@@ -80,6 +80,7 @@ SCALE_SOURCE_LABELS = {
     "auto_profile": "自动剖面",
     "manual": "手动",
     "default": "默认",
+    "scan_slice": "扫描切片",
 }
 
 SUPPORT_SHAPE_LABELS = {
@@ -567,6 +568,38 @@ def generate_job_sheet_pdf(
         if not generated_at or not str(generated_at).strip()
         else str(generated_at).strip()
     )
+
+    # Scan-model route: derive a display contour summary from the first sliced layer
+    # when no photo contour exists, so the job sheet still renders contour + dimensions.
+    if not contour_summary and layer_plan and (layer_plan.get("layers") or []):
+        from .contour import _polygon_area_and_perimeter, compute_obb_mm
+
+        first_layer = (layer_plan.get("layers") or [])[0]
+        base_poly = first_layer.get("section_polyline_mm") or first_layer.get("polyline_mm")
+        off_poly = first_layer.get("polyline_mm")
+        base_bbox = first_layer.get("section_bbox_mm") or first_layer.get("bbox_mm")
+        off_bbox = first_layer.get("bbox_mm")
+
+        def _fit_meta(poly: Any, bbox: Any) -> dict[str, Any]:
+            pts = _extract_poly_pts(poly)
+            if pts is None:
+                return {"polyline_mm": poly, "bbox_mm": bbox}
+            area, perim = _polygon_area_and_perimeter(pts)
+            return {
+                "polyline_mm": poly,
+                "bbox_mm": bbox,
+                "area_mm2": round(area, 3),
+                "perimeter_mm": round(perim, 3),
+                "obb_mm": compute_obb_mm(pts),
+            }
+
+        contour_summary = {
+            "base_contour": _fit_meta(base_poly, base_bbox),
+            "offset_contour": _fit_meta(off_poly, off_bbox),
+            "offset_mm": float((layer_plan or {}).get("default_offset_mm", offset_mm)),
+            "tolerance_mm": float((layer_plan or {}).get("tolerance_mm", tolerance_mm)),
+            "source": "scan_slice",
+        }
 
     sheet_thickness_mm: float | None = None
     if layer_plan and layer_plan.get("sheet_thickness_mm") is not None:

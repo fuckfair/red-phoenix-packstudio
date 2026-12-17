@@ -4,6 +4,7 @@ import ActionButton from "./ActionButton.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
 import RulesAssistPanel from "./RulesAssistPanel.vue";
 import RulesCheckDialog from "./RulesCheckDialog.vue";
+import ScanLayerPreview from "./ScanLayerPreview.vue";
 import SideViewEditor from "./SideViewEditor.vue";
 import TaskScanModelPanel from "./TaskScanModelPanel.vue";
 import VisualHull3DPreview from "./VisualHull3DPreview.vue";
@@ -91,6 +92,7 @@ import {
   type SupportBlockShape,
   type TaskStatus,
 } from "../lib/tauri";
+import type { GenerateScanModelLayerPlanResponse, TaskScanModel } from "../lib/scanTauri";
 
 const PREVIEW_MAX_DIM_PX = 1200;
 const SLIDER_DEBOUNCE_MS = 150;
@@ -165,6 +167,7 @@ const SCALE_SOURCE_LABELS: Record<LayerScaleSource, string> = {
   auto_profile: "自动剖面",
   manual: "手动",
   default: "默认",
+  scan_slice: "扫描切片",
 };
 
 const SUPPORT_SHAPE_LABELS: Record<SupportBlockShape, string> = {
@@ -705,12 +708,12 @@ function partColorForLayer(layerIndex: number): { fill: string; stroke: string }
 }
 
 const canGenerateJobSheet = computed<boolean>(() =>
-  Boolean(contourResult.value && !generatingJobSheet.value && !extracting.value)
+  Boolean((contourResult.value || layerPlan.value) && !generatingJobSheet.value && !extracting.value)
 );
 
 const canExportOutsourceZip = computed<boolean>(() =>
   Boolean(
-    contourResult.value &&
+    (contourResult.value || layerPlan.value) &&
       !exportingOutsourceZip.value &&
       !extracting.value &&
       !isSelectedEquipmentCnc.value
@@ -748,6 +751,12 @@ const activeLayerSlice = computed<LayerSliceMm | null>(() => {
   }
   return plan.layers[0];
 });
+
+const isScanSlicePlan = computed<boolean>(
+  () =>
+    layerPlan.value?.slice_source === "scan_slice" ||
+    layerPlan.value?.layers.some((l) => l.scale_source === "scan_slice") === true
+);
 
 const canGenerateLayers = computed<boolean>(() =>
   Boolean(
@@ -1970,6 +1979,36 @@ async function handleCaptureScanModelUpdated(): Promise<void> {
   }
 }
 
+async function handleScanLayerPlanGenerated(payload: {
+  response: GenerateScanModelLayerPlanResponse;
+  model: TaskScanModel;
+}): Promise<void> {
+  const plan = payload.response.plan;
+  layerPlan.value = plan;
+  artifactHeightMm.value = plan.artifact_height_mm;
+  sheetThicknessMm.value = plan.sheet_thickness_mm;
+  offsetMm.value = plan.default_offset_mm;
+  if (
+    payload.response.material_id !== null &&
+    payload.response.material_id !== undefined
+  ) {
+    selectedMaterialId.value = payload.response.material_id;
+  }
+  layerPlanBaseSignature.value = null;
+  syncLayerDraftValues(plan);
+  selectedLayerIndex.value = plan.layers[0]?.layer_index ?? null;
+  showLayerPreview.value = true;
+  nestingResult.value = null;
+  lastLayeredExportResult.value = null;
+  lastNestedDxfResult.value = null;
+  lastJobSheetResult.value = null;
+  lastOutsourceZipResult.value = null;
+  layerError.value = null;
+  activeView.value = "top";
+  await nextTick();
+  await persistProjectNow();
+}
+
 function fillSheetSizeFromEquipment(): void {
   const eq = selectedEquipment.value;
   if (!eq) return;
@@ -2198,7 +2237,11 @@ function buildDefaultNamedFile(
 }
 
 async function handleGenerateJobSheetPdf(): Promise<void> {
-  if (!contourResult.value || generatingJobSheet.value || isTaskRunning("capture:job-sheet-pdf")) {
+  if (
+    (!contourResult.value && !layerPlan.value) ||
+    generatingJobSheet.value ||
+    isTaskRunning("capture:job-sheet-pdf")
+  ) {
     return;
   }
   jobSheetError.value = null;
@@ -2251,7 +2294,7 @@ async function handleGenerateJobSheetPdf(): Promise<void> {
 
 async function handleExportOutsourceZip(): Promise<void> {
   if (
-    !contourResult.value ||
+    (!contourResult.value && !layerPlan.value) ||
     exportingOutsourceZip.value ||
     isTaskRunning("capture:outsource-zip")
   ) {
@@ -2532,6 +2575,7 @@ function collectCurrentLayerOverrides(markedManualLayerIndex?: number): LayerOve
 
 function onLayerParamInput(layerIndex: number, isScaleChange = false): void {
   selectedLayerIndex.value = layerIndex;
+  if (isScanSlicePlan.value) return;
   if (isScaleChange && layerDraftValues.value[layerIndex]) {
     layerDraftValues.value[layerIndex].scaleSource = "manual";
   }
@@ -2548,6 +2592,7 @@ function onLayerParamInput(layerIndex: number, isScaleChange = false): void {
 
 function onLayerParamCommit(layerIndex: number, isScaleChange = false): void {
   selectedLayerIndex.value = layerIndex;
+  if (isScanSlicePlan.value) return;
   if (isScaleChange && layerDraftValues.value[layerIndex]) {
     layerDraftValues.value[layerIndex].scaleSource = "manual";
   }
@@ -3796,9 +3841,12 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     layerExportMode.value =
       restoredLayerDesign.export_mode === "per_file" ? "per_file" : "multi_layer";
     layerPlan.value = restoredLayerDesign.plan ?? null;
-    layerPlanBaseSignature.value = restoredLayerDesign.plan
-      ? buildBaseContourSignature(contourResult.value)
-      : null;
+    layerPlanBaseSignature.value =
+      layerPlan.value &&
+      layerPlan.value.slice_source !== "scan_slice" &&
+      contourResult.value
+        ? buildBaseContourSignature(contourResult.value)
+        : null;
     syncLayerDraftValues(layerPlan.value);
     const savedLayerIdx = restoredLayerDesign.selected_layer_index;
     selectedLayerIndex.value =
@@ -4341,8 +4389,12 @@ onBeforeUnmount(() => {
           :task-height-mm="boundTask.height_mm"
           :is-locked="isTaskLocked"
           :reload-token="boundTask.id"
+          :task-material-id="boundTask.material_id ?? null"
+          :default-offset-mm="normalizedOffsetMm()"
+          :layer-design-thickness-mm="layerPlan?.sheet_thickness_mm ?? null"
           @db-updated="emit('db-updated')"
           @model-updated="handleCaptureScanModelUpdated"
+          @layer-plan-generated="handleScanLayerPlanGenerated"
         />
       </div>
       <div v-else class="capture-scan-empty">
@@ -4585,8 +4637,17 @@ onBeforeUnmount(() => {
         @dragleave="dragOverCanvas = false"
         @drop="onCanvasDrop"
       >
+        <!-- Scan-slice layer preview (per-layer contour vs model cross-section) -->
+        <div v-if="isScanSlicePlan && layerPlan && layerPlan.layers.length > 0" class="scan-layer-canvas-wrap">
+          <ScanLayerPreview
+            :plan="layerPlan"
+            :active-layer-index="selectedLayerIndex"
+            @select="(idx) => (selectedLayerIndex = idx)"
+          />
+        </div>
+
         <!-- Empty state -->
-        <div v-if="!hasPhoto" class="empty-canvas">
+        <div v-else-if="!hasPhoto" class="empty-canvas">
           <div class="empty-icon">⌖</div>
           <h3>导入正射样品照片开始取型</h3>
           <p>支持 JPG / PNG 格式，点击上方按钮或将照片拖拽到此画布。</p>
@@ -6053,6 +6114,21 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div v-if="isScanSlicePlan" class="quality-alert quality-alert-ok" data-testid="scan-layer-plan-banner">
+          <span>
+            当前分层方案来源：扫描模型 Z 轴切片（共 {{ layerPlan?.layer_count ?? 0 }} 层）。
+            轮廓只取外包、不挖内腔；可在「扫描模型」页调整材料/层厚/间隙后重新生成。
+          </span>
+        </div>
+
+        <div
+          v-if="isScanSlicePlan && layerPlan?.warnings && layerPlan.warnings.length > 0"
+          class="profile-warn-list"
+          data-testid="scan-layer-plan-warnings"
+        >
+          <div v-for="(w, wi) in layerPlan.warnings" :key="`scan-w-${wi}`">⚠ {{ w }}</div>
+        </div>
+
         <div class="layer-form-field">
           <label class="field-label" for="layer-material-select">选用材料档案</label>
           <select
@@ -6138,7 +6214,7 @@ onBeforeUnmount(() => {
         </p>
 
         <!-- Three-View Height Profile Auto-Scaling Card -->
-        <div class="profile-auto-card">
+        <div v-if="!isScanSlicePlan" class="profile-auto-card">
           <div class="profile-auto-head">
             <label class="profile-toggle-label">
               <input
@@ -6220,7 +6296,7 @@ onBeforeUnmount(() => {
             }}
           </ActionButton>
           <button
-            v-if="layerPlan"
+            v-if="layerPlan && !isScanSlicePlan"
             type="button"
             class="btn btn-subtle"
             :disabled="!canGenerateLayers"
@@ -6260,6 +6336,7 @@ onBeforeUnmount(() => {
               :key="layer.layer_index"
               class="layer-row-card"
               :class="{ 'is-active': activeLayerSlice?.layer_index === layer.layer_index }"
+              :data-testid="`layer-row-${layer.layer_code}`"
               @click="selectedLayerIndex = layer.layer_index"
             >
               <div class="layer-row-top">
@@ -6297,7 +6374,7 @@ onBeforeUnmount(() => {
                       min="10"
                       max="300"
                       step="1"
-                      :disabled="generatingLayers || isTaskLocked"
+                      :disabled="generatingLayers || isTaskLocked || isScanSlicePlan"
                       @input="onLayerParamInput(layer.layer_index, true)"
                       @blur="onLayerParamCommit(layer.layer_index, true)"
                       @keydown.enter="onLayerParamCommit(layer.layer_index, true)"
@@ -6316,7 +6393,7 @@ onBeforeUnmount(() => {
                       min="10"
                       max="300"
                       step="1"
-                      :disabled="generatingLayers || isTaskLocked"
+                      :disabled="generatingLayers || isTaskLocked || isScanSlicePlan"
                       @input="onLayerParamInput(layer.layer_index, true)"
                       @blur="onLayerParamCommit(layer.layer_index, true)"
                       @keydown.enter="onLayerParamCommit(layer.layer_index, true)"
@@ -6335,7 +6412,7 @@ onBeforeUnmount(() => {
                       min="0"
                       max="200"
                       step="0.5"
-                      :disabled="generatingLayers || isTaskLocked"
+                      :disabled="generatingLayers || isTaskLocked || isScanSlicePlan"
                       @input="onLayerParamInput(layer.layer_index, false)"
                       @blur="onLayerParamCommit(layer.layer_index, false)"
                       @keydown.enter="onLayerParamCommit(layer.layer_index, false)"
@@ -7637,6 +7714,18 @@ onBeforeUnmount(() => {
   background: var(--bg-subtle);
   color: var(--text-secondary);
 }
+.scale-source-badge.src-scan_slice {
+  background: var(--info-soft);
+  color: var(--info-strong);
+}
+.scan-layer-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  padding: 10px;
+  box-sizing: border-box;
+}
 .support-count-badge {
   font-size: 10px;
   padding: 1px 6px;
@@ -8824,6 +8913,11 @@ onBeforeUnmount(() => {
   color: var(--err-strong);
 }
 
+.quality-alert-ok {
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok);
+}
 .quality-alert-warn {
   background: var(--warn-soft);
   border: 1px solid var(--warn-border);

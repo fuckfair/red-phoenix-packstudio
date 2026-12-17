@@ -1082,6 +1082,10 @@ impl SidecarManager {
         self.call("pose_from_three_points", Some(params))
     }
 
+    pub fn generate_scan_model_layer_plan(&self, params: Value) -> Result<Value, String> {
+        self.call("generate_scan_model_layer_plan", Some(params))
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {

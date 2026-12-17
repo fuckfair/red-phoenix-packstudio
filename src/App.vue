@@ -330,7 +330,7 @@ onMounted(() => {
           :initial-sub-tab="activeTaskSubTab"
           :focus-scan-signal="scanFocusSignal"
           @select-task="(id) => (selectedTaskId = id)"
-          @open-task-design="(task) => handleOpenTaskDesign(task)"
+          @open-task-design="(task, viewTab) => handleOpenTaskDesign(task, viewTab)"
           @open-batch-nesting="handleOpenBatchNesting"
           @open-batch-record="handleOpenBatchRecord"
           @draft-changed="handleTaskDraftChanged"

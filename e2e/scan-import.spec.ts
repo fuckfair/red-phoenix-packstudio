@@ -118,6 +118,15 @@ async function installScanTauriMock(page: Page): Promise<void> {
     ];
 
     const scanModels: Array<Record<string, unknown>> = [];
+    const projectOverrides: Record<
+      number,
+      {
+        layer_design_json?: string | null;
+        nesting_design_json?: string | null;
+        offset_mm?: number;
+        three_view_json?: string | null;
+      }
+    > = {};
     let nextModelId = 1;
     let nextTaskId = 2;
 
@@ -310,16 +319,22 @@ async function installScanTauriMock(page: Page): Promise<void> {
       const sourcePath = String(found.source_path || "");
       const isBowl = sourcePath.endsWith("bowl_squat.stl");
       const isFigurine = sourcePath.endsWith("irregular_figurine.stl");
+      const isDemoBottle =
+        sourcePath.includes("POP4_演示瓶体") || sourcePath.includes("/mock/demo/") || Boolean(found.is_demo);
       const rawDims = isBowl
         ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
         : isFigurine
           ? { length_x_mm: 170.0, width_y_mm: 130.0, height_z_mm: 150.0 }
-          : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
+          : isDemoBottle
+            ? { length_x_mm: 120.0, width_y_mm: 120.0, height_z_mm: 240.0 }
+            : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
       const afterDims = isBowl
         ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
         : isFigurine
           ? { length_x_mm: 160.0, width_y_mm: 125.0, height_z_mm: 155.0 }
-          : { length_x_mm: 120.0, width_y_mm: 90.0, height_z_mm: 170.0 };
+          : isDemoBottle
+            ? { length_x_mm: 120.0, width_y_mm: 120.0, height_z_mm: 240.0 }
+            : { length_x_mm: 120.0, width_y_mm: 90.0, height_z_mm: 170.0 };
       const mkBbox = (d: { length_x_mm: number; width_y_mm: number; height_z_mm: number }) => ({
         min_x_mm: -d.length_x_mm / 2,
         min_y_mm: -d.width_y_mm / 2,
@@ -332,7 +347,7 @@ async function installScanTauriMock(page: Page): Promise<void> {
       const beforeVol = rawDims.length_x_mm * rawDims.width_y_mm * rawDims.height_z_mm;
       const afterVol = afterDims.length_x_mm * afterDims.width_y_mm * afterDims.height_z_mm;
       const reduction = ((beforeVol - afterVol) / beforeVol) * 100;
-      const angles = isBowl
+      const angles = isBowl || isDemoBottle
         ? [0.0, 0.0, 0.0]
         : isFigurine
           ? [18.0, -9.5, 4.0]
@@ -461,59 +476,202 @@ async function installScanTauriMock(page: Page): Promise<void> {
       };
     }
 
+    function makeProjectRecord(t: Record<string, unknown>) {
+      const pid = Number(t.capture_project_id ?? 0);
+      const ov = projectOverrides[pid] ?? {};
+      return {
+        id: pid,
+        name: `${String(t.task_code || "")} ${String(t.artifact_name || "")}`.trim(),
+        photo_path: null,
+        photo_filename: null,
+        photo_width_px: null,
+        photo_height_px: null,
+        calibration_p1_x_px: null,
+        calibration_p1_y_px: null,
+        calibration_p2_x_px: null,
+        calibration_p2_y_px: null,
+        calibration_length_mm: null,
+        px_per_mm: null,
+        threshold_value: 128,
+        foreground_mode: "auto",
+        offset_mm: ov.offset_mm ?? 2.0,
+        tolerance_mm: 0.5,
+        contour_result_json: null,
+        manual_control_points_json: null,
+        show_base_contour: true,
+        show_offset_contour: true,
+        show_bbox: true,
+        edit_nodes_mode: false,
+        calibration_mode: "auto",
+        board_preset: "A4",
+        marker_center_dx_mm: 240,
+        marker_center_dy_mm: 150,
+        rectified_photo_path: null,
+        rectified_width_px: null,
+        rectified_height_px: null,
+        calibration_params_json: null,
+        layer_design_json: ov.layer_design_json ?? null,
+        nesting_design_json: ov.nesting_design_json ?? null,
+        front_photo_path: null,
+        front_photo_filename: null,
+        front_photo_width_px: null,
+        front_photo_height_px: null,
+        side_photo_path: null,
+        side_photo_filename: null,
+        side_photo_width_px: null,
+        side_photo_height_px: null,
+        three_view_json: ov.three_view_json ?? null,
+        created_at: now,
+        updated_at: now,
+      };
+    }
+
     function makeTaskDetail(t: Record<string, unknown>) {
       return {
         task: t,
-        project: {
-          id: t.capture_project_id,
-          name: `${t.task_code} ${t.artifact_name}`,
-          photo_path: null,
-          photo_filename: null,
-          photo_width_px: null,
-          photo_height_px: null,
-          calibration_p1_x_px: null,
-          calibration_p1_y_px: null,
-          calibration_p2_x_px: null,
-          calibration_p2_y_px: null,
-          calibration_length_mm: null,
-          px_per_mm: null,
-          threshold_value: 128,
-          foreground_mode: "auto",
-          offset_mm: 2.0,
-          tolerance_mm: 0.5,
-          contour_result_json: null,
-          manual_control_points_json: null,
-          show_base_contour: true,
-          show_offset_contour: true,
-          show_bbox: true,
-          edit_nodes_mode: false,
-          calibration_mode: "auto",
-          board_preset: "A4",
-          marker_center_dx_mm: 240,
-          marker_center_dy_mm: 150,
-          rectified_photo_path: null,
-          rectified_width_px: null,
-          rectified_height_px: null,
-          calibration_params_json: null,
-          layer_design_json: null,
-          nesting_design_json: null,
-          front_photo_path: null,
-          front_photo_filename: null,
-          front_photo_width_px: null,
-          front_photo_height_px: null,
-          side_photo_path: null,
-          side_photo_filename: null,
-          side_photo_width_px: null,
-          side_photo_height_px: null,
-          three_view_json: null,
-          created_at: now,
-          updated_at: now,
-        },
+        project: makeProjectRecord(t),
         material: null,
         equipment: null,
         trial_fittings: [],
         audit_logs: [],
         versions: [t],
+      };
+    }
+
+    function makeScanSlicePlan(
+      model: Record<string, unknown>,
+      thickness: number,
+      gap: number,
+      tolerance: number
+    ) {
+      const hasPose = String(model.pose_source || "none") !== "none";
+      const baseL = Number(hasPose ? (model.upright_length_mm ?? model.length_x_mm) : model.length_x_mm);
+      const baseW = Number(hasPose ? (model.upright_width_mm ?? model.width_y_mm) : model.width_y_mm);
+      const height = Number(hasPose ? (model.upright_height_mm ?? model.height_z_mm) : model.height_z_mm);
+      const layerCount = Math.max(1, Math.ceil(height / thickness - 1e-9));
+      const profile = [
+        [0.0, 0.56],
+        [0.08, 0.62],
+        [0.24, 0.8],
+        [0.47, 1.0],
+        [0.66, 1.0],
+        [0.74, 0.9],
+        [0.855, 0.5],
+        [0.935, 0.32],
+        [1.0, 0.42],
+      ];
+      const factorAt = (t: number) => {
+        if (t <= profile[0][0]) return profile[0][1];
+        for (let i = 1; i < profile.length; i++) {
+          if (t <= profile[i][0]) {
+            const [t0, f0] = profile[i - 1];
+            const [t1, f1] = profile[i];
+            return f0 + ((t - t0) / Math.max(t1 - t0, 1e-9)) * (f1 - f0);
+          }
+        }
+        return profile[profile.length - 1][1];
+      };
+      const circlePts = (rx: number, ry: number): [number, number][] => {
+        const pts: [number, number][] = [];
+        const n = 48;
+        for (let i = 0; i < n; i++) {
+          const a = (2 * Math.PI * i) / n;
+          pts.push([Number((rx * Math.cos(a)).toFixed(3)), Number((ry * Math.sin(a)).toFixed(3))]);
+        }
+        return pts;
+      };
+      const layers = Array.from({ length: layerCount }, (_, idx) => {
+        const z0 = idx * thickness;
+        const z1 = Math.min((idx + 1) * thickness, height);
+        const mid = (z0 + Math.min((idx + 1) * thickness, height)) / 2;
+        const f = factorAt(height > 0 ? mid / height : 0);
+        const secRx = (baseL / 2) * f;
+        const secRy = (baseW / 2) * f;
+        const outRx = secRx + gap;
+        const outRy = secRy + gap;
+        const w = Number((outRx * 2).toFixed(3));
+        const h = Number((outRy * 2).toFixed(3));
+        const secW = Number((secRx * 2).toFixed(3));
+        const secH = Number((secRy * 2).toFixed(3));
+        const polyline = circlePts(outRx, outRy);
+        const sectionPolyline = circlePts(secRx, secRy);
+        return {
+          layer_index: idx + 1,
+          layer_code: `L${idx + 1}`,
+          z_start_mm: Number(z0.toFixed(4)),
+          z_end_mm: Number(((idx + 1) * thickness).toFixed(4)),
+          thickness_mm: thickness,
+          scale_ratio: 1,
+          scale_x_ratio: 1,
+          scale_y_ratio: 1,
+          scale_source: "scan_slice",
+          offset_mm: gap,
+          bbox_mm: {
+            min_x_mm: -outRx,
+            min_y_mm: -outRy,
+            max_x_mm: outRx,
+            max_y_mm: outRy,
+            width_mm: w,
+            height_mm: h,
+          },
+          area_mm2: Number((Math.PI * outRx * outRy).toFixed(3)),
+          perimeter_mm: Number((2 * Math.PI * Math.hypot(outRx, outRy)).toFixed(3)),
+          raw_vertex_count: polyline.length,
+          polyline_mm: polyline,
+          bezier_segments_mm: [],
+          support_blocks: [],
+          section_polyline_mm: sectionPolyline,
+          section_bbox_mm: {
+            min_x_mm: -secRx,
+            min_y_mm: -secRy,
+            max_x_mm: secRx,
+            max_y_mm: secRy,
+            width_mm: secW,
+            height_mm: secH,
+          },
+          section_bezier_segments_mm: [],
+          slice_sample_count: 7,
+          is_multi_component: false,
+          warning: null,
+        };
+      });
+      const total = Number((layerCount * thickness).toFixed(4));
+      return {
+        unit: "mm",
+        slice_source: "scan_slice",
+        artifact_height_mm: Number(height.toFixed(4)),
+        sheet_thickness_mm: thickness,
+        layer_count: layerCount,
+        total_liner_height_mm: total,
+        height_excess_mm: Number(Math.max(0, total - height).toFixed(4)),
+        default_offset_mm: gap,
+        tolerance_mm: tolerance,
+        profile_applied: false,
+        profile_mode: null,
+        profile_fallback_reason: null,
+        model_filename: String(model.source_filename || "scan_model.stl"),
+        model_bbox_mm: {
+          min_x_mm: -baseL / 2,
+          min_y_mm: -baseW / 2,
+          min_z_mm: 0,
+          max_x_mm: baseL / 2,
+          max_y_mm: baseW / 2,
+          max_z_mm: height,
+          length_x_mm: baseL,
+          width_y_mm: baseW,
+          height_z_mm: height,
+        },
+        pose_rotation_deg: [
+          Number(model.pose_rotation_x_deg ?? 0),
+          Number(model.pose_rotation_y_deg ?? 0),
+          Number(model.pose_rotation_z_deg ?? 0),
+        ],
+        pose_applied: hasPose,
+        cavity_policy: "outer_envelope_only",
+        multi_component_layers: [],
+        multi_component_warning: false,
+        warnings: ["轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。"],
+        layers,
       };
     }
 
@@ -829,16 +987,22 @@ async function installScanTauriMock(page: Page): Promise<void> {
             const sourcePath = String(found.source_path || "");
             const isBowl = sourcePath.endsWith("bowl_squat.stl");
             const isFigurine = sourcePath.endsWith("irregular_figurine.stl");
+            const isDemoBottle =
+              sourcePath.includes("POP4_演示瓶体") || sourcePath.includes("/mock/demo/") || Boolean(found.is_demo);
             const rawDims = isBowl
               ? { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 }
               : isFigurine
                 ? { length_x_mm: 170.0, width_y_mm: 130.0, height_z_mm: 150.0 }
-                : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
+                : isDemoBottle
+                  ? { length_x_mm: 120.0, width_y_mm: 120.0, height_z_mm: 240.0 }
+                  : { length_x_mm: 180.0, width_y_mm: 150.0, height_z_mm: 160.0 };
             const isZero = angles.every((a) => Math.abs(a) < 1e-6);
             let uprightDims = rawDims;
             if (!isZero) {
               if (isBowl) {
                 uprightDims = { length_x_mm: 180.0, width_y_mm: 180.0, height_z_mm: 60.0 };
+              } else if (isDemoBottle) {
+                uprightDims = rawDims;
               } else if (source === "auto") {
                 uprightDims = { length_x_mm: 120.0, width_y_mm: 90.0, height_z_mm: 170.0 };
               } else {
@@ -1036,6 +1200,234 @@ async function installScanTauriMock(page: Page): Promise<void> {
             };
             scanModels.push(rec);
             return { detail: makeTaskDetail(newTask), model: rec, inspect };
+          }
+          case "list_capture_projects":
+            return tasks.map((t) => makeProjectRecord(t));
+          case "get_task_by_capture_project": {
+            const pid = Number(args.projectId ?? args.captureProjectId ?? 0);
+            const found = tasks.find((t) => Number(t.capture_project_id) === pid);
+            return found ? { ...found } : null;
+          }
+          case "save_capture_project": {
+            const inp = (args.input as Record<string, unknown>) || {};
+            const pid = Number(inp.id ?? 0);
+            const prev = projectOverrides[pid] ?? {};
+            projectOverrides[pid] = {
+              ...prev,
+              layer_design_json:
+                inp.layer_design_json !== undefined
+                  ? (inp.layer_design_json as string | null)
+                  : (prev.layer_design_json ?? null),
+              nesting_design_json:
+                inp.nesting_design_json !== undefined
+                  ? (inp.nesting_design_json as string | null)
+                  : (prev.nesting_design_json ?? null),
+              offset_mm:
+                inp.offset_mm !== undefined ? Number(inp.offset_mm) : (prev.offset_mm ?? 2.0),
+              three_view_json:
+                inp.three_view_json !== undefined
+                  ? (inp.three_view_json as string | null)
+                  : (prev.three_view_json ?? null),
+            };
+            const task = tasks.find((t) => Number(t.capture_project_id) === pid) ?? tasks[0];
+            return makeProjectRecord(task);
+          }
+          case "list_calibration_presets":
+            return [];
+          case "check_design_rationality":
+          case "check_task_rationality":
+          case "check_tasks_rationality":
+            return {
+              unit: "mm",
+              passed: true,
+              blocks_finalize: false,
+              red_count: 0,
+              yellow_count: 0,
+              items: [],
+              summary: "检查通过（0 红 · 0 黄）。",
+            };
+          case "generate_scan_model_layer_plan": {
+            const inp = (args.input as Record<string, unknown>) || {};
+            const taskId = Number(inp.task_id);
+            const task = tasks.find((t) => t.id === taskId) ?? tasks[0];
+            const requestedId = inp.model_id !== null && inp.model_id !== undefined ? Number(inp.model_id) : null;
+            const model =
+              requestedId !== null
+                ? scanModels.find((m) => m.id === requestedId)
+                : scanModels.find((m) => m.task_id === taskId && m.is_active);
+            if (!model) throw new Error("当前任务尚未导入三维扫描模型，请先在「扫描模型」页导入并摆正模型。");
+            const thickness = Number(inp.sheet_thickness_mm);
+            const gap = Number(inp.default_offset_mm ?? 0);
+            const tolerance = Number(inp.tolerance_mm ?? 0.5);
+            const plan = makeScanSlicePlan(model, thickness, gap, tolerance);
+            const effectiveMaterialId =
+              inp.material_id !== null && inp.material_id !== undefined
+                ? Number(inp.material_id)
+                : task.material_id !== null && task.material_id !== undefined
+                  ? Number(task.material_id)
+                  : null;
+            if (effectiveMaterialId !== null) {
+              task.material_id = effectiveMaterialId;
+            }
+            const pid = Number(task.capture_project_id);
+            const design = {
+              artifact_height_mm: plan.artifact_height_mm,
+              material_id: effectiveMaterialId,
+              sheet_thickness_mm: plan.sheet_thickness_mm,
+              export_mode: "multi_layer",
+              plan,
+              selected_layer_index: 1,
+              show_layer_preview: true,
+            };
+            projectOverrides[pid] = {
+              ...(projectOverrides[pid] ?? {}),
+              layer_design_json: JSON.stringify(design),
+              offset_mm: gap,
+            };
+            task.has_layer_plan = true;
+            task.updated_at = now;
+            return {
+              plan,
+              material_id: effectiveMaterialId,
+              project: makeProjectRecord(task),
+            };
+          }
+          case "nest_layers": {
+            const layers = (args.layers as Array<Record<string, unknown>>) || [];
+            const sl = Number(args.sheetLengthMm || 1200);
+            const sw = Number(args.sheetWidthMm || 1000);
+            const margin = Number(args.marginMm || 10);
+            const gap = Number(args.partGapMm || 10);
+            let x = margin;
+            const y = margin;
+            let usedArea = 0;
+            const parts = layers.map((lyr, idx) => {
+              const bb = (lyr.bbox_mm as { width_mm: number; height_mm: number }) || {
+                width_mm: 160,
+                height_mm: 130,
+              };
+              const pw = bb.width_mm;
+              const ph = bb.height_mm;
+              const px = x;
+              x += pw + gap;
+              usedArea += pw * ph;
+              return {
+                layer_index: idx + 1,
+                layer_code: String(lyr.layer_code || `L${idx + 1}`),
+                sheet_index: 1,
+                x_mm: px,
+                y_mm: y,
+                placed_width_mm: pw,
+                placed_height_mm: ph,
+                rotation_deg: 0,
+                thickness_mm: Number(lyr.thickness_mm || 30),
+                offset_mm: Number(lyr.offset_mm || 0),
+                scale_ratio: Number(lyr.scale_ratio || 1),
+                z_start_mm: Number(lyr.z_start_mm || 0),
+                z_end_mm: Number(lyr.z_end_mm || 30),
+                area_mm2: pw * ph,
+                perimeter_mm: 2 * (pw + ph),
+                bbox_mm: {
+                  min_x_mm: px,
+                  min_y_mm: y,
+                  max_x_mm: px + pw,
+                  max_y_mm: y + ph,
+                  width_mm: pw,
+                  height_mm: ph,
+                },
+                placed_polyline_mm: [
+                  [px, y],
+                  [px + pw, y],
+                  [px + pw, y + ph],
+                  [px, y + ph],
+                ],
+              };
+            });
+            const sheetArea = sl * sw;
+            const util = Math.round((usedArea / sheetArea) * 1000) / 10;
+            const collision = {
+              passed: true,
+              overlap_pair_count: 0,
+              out_of_bounds_count: 0,
+              min_clearance_mm: gap,
+            };
+            return {
+              unit: "mm",
+              sheet_length_mm: sl,
+              sheet_width_mm: sw,
+              margin_mm: margin,
+              part_gap_mm: gap,
+              kerf_mm: Number(args.kerfMm || 0),
+              effective_gap_mm: gap,
+              allow_rotation: true,
+              total_layers: layers.length,
+              placed_count: layers.length,
+              unplaced_count: 0,
+              sheet_count: 1,
+              split_required: false,
+              has_unplaced: false,
+              total_sheet_area_mm2: sheetArea,
+              total_contour_area_mm2: usedArea,
+              total_bbox_area_mm2: usedArea,
+              overall_utilization_pct: util,
+              overall_bbox_utilization_pct: util,
+              collision_check: collision,
+              messages: [],
+              unplaced_layers: [],
+              sheets: [
+                {
+                  sheet_index: 1,
+                  sheet_code: "S1",
+                  sheet_length_mm: sl,
+                  sheet_width_mm: sw,
+                  sheet_area_mm2: sheetArea,
+                  part_count: parts.length,
+                  used_contour_area_mm2: usedArea,
+                  used_bbox_area_mm2: usedArea,
+                  utilization_pct: util,
+                  bbox_utilization_pct: util,
+                  collision_check: collision,
+                  parts,
+                },
+              ],
+            };
+          }
+          case "pick_job_sheet_pdf_path":
+            return "/tmp/packstudio-scan-e2e-jobsheet.pdf";
+          case "generate_job_sheet_pdf":
+          case "export_task_job_sheet_pdf": {
+            const designRaw = projectOverrides[Number(tasks[0].capture_project_id)]?.layer_design_json ?? "";
+            let lc = 1;
+            try {
+              const parsed = JSON.parse(designRaw) as { plan?: { layer_count?: number } };
+              lc = Number(parsed.plan?.layer_count ?? 1);
+            } catch {
+              lc = 1;
+            }
+            return {
+              file_path: "/tmp/packstudio-scan-e2e-jobsheet.pdf",
+              unit: "mm",
+              page_count: 1,
+              page_width_mm: 210,
+              page_height_mm: 297,
+              file_size_bytes: 42_500,
+              task_code: String(tasks[0].task_code || "RP-POP4-001"),
+              project_name: `${String(tasks[0].task_code || "")} ${String(tasks[0].artifact_name || "")}`,
+              qr_content: `PACKSTUDIO:${String(tasks[0].task_code || "RP-POP4-001")}`,
+              qr_module_count: 25,
+              has_sample_photo: false,
+              has_orientation_record: false,
+              has_orientation_photo: false,
+              support_block_count: 0,
+              equipment_name: "振动刀-默认",
+              material_name: "EPE-DEFAULT",
+              material_unfinalized: true,
+              layer_count: lc,
+              sheet_count: 1,
+              has_box_design: false,
+              warnings: [],
+              generated_at: now,
+            };
           }
           default:
             return null;
@@ -1396,6 +1788,71 @@ test("Three-point base plane pose: low-confidence auto suggests three-point, pic
   await expect(page.getByTestId("scan-notice-banner")).toContainText("已重置姿态为原始导入方向");
   await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(1)).toHaveText("150.0");
   await expect(page.getByTestId("scan-dim-row-height").locator("td").nth(2)).toHaveText("150.0");
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Scan mesh slicing acceptance: demo bottle pose -> generate 8-layer design -> layer preview -> nesting -> job sheet export", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(`${err.name}: ${err.message}`));
+
+  await installScanTauriMock(page);
+  await page.goto("/");
+
+  // 1. Open task「三维扫描」-> import demo bottle -> auto upright -> confirm pose & backfill.
+  await page.getByRole("button", { name: "三维扫描", exact: true }).click();
+  await expect(page.getByTestId("task-scan-panel")).toBeVisible();
+  await page.getByRole("button", { name: /一键导入演示瓶体 STL/ }).click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("120.0 × 120.0 × 240.0 mm");
+
+  await page.getByTestId("scan-auto-upright-btn").click();
+  await expect(page.getByTestId("scan-pose-suggestion")).toBeVisible();
+  await page.getByTestId("scan-confirm-suggestion-btn").click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已确认自动摆正姿态");
+  await expect(page.getByTestId("scan-meta-upright-dims")).toContainText("120.0 × 120.0 × 240.0 mm");
+
+  // 2. Slice design card: default material inherits task binding, 30 mm thickness -> 8 layers, gap 5 mm.
+  await expect(page.getByTestId("scan-slice-card")).toBeVisible();
+  await expect(page.getByTestId("scan-slice-hint")).toContainText("8 层");
+  await page.getByTestId("scan-slice-thickness-input").fill("30");
+  await page.getByTestId("scan-slice-gap-input").fill("5");
+  await expect(page.getByTestId("scan-slice-hint")).toContainText("8 层");
+  await page.getByTestId("scan-generate-layer-plan-btn").click();
+
+  // 3. Automatically jumps to「取型」layer page with per-layer contour vs model section preview.
+  await expect(page.getByRole("tab", { name: "取型", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("scan-layer-preview")).toBeVisible();
+  await expect(page.getByTestId("scan-layer-plan-banner")).toContainText("8 层");
+  await expect(page.getByTestId("scan-layer-preview")).toContainText("共 8 层");
+  for (let i = 1; i <= 8; i++) {
+    await expect(page.getByTestId(`scan-layer-chip-L${i}`)).toBeVisible();
+    await expect(page.getByTestId(`layer-row-L${i}`)).toBeVisible();
+  }
+
+  // 4. Per-layer comparison: L5 max outline = 120 + 2*5 = 130 mm vs 120 mm model section.
+  await page.getByTestId("scan-layer-chip-L5").click();
+  await expect(page.getByTestId("scan-layer-section-dims")).toContainText("120.00 × 120.00 mm");
+  await expect(page.getByTestId("scan-layer-contour-dims")).toContainText("130.00 × 130.00 mm");
+  await expect(page.getByTestId("layer-row-L5")).toContainText("扫描切片");
+
+  // 5. Existing nesting flow consumes the generated layer plan (8 task layers on sheet).
+  await page.getByRole("button", { name: /执行整板排版/ }).click();
+  await expect(page.getByTestId("scan-layer-preview")).toBeVisible();
+  await expect(page.locator(".nesting-result-box")).toContainText("8/8");
+  await expect(page.locator(".nesting-result-box")).toContainText("0 重叠");
+  await expect(page.locator(".sheet-preview-svg")).toContainText("L1");
+  await expect(page.locator(".sheet-preview-svg")).toContainText("L8");
+
+  // 6. Existing job sheet PDF export works for scan-slice layers (no photo contour required).
+  await page.getByRole("button", { name: /导出作业单 PDF（一页一任务）/ }).click();
+  await expect(page.locator("body")).toContainText("packstudio-scan-e2e-jobsheet.pdf");
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
