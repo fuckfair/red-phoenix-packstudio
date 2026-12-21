@@ -69,6 +69,11 @@ pub struct PackagingTask {
     pub material_name: Option<String>,
     pub material_status: Option<String>,
     pub equipment_name: Option<String>,
+    /// Explicit capture-page mode. NULL means infer from photos / scan models.
+    #[serde(default)]
+    pub capture_mode: Option<String>,
+    #[serde(default)]
+    pub has_scan_model: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -374,7 +379,11 @@ const TASK_SELECT_SQL: &str = "
         (SELECT COUNT(*) FROM trial_fitting_records tr WHERE tr.task_id = t.id) AS trial_count,
         m.name AS material_name,
         m.status AS material_status,
-        eq.name AS equipment_name
+        eq.name AS equipment_name,
+        t.capture_mode AS capture_mode,
+        CASE WHEN EXISTS (
+            SELECT 1 FROM task_scan_models sm WHERE sm.task_id = t.id
+        ) THEN 1 ELSE 0 END AS has_scan_model
     FROM packaging_tasks t
     LEFT JOIN capture_projects cp ON cp.id = t.capture_project_id
     LEFT JOIN materials m ON m.id = t.material_id
@@ -442,7 +451,34 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<PackagingTask> {
         material_name: row.get(56)?,
         material_status: row.get(57)?,
         equipment_name: row.get(58)?,
+        capture_mode: row.get(59)?,
+        has_scan_model: row.get::<_, i64>(60)? != 0,
     })
+}
+
+pub(crate) fn set_task_capture_mode_conn(
+    conn: &Connection,
+    task_id: i64,
+    mode: &str,
+) -> Result<PackagingTask, String> {
+    let normalized = match mode.trim() {
+        "photo" | "scan" => mode.trim().to_string(),
+        other => {
+            return Err(format!(
+                "不支持的取型方式：{other}（仅支持 photo / scan）"
+            ))
+        }
+    };
+    let updated = conn
+        .execute(
+            "UPDATE packaging_tasks SET capture_mode = ?1 WHERE id = ?2",
+            params![normalized, task_id],
+        )
+        .map_err(|err| format!("failed to save capture mode for task {task_id}: {err}"))?;
+    if updated == 0 {
+        return Err(format!("任务不存在 (id={task_id})"));
+    }
+    get_task_conn(conn, task_id)
 }
 
 fn row_to_trial_fitting(row: &Row<'_>) -> rusqlite::Result<TrialFittingRecord> {
@@ -1616,7 +1652,7 @@ pub(crate) fn create_task_version_conn(
              capture_project_id, material_id, equipment_id, is_locked,
              box_design_json, unit_outer_length_mm, unit_outer_width_mm, unit_outer_height_mm,
              unit_inner_length_mm, unit_inner_width_mm, unit_inner_height_mm,
-             box_type, label_orientation, label_fragile
+             box_type, label_orientation, label_fragile, capture_mode
          ) VALUES (
              ?1, ?2, ?3, ?4,
              ?5, ?6, ?7,
@@ -1627,7 +1663,7 @@ pub(crate) fn create_task_version_conn(
              ?19, ?20, ?21, 0,
              ?22, ?23, ?24, ?25,
              ?26, ?27, ?28,
-             ?29, ?30, ?31
+             ?29, ?30, ?31, ?32
          )",
         params![
             new_uid,
@@ -1661,6 +1697,7 @@ pub(crate) fn create_task_version_conn(
             source_task.box_type,
             source_task.label_orientation,
             if source_task.label_fragile { 1i64 } else { 0i64 },
+            source_task.capture_mode,
         ],
     )
     .map_err(|err| format!("failed to insert new task version: {err}"))?;

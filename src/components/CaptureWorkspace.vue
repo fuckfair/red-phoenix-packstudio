@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
-import ResizableRightPane from "./ResizableRightPane.vue";
-import RulesAssistPanel from "./RulesAssistPanel.vue";
+import CaptureExportCard from "./CaptureExportCard.vue";
+import CaptureLayerPlanCard from "./CaptureLayerPlanCard.vue";
+import CaptureNestingCard from "./CaptureNestingCard.vue";
 import RulesCheckDialog from "./RulesCheckDialog.vue";
 import ScanLayerPreview from "./ScanLayerPreview.vue";
 import SideViewEditor from "./SideViewEditor.vue";
@@ -29,6 +30,7 @@ import {
   generateMarkerPadsPdf,
   generateLayerPlan,
   getTaskByCaptureProject,
+  setTaskCaptureMode,
   importCapturePhoto,
   inspectCapturePhoto,
   listCalibrationPresets,
@@ -43,6 +45,7 @@ import {
   pickOutsourceZipPath,
   pickRppackSavePath,
   readCapturePhotoObjectUrl,
+  readCaptureViewPhotoObjectUrl,
   refitCaptureManualContour,
   saveCaptureProject,
   updateCalibrationPreset,
@@ -56,10 +59,7 @@ import {
   type CaptureViewTab,
   type ContourExtractionResult,
   type DxfExportResult,
-  type EquipmentOutputFormat,
   type EquipmentProfile,
-  type EquipmentStatus,
-  type EquipmentType,
   type FittedContourMm,
   type ForegroundMode,
   type HeightProfileResult,
@@ -72,10 +72,7 @@ import {
   type LayeredDxfExportResult,
   type MarkerPadsPdfResult,
   type MaterialProfile,
-  type MaterialStatus,
-  type MaterialType,
   type NestedDxfExportResult,
-  type NestedPartMm,
   type NestedSheetMm,
   type MaterialScheme,
   type NestingResult,
@@ -101,48 +98,6 @@ const DOUBLE_CLICK_MS = 380;
 const MAX_NODE_HISTORY = 50;
 const DXF_CHORD_TOLERANCE_MM = 0.1;
 
-const MATERIAL_TYPE_LABELS: Record<MaterialType, string> = {
-  surface: "表面",
-  cushion: "缓冲",
-  barrier: "阻隔",
-  case: "箱体",
-};
-
-const MATERIAL_STATUS_LABELS: Record<MaterialStatus, string> = {
-  active: "在用",
-  draft: "未定版",
-  retired: "停用",
-};
-
-const EQUIPMENT_TYPE_LABELS: Record<EquipmentType, string> = {
-  oscillating_knife: "振动刀",
-  cnc_mill: "数控铣",
-  laser: "激光",
-  outsource: "外协",
-  scanner: "三维扫描仪",
-};
-
-const EQUIPMENT_OUTPUT_LABELS: Record<EquipmentOutputFormat, string> = {
-  dxf: "DXF 输出",
-  outsource_zip: "导出外协包",
-  none: "仅建档案（不生成刀路）",
-};
-
-const EQUIPMENT_STATUS_LABELS: Record<EquipmentStatus, string> = {
-  active: "在用",
-  draft: "占位",
-  retired: "停用",
-};
-
-const NESTING_PART_COLORS = [
-  { fill: "rgba(37, 99, 235, 0.16)", stroke: "#2563eb" },
-  { fill: "rgba(124, 58, 237, 0.16)", stroke: "#7c3aed" },
-  { fill: "rgba(5, 150, 105, 0.16)", stroke: "#059669" },
-  { fill: "rgba(217, 119, 6, 0.16)", stroke: "#d97706" },
-  { fill: "rgba(220, 38, 38, 0.16)", stroke: "#dc2626" },
-  { fill: "rgba(8, 145, 178, 0.16)", stroke: "#0891b2" },
-];
-
 const SHOOTING_DISTANCE_PRESETS: { code: string; label: string; distanceMm: number }[] = [
   { code: "1000", label: "低架 1000", distanceMm: 1000 },
   { code: "1500", label: "三脚架 1500", distanceMm: 1500 },
@@ -161,19 +116,6 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
   trial_pending: "待试装",
   finalized: "已定稿",
   packed: "已装箱",
-};
-
-const SCALE_SOURCE_LABELS: Record<LayerScaleSource, string> = {
-  auto_profile: "自动剖面",
-  manual: "手动",
-  default: "默认",
-  scan_slice: "扫描切片",
-};
-
-const SUPPORT_SHAPE_LABELS: Record<SupportBlockShape, string> = {
-  rect: "矩形",
-  circle: "圆形",
-  polygon: "多边形",
 };
 
 function makeDefaultSideViewState(): SideViewStateStored {
@@ -199,7 +141,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "db-updated"): void;
-  (e: "back-to-task", taskId: number): void;
+  (e: "back-to-task", taskId: number, subTab?: "info" | "box" | "trials" | "audit"): void;
+  (e: "open-batch-nesting", taskIds: number[]): void;
   (e: "task-version-created", task: PackagingTask): void;
   (e: "project-selected", projectId: number | null): void;
 }>();
@@ -295,12 +238,17 @@ let copiedPathTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Three-view orthophoto state (top view is primary; front/side provide height-width profiles in mm)
 const activeView = ref<CaptureViewTab>("top");
+type CaptureMode = "photo" | "scan";
+const captureMode = ref<CaptureMode>("photo");
+const modeSwitchPrompt = ref<{ target: CaptureMode; source: string } | null>(null);
 const frontPhotoFilename = ref<string | null>(null);
 const frontPhotoWidthPx = ref<number>(0);
 const frontPhotoHeightPx = ref<number>(0);
+const frontThumbUrl = ref<string | null>(null);
 const sidePhotoFilename = ref<string | null>(null);
 const sidePhotoWidthPx = ref<number>(0);
 const sidePhotoHeightPx = ref<number>(0);
+const sideThumbUrl = ref<string | null>(null);
 const frontViewState = ref<SideViewStateStored>(makeDefaultSideViewState());
 const sideViewState = ref<SideViewStateStored>(makeDefaultSideViewState());
 const profileResult = ref<HeightProfileResult | null>(null);
@@ -695,17 +643,6 @@ const activeNestedSheet = computed<NestedSheetMm | null>(() => {
   if (!res || res.sheets.length === 0) return null;
   return res.sheets.find((s) => s.sheet_index === activeSheetIndex.value) ?? res.sheets[0];
 });
-
-function nestedPartSvgPoints(part: NestedPartMm, sheetWidth: number): string {
-  // Flip CAD +Y up to SVG +Y down inside sheet [0, sheetLength] x [0, sheetWidth]
-  return part.placed_polyline_mm
-    .map(([x, y]) => `${x.toFixed(2)},${(sheetWidth - y).toFixed(2)}`)
-    .join(" ");
-}
-
-function partColorForLayer(layerIndex: number): { fill: string; stroke: string } {
-  return NESTING_PART_COLORS[(Math.max(1, layerIndex) - 1) % NESTING_PART_COLORS.length];
-}
 
 const canGenerateJobSheet = computed<boolean>(() =>
   Boolean((contourResult.value || layerPlan.value) && !generatingJobSheet.value && !extracting.value)
@@ -1171,6 +1108,7 @@ function handleSideViewPhotoUpdated(viewKind: "front" | "side", project: Capture
     sidePhotoWidthPx.value = project.side_photo_width_px ?? 0;
     sidePhotoHeightPx.value = project.side_photo_height_px ?? 0;
   }
+  void refreshSideThumbUrls(project.id);
   emit("db-updated");
 }
 
@@ -1472,6 +1410,43 @@ function revokeCurrentPhotoUrl(): void {
   if (photoUrl.value) {
     URL.revokeObjectURL(photoUrl.value);
     photoUrl.value = null;
+  }
+}
+
+function revokeSideThumbUrls(): void {
+  if (frontThumbUrl.value) {
+    URL.revokeObjectURL(frontThumbUrl.value);
+    frontThumbUrl.value = null;
+  }
+  if (sideThumbUrl.value) {
+    URL.revokeObjectURL(sideThumbUrl.value);
+    sideThumbUrl.value = null;
+  }
+}
+
+async function refreshSideThumbUrls(projectId: number): Promise<void> {
+  revokeSideThumbUrls();
+  if (frontPhotoFilename.value && frontPhotoWidthPx.value > 0) {
+    try {
+      frontThumbUrl.value = await readCaptureViewPhotoObjectUrl(
+        projectId,
+        "front",
+        frontPhotoFilename.value
+      );
+    } catch {
+      frontThumbUrl.value = null;
+    }
+  }
+  if (sidePhotoFilename.value && sidePhotoWidthPx.value > 0) {
+    try {
+      sideThumbUrl.value = await readCaptureViewPhotoObjectUrl(
+        projectId,
+        "side",
+        sidePhotoFilename.value
+      );
+    } catch {
+      sideThumbUrl.value = null;
+    }
   }
 }
 
@@ -2004,7 +1979,12 @@ async function handleScanLayerPlanGenerated(payload: {
   lastJobSheetResult.value = null;
   lastOutsourceZipResult.value = null;
   layerError.value = null;
-  activeView.value = "top";
+  if (boundTask.value) {
+    boundTask.value = { ...boundTask.value, has_layer_plan: true };
+  }
+  if (captureMode.value !== "scan") {
+    activeView.value = "top";
+  }
   await nextTick();
   await persistProjectNow();
 }
@@ -2573,9 +2553,220 @@ function collectCurrentLayerOverrides(markedManualLayerIndex?: number): LayerOve
   });
 }
 
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+function offsetClosedPolygonMm(pts: [number, number][], offsetMm: number): [number, number][] {
+  const n = pts.length;
+  if (n < 3 || Math.abs(offsetMm) < 1e-6) {
+    return pts.map(([x, y]): [number, number] => [round3(x), round3(y)]);
+  }
+  let signedArea2 = 0;
+  for (let i = 0; i < n; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % n];
+    signedArea2 += x1 * y2 - x2 * y1;
+  }
+  const ccw = signedArea2 >= 0;
+  const edgeNormals: [number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % n];
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-9) {
+      edgeNormals.push([0, 0]);
+    } else if (ccw) {
+      edgeNormals.push([dy / len, -dx / len]);
+    } else {
+      edgeNormals.push([-dy / len, dx / len]);
+    }
+  }
+  const out: [number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const nPrev = edgeNormals[(i - 1 + n) % n];
+    const nCurr = edgeNormals[i];
+    const bx = nPrev[0] + nCurr[0];
+    const by = nPrev[1] + nCurr[1];
+    const blen = Math.hypot(bx, by);
+    let ux = nCurr[0];
+    let uy = nCurr[1];
+    let miter = 1;
+    if (blen > 1e-6) {
+      ux = bx / blen;
+      uy = by / blen;
+      const cosHalf = ux * nCurr[0] + uy * nCurr[1];
+      miter = Math.min(2.0, 1 / Math.max(0.5, cosHalf));
+    }
+    out.push([round3(pts[i][0] + ux * offsetMm * miter), round3(pts[i][1] + uy * offsetMm * miter)]);
+  }
+  return out;
+}
+
+function transformScanSliceLayer(
+  layer: LayerSliceMm,
+  scaleX: number,
+  scaleY: number,
+  nextOffsetMm: number
+): LayerSliceMm {
+  const basePts =
+    layer.section_polyline_mm && layer.section_polyline_mm.length >= 3
+      ? layer.section_polyline_mm
+      : layer.polyline_mm;
+  if (basePts.length < 3) return layer;
+
+  let minBx = Infinity;
+  let maxBx = -Infinity;
+  let minBy = Infinity;
+  let maxBy = -Infinity;
+  for (const [x, y] of basePts) {
+    if (x < minBx) minBx = x;
+    if (x > maxBx) maxBx = x;
+    if (y < minBy) minBy = y;
+    if (y > maxBy) maxBy = y;
+  }
+  const cx = (minBx + maxBx) / 2;
+  const cy = (minBy + maxBy) / 2;
+  const scaled: [number, number][] = basePts.map(([x, y]) => [
+    cx + (x - cx) * scaleX,
+    cy + (y - cy) * scaleY,
+  ]);
+  const outPts = offsetClosedPolygonMm(scaled, nextOffsetMm);
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let area2 = 0;
+  let perim = 0;
+  for (let i = 0; i < outPts.length; i++) {
+    const [x1, y1] = outPts[i];
+    const [x2, y2] = outPts[(i + 1) % outPts.length];
+    if (x1 < minX) minX = x1;
+    if (x1 > maxX) maxX = x1;
+    if (y1 < minY) minY = y1;
+    if (y1 > maxY) maxY = y1;
+    area2 += x1 * y2 - x2 * y1;
+    perim += Math.hypot(x2 - x1, y2 - y1);
+  }
+  return {
+    ...layer,
+    scale_ratio: round4((scaleX + scaleY) / 2),
+    scale_x_ratio: round4(scaleX),
+    scale_y_ratio: round4(scaleY),
+    scale_source: "scan_slice",
+    offset_mm: round3(nextOffsetMm),
+    polyline_mm: outPts,
+    bezier_segments_mm: [],
+    raw_vertex_count: outPts.length,
+    area_mm2: round3(Math.abs(area2) * 0.5),
+    perimeter_mm: round3(perim),
+    bbox_mm: {
+      min_x_mm: round3(minX),
+      min_y_mm: round3(minY),
+      max_x_mm: round3(maxX),
+      max_y_mm: round3(maxY),
+      width_mm: round3(maxX - minX),
+      height_mm: round3(maxY - minY),
+    },
+  };
+}
+
+function applyScanSliceLayerDraft(layerIndex: number, saveNow = false): void {
+  const plan = layerPlan.value;
+  if (!plan) return;
+  const draft = layerDraftValues.value[layerIndex];
+  if (!draft) return;
+  const target = plan.layers.find((l) => l.layer_index === layerIndex);
+  if (!target) return;
+
+  const origSx = target.scale_x_ratio ?? target.scale_ratio;
+  const origSy = target.scale_y_ratio ?? target.scale_ratio;
+  const safeSx =
+    Number.isFinite(draft.scaleXPct) && draft.scaleXPct >= 10 && draft.scaleXPct <= 300
+      ? draft.scaleXPct / 100
+      : origSx;
+  const safeSy =
+    Number.isFinite(draft.scaleYPct) && draft.scaleYPct >= 10 && draft.scaleYPct <= 300
+      ? draft.scaleYPct / 100
+      : origSy;
+  const safeOff =
+    Number.isFinite(draft.offsetMm) && draft.offsetMm >= 0 && draft.offsetMm <= 200
+      ? draft.offsetMm
+      : target.offset_mm;
+
+  const nextLayers = plan.layers.map((l) =>
+    l.layer_index === layerIndex ? transformScanSliceLayer(l, safeSx, safeSy, safeOff) : l
+  );
+  layerPlan.value = { ...plan, layers: nextLayers };
+  if (saveNow) {
+    void persistProjectNow();
+  } else {
+    scheduleAutoSave();
+  }
+}
+
+function handleLayerDraftInput(payload: {
+  layerIndex: number;
+  field: "scaleXPct" | "scaleYPct" | "offsetMm";
+  value: number;
+  isScaleChange: boolean;
+}): void {
+  const draft = layerDraftValues.value[payload.layerIndex];
+  if (draft) {
+    draft[payload.field] = payload.value;
+  }
+  onLayerParamInput(payload.layerIndex, payload.isScaleChange);
+}
+
+function handleLayerDraftCommit(payload: {
+  layerIndex: number;
+  isScaleChange: boolean;
+}): void {
+  onLayerParamCommit(payload.layerIndex, payload.isScaleChange);
+}
+
+function handleSupportFieldUpdate(payload: {
+  supportId: string;
+  field:
+    | "label"
+    | "assembly_order"
+    | "center_x_mm"
+    | "center_y_mm"
+    | "radius_mm"
+    | "width_mm"
+    | "height_mm"
+    | "notes";
+  value: string | number;
+}): void {
+  updateSupportBlockField(payload.supportId, (t) => {
+    if (payload.field === "label") t.label = String(payload.value);
+    else if (payload.field === "assembly_order") t.assembly_order = Number(payload.value) || 1;
+    else if (payload.field === "center_x_mm") t.center_x_mm = Number(payload.value) || 0;
+    else if (payload.field === "center_y_mm") t.center_y_mm = Number(payload.value) || 0;
+    else if (payload.field === "radius_mm") t.radius_mm = Number(payload.value) || 5;
+    else if (payload.field === "width_mm") t.width_mm = Number(payload.value) || 10;
+    else if (payload.field === "height_mm") t.height_mm = Number(payload.value) || 10;
+    else if (payload.field === "notes") t.notes = String(payload.value);
+  });
+}
+
 function onLayerParamInput(layerIndex: number, isScaleChange = false): void {
   selectedLayerIndex.value = layerIndex;
-  if (isScanSlicePlan.value) return;
+  if (isScanSlicePlan.value) {
+    if (layerEditTimer !== null) clearTimeout(layerEditTimer);
+    layerEditTimer = setTimeout(() => {
+      layerEditTimer = null;
+      applyScanSliceLayerDraft(layerIndex, false);
+    }, 150);
+    return;
+  }
   if (isScaleChange && layerDraftValues.value[layerIndex]) {
     layerDraftValues.value[layerIndex].scaleSource = "manual";
   }
@@ -2592,7 +2783,14 @@ function onLayerParamInput(layerIndex: number, isScaleChange = false): void {
 
 function onLayerParamCommit(layerIndex: number, isScaleChange = false): void {
   selectedLayerIndex.value = layerIndex;
-  if (isScanSlicePlan.value) return;
+  if (isScanSlicePlan.value) {
+    if (layerEditTimer !== null) {
+      clearTimeout(layerEditTimer);
+      layerEditTimer = null;
+    }
+    applyScanSliceLayerDraft(layerIndex, true);
+    return;
+  }
   if (isScaleChange && layerDraftValues.value[layerIndex]) {
     layerDraftValues.value[layerIndex].scaleSource = "manual";
   }
@@ -2695,7 +2893,11 @@ async function handleExportLayeredDxf(): Promise<void> {
   if (layerEditTimer !== null) {
     clearTimeout(layerEditTimer);
     layerEditTimer = null;
-    await runGenerateLayerPlan({ overrides: collectCurrentLayerOverrides() });
+    if (isScanSlicePlan.value && selectedLayerIndex.value !== null) {
+      applyScanSliceLayerDraft(selectedLayerIndex.value, false);
+    } else if (!isScanSlicePlan.value) {
+      await runGenerateLayerPlan({ overrides: collectCurrentLayerOverrides() });
+    }
   }
 
   const plan = layerPlan.value;
@@ -3726,6 +3928,7 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
   sidePhotoFilename.value = project.side_photo_filename;
   sidePhotoWidthPx.value = project.side_photo_width_px ?? 0;
   sidePhotoHeightPx.value = project.side_photo_height_px ?? 0;
+  void refreshSideThumbUrls(project.id);
   selectedSupportId.value = null;
 
   if (project.three_view_json) {
@@ -4195,6 +4398,58 @@ async function handleGenerateMarkerPadsPdf(markerSizeMm: 40 | 80): Promise<void>
   }
 }
 
+function inferCaptureMode(task: PackagingTask | null): CaptureMode {
+  if (task?.capture_mode === "photo" || task?.capture_mode === "scan") {
+    return task.capture_mode;
+  }
+  if (task?.has_scan_model) return "scan";
+  return "photo";
+}
+
+function layerSourceLabel(): string {
+  return isScanSlicePlan.value ? "三维扫描" : "拍照取型";
+}
+
+function hasExistingLayerDesign(): boolean {
+  return Boolean(
+    (layerPlan.value && layerPlan.value.layers.length > 0) || boundTask.value?.has_layer_plan
+  );
+}
+
+async function commitCaptureMode(next: CaptureMode): Promise<void> {
+  captureMode.value = next;
+  modeSwitchPrompt.value = null;
+  const task = boundTask.value;
+  if (!task) return;
+  task.capture_mode = next;
+  try {
+    const updated = await setTaskCaptureMode(task.id, next);
+    if (updated) {
+      boundTask.value = { ...task, ...updated, capture_mode: next };
+    }
+  } catch {
+    // The page already switched. Photos, scan models, and layers stay as they were.
+  }
+}
+
+async function requestCaptureMode(next: CaptureMode): Promise<void> {
+  if (next === captureMode.value || modeSwitchPrompt.value) return;
+  if (hasExistingLayerDesign()) {
+    modeSwitchPrompt.value = { target: next, source: layerSourceLabel() };
+    return;
+  }
+  await commitCaptureMode(next);
+}
+
+function applyOpeningCaptureMode(): void {
+  if (props.initialViewTab) {
+    captureMode.value = props.initialViewTab === "scan" ? "scan" : "photo";
+    activeView.value = props.initialViewTab;
+    return;
+  }
+  captureMode.value = inferCaptureMode(boundTask.value);
+}
+
 async function initProjects(): Promise<void> {
   try {
     await Promise.all([loadMaterialsCatalog(), loadEquipmentCatalog(), loadCalibrationPresets()]);
@@ -4209,19 +4464,24 @@ async function initProjects(): Promise<void> {
         ? list.find((p) => p.id === props.initialProjectId)
         : null;
     await hydrateProject(preferred ?? list[0]);
-    if (props.initialViewTab) {
-      activeView.value = props.initialViewTab;
-    }
+    applyOpeningCaptureMode();
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
   }
 }
+
+watch(activeView, async (view) => {
+  if (view !== "top") return;
+  await nextTick();
+  fitToViewport();
+});
 
 watch(
   () => props.initialViewTab,
   (nextView) => {
     if (nextView) {
       activeView.value = nextView;
+      captureMode.value = nextView === "scan" ? "scan" : "photo";
     }
   }
 );
@@ -4279,108 +4539,212 @@ onBeforeUnmount(() => {
   }
   if (copiedPathTimer !== null) clearTimeout(copiedPathTimer);
   revokeCurrentPhotoUrl();
+  revokeSideThumbUrls();
 });
 </script>
 
 <template>
   <div class="capture-shell">
     <RulesCheckDialog ref="rulesGate" />
-    <!-- Three-View Switcher Bar + Photo-Route Upper-Bound Disclaimer -->
-    <div class="three-view-bar">
-      <div class="tv-tabs" role="tablist" aria-label="取型视图切换（三视图 / 扫描模型）">
-        <button
-          type="button"
-          role="tab"
-          class="tv-tab"
-          :class="{ active: activeView === 'top' }"
-          :aria-selected="activeView === 'top'"
-          @click="activeView = 'top'"
-        >
-          <span>俯视图 (Top)</span>
-          <span class="tv-tab-status" :class="{ ok: Boolean(contourResult) }">
-            {{ contourResult ? "已提轮廓" : hasPhoto ? "待标定" : "主视图" }}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tv-tab"
-          :class="{ active: activeView === 'front' }"
-          :aria-selected="activeView === 'front'"
-          @click="activeView = 'front'"
-        >
-          <span>正面图 (Front)</span>
-          <span class="tv-tab-status" :class="{ ok: Boolean(frontViewState.contour_result) }">
-            {{ frontViewStatusText }}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tv-tab"
-          :class="{ active: activeView === 'side' }"
-          :aria-selected="activeView === 'side'"
-          @click="activeView = 'side'"
-        >
-          <span>侧面图 (Side)</span>
-          <span class="tv-tab-status" :class="{ ok: Boolean(sideViewState.contour_result) }">
-            {{ sideViewStatusText }}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tv-tab"
-          :class="{ active: activeView === 'scan' }"
-          :aria-selected="activeView === 'scan'"
-          data-testid="tab-scan-model"
-          @click="activeView = 'scan'"
-        >
-          <span>扫描模型</span>
-          <span class="tv-tab-status" :class="{ ok: Boolean(boundTask) }">
-            {{ boundTask ? "已绑定任务" : "待绑定任务" }}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tv-tab"
-          :class="{ active: activeView === 'preview3d' }"
-          :aria-selected="activeView === 'preview3d'"
-          data-testid="tab-visual-hull-3d"
-          @click="activeView = 'preview3d'"
-        >
-          <span>近似 3D 预览</span>
-          <span class="tv-tab-status" :class="{ ok: threeView3DReady }">
-            {{ visualHullTabStatusText }}
-          </span>
-        </button>
+
+    <!-- Top Mode Switcher Bar (Two-choice authoritative toggle + task context) -->
+    <header class="capture-mode-header">
+      <div class="capture-mode-left">
+        <div class="capture-mode-bar" data-testid="capture-mode-bar" role="group" aria-label="取型方式">
+          <button
+            type="button"
+            class="capture-mode-btn"
+            :class="{ active: captureMode === 'photo' }"
+            :aria-pressed="captureMode === 'photo'"
+            data-testid="capture-mode-photo"
+            @click="requestCaptureMode('photo')"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="3" y="6" width="18" height="13" rx="2.5" stroke="currentColor" stroke-width="1.8" />
+              <circle cx="12" cy="12.5" r="3.2" stroke="currentColor" stroke-width="1.8" />
+              <path d="M8.5 6L9.8 4H14.2L15.5 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>拍照取型</span>
+          </button>
+          <button
+            type="button"
+            class="capture-mode-btn"
+            :class="{ active: captureMode === 'scan' }"
+            :aria-pressed="captureMode === 'scan'"
+            data-testid="capture-mode-scan"
+            @click="requestCaptureMode('scan')"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+              <path d="M12 21V12M12 12L20 7.5M12 12L4 7.5" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            </svg>
+            <span>三维扫描</span>
+          </button>
+        </div>
+        <span class="capture-mode-note">
+          {{
+            captureMode === "photo"
+              ? "拍摄三视图校准尺寸，切换模式不删数据。"
+              : "导入扫描模型、放平底面后直接生成分层。"
+          }}
+        </span>
       </div>
 
-      <div class="tv-boundary-pill" title="三视图取型是照片取型路线的上限；复杂曲面、深空腔、镂空或一级贵重文物请走三维扫描路线。">
-        ⓘ 三视图为照片路线上限 · 复杂曲面 / 空腔 / 贵重件请走三维扫描
+      <div v-if="boundTask" class="capture-mode-task">
+        <span class="mode-task-code">{{ boundTask.task_code }}</span>
+        <span class="mode-task-ver">v{{ boundTask.version_no }}</span>
+        <strong class="mode-task-name" :title="boundTask.artifact_name">{{ boundTask.artifact_name }}</strong>
+        <span class="mode-task-ver">{{ TASK_STATUS_LABELS[boundTask.status] }}</span>
+        <span v-if="isTaskLocked" class="mode-task-lock">已锁定</span>
+        <ActionButton
+          type="button"
+          class="btn btn-subtle"
+          task-key="rppack:export"
+          :disabled="taskActionBusy"
+          loading-text="导出中…"
+          @click="handleExportBoundTaskRppack"
+        >
+          导出 .rppack
+        </ActionButton>
+        <button
+          type="button"
+          class="btn btn-subtle"
+          @click="emit('back-to-task', boundTask.id)"
+        >
+          返回任务详情
+        </button>
+      </div>
+    </header>
+
+    <!-- Mode Switch Guard Modal (when existing layer plan exists) -->
+    <div v-if="modeSwitchPrompt" class="mode-switch-backdrop">
+      <div
+        class="mode-switch-dialog"
+        role="dialog"
+        aria-modal="true"
+        data-testid="capture-mode-switch-dialog"
+      >
+        <div class="mode-switch-title">确认切换取型方式？</div>
+        <p>
+          已有分层来自「{{ modeSwitchPrompt.source }}」。切换取型方式不会删除照片、扫描模型，也不会覆盖这份分层。
+        </p>
+        <div class="mode-switch-actions">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="capture-mode-switch-cancel"
+            @click="modeSwitchPrompt = null"
+          >
+            留在当前
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="capture-mode-switch-confirm"
+            @click="commitCaptureMode(modeSwitchPrompt.target)"
+          >
+            仍然切换
+          </button>
+        </div>
       </div>
     </div>
 
-    <!-- 3D Scan Model Entry (side-by-side with three-view tabs) -->
+    <!-- Photo Mode Top Strip: 3-View Thumbnail Cards + Independent Approx-3D Zone -->
+    <div v-show="captureMode === 'photo'" class="photo-mode-flow" data-testid="photo-mode-flow">
+      <div class="view-card-row" data-testid="photo-view-cards">
+        <button
+          type="button"
+          class="view-thumb-card"
+          :class="{ active: activeView === 'top', ready: Boolean(contourResult) }"
+          data-testid="card-view-top"
+          @click="activeView = 'top'"
+        >
+          <span class="view-thumb-box">
+            <img v-if="hasPhoto && photoUrl" :src="photoUrl" alt="俯视图缩略图" />
+            <svg v-else width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="7" stroke="currentColor" stroke-width="1.6" />
+              <circle cx="12" cy="12" r="2.2" stroke="currentColor" stroke-width="1.6" />
+            </svg>
+          </span>
+          <span class="view-thumb-meta">
+            <strong>俯视图</strong>
+            <small>{{ contourResult ? "已提取轮廓" : hasPhoto ? "待标定" : "未导入照片" }}</small>
+          </span>
+          <span class="view-thumb-dot" :class="{ ok: Boolean(contourResult), pending: hasPhoto && !contourResult }"></span>
+        </button>
+
+        <button
+          type="button"
+          class="view-thumb-card"
+          :class="{ active: activeView === 'front', ready: Boolean(frontViewState.contour_result) }"
+          data-testid="card-view-front"
+          @click="activeView = 'front'"
+        >
+          <span class="view-thumb-box">
+            <img v-if="frontThumbUrl" :src="frontThumbUrl" alt="正面图缩略图" />
+            <svg v-else width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M8 5H16L17.5 19H6.5L8 5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <span class="view-thumb-meta">
+            <strong>正面图</strong>
+            <small>{{ frontViewStatusText }}</small>
+          </span>
+          <span class="view-thumb-dot" :class="{ ok: Boolean(frontViewState.contour_result), pending: Boolean(frontPhotoFilename) && !frontViewState.contour_result }"></span>
+        </button>
+
+        <button
+          type="button"
+          class="view-thumb-card"
+          :class="{ active: activeView === 'side', ready: Boolean(sideViewState.contour_result) }"
+          data-testid="card-view-side"
+          @click="activeView = 'side'"
+        >
+          <span class="view-thumb-box">
+            <img v-if="sideThumbUrl" :src="sideThumbUrl" alt="侧面图缩略图" />
+            <svg v-else width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M9.5 5H14.5L15.8 19H8.2L9.5 5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <span class="view-thumb-meta">
+            <strong>侧面图</strong>
+            <small>{{ sideViewStatusText }}</small>
+          </span>
+          <span class="view-thumb-dot" :class="{ ok: Boolean(sideViewState.contour_result), pending: Boolean(sidePhotoFilename) && !sideViewState.contour_result }"></span>
+        </button>
+      </div>
+
+      <section class="approx-3d-section" data-testid="approx-3d-section">
+        <button
+          type="button"
+          class="view-thumb-card approx-3d-card"
+          :class="{ active: activeView === 'preview3d' }"
+          data-testid="tab-visual-hull-3d"
+          @click="activeView = 'preview3d'"
+        >
+          <span class="view-thumb-box approx-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 3L19.5 7.25V16.75L12 21L4.5 16.75V7.25L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+              <path d="M12 21V12M12 12L19.5 7.25M12 12L4.5 7.25" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2 2" />
+            </svg>
+          </span>
+          <span class="view-thumb-meta">
+            <strong>近似三维 <em class="approx-tag">仅核对</em></strong>
+            <small>{{ visualHullTabStatusText }}</small>
+          </span>
+        </button>
+      </section>
+    </div>
+
+    <!-- 3D Scan Focused 3-Step Workbench -->
     <section
-      v-if="activeView === 'scan'"
+      v-show="captureMode === 'scan'"
       class="capture-scan-view"
       data-testid="capture-scan-view"
     >
       <div v-if="boundTask" class="capture-scan-inner">
-        <div class="capture-scan-head">
-          <div>
-            <h3>三维扫描模型（任务 {{ boundTask.task_code }} · {{ boundTask.artifact_name }}）</h3>
-            <p class="capture-scan-sub">
-              与三视图并列查看扫描模型与包围盒尺寸；导入逻辑与任务详情页「三维扫描」完全复用。
-            </p>
-          </div>
-          <button type="button" class="btn btn-subtle" @click="activeView = 'top'">
-            ← 返回三视图
-          </button>
-        </div>
         <TaskScanModelPanel
+          layout="workbench"
           :task-id="boundTask.id"
           :task-code="boundTask.task_code"
           :artifact-name="boundTask.artifact_name"
@@ -4392,116 +4756,150 @@ onBeforeUnmount(() => {
           :task-material-id="boundTask.material_id ?? null"
           :default-offset-mm="normalizedOffsetMm()"
           :layer-design-thickness-mm="layerPlan?.sheet_thickness_mm ?? null"
+          :has-layer-plan="Boolean(layerPlan && layerPlan.layers.length > 0) || Boolean(boundTask?.has_layer_plan)"
+          :has-nesting="Boolean(nestingResult && nestingResult.sheets.length > 0) || Boolean(boundTask?.has_nesting)"
+          :has-job-sheet="Boolean(lastJobSheetResult) || Boolean(boundTask?.has_box_design) || boundTask?.status === 'trial_pending' || boundTask?.status === 'finalized' || boundTask?.status === 'packed'"
+          :task-status="boundTask?.status ?? null"
           @db-updated="emit('db-updated')"
           @model-updated="handleCaptureScanModelUpdated"
           @layer-plan-generated="handleScanLayerPlanGenerated"
-        />
+          @open-batch-nesting="(ids) => emit('open-batch-nesting', ids)"
+          @open-task="(id, subTab) => emit('back-to-task', id, subTab)"
+        >
+          <template #layers-result>
+            <div
+              v-if="captureMode === 'scan' && layerPlan && layerPlan.layers.length > 0"
+              class="scan-layers-outcome"
+              data-testid="scan-layers-outcome"
+            >
+              <div class="scan-next-steps-card" data-testid="scan-next-steps-card">
+                <div class="next-steps-info">
+                  <span class="next-steps-check" aria-hidden="true">✓</span>
+                  <div>
+                    <strong>
+                      已生成 {{ layerPlan.layer_count }} 层随型内衬（总高 {{ layerPlan.total_liner_height_mm.toFixed(0) }} mm）
+                    </strong>
+                    <p>可核对下方每层截面轮廓，或直接前往整板排版与导出作业单。</p>
+                  </div>
+                </div>
+                <div class="next-steps-actions">
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    data-testid="scan-goto-nesting-btn"
+                    @click="emit('open-batch-nesting', [boundTask.id])"
+                  >
+                    前往整板排版 →
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    data-testid="scan-goto-jobsheet-btn"
+                    @click="emit('back-to-task', boundTask.id, 'box')"
+                  >
+                    去任务页导出作业单
+                  </button>
+                  <ActionButton
+                    type="button"
+                    class="btn btn-subtle"
+                    data-testid="scan-quick-export-dxf-btn"
+                    :loading="exportingDxf"
+                    loading-text="导出中…"
+                    :disabled="!canExportLayeredDxf"
+                    @click="handleExportLayeredDxf"
+                  >
+                    导出分层 DXF
+                  </ActionButton>
+                </div>
+              </div>
+
+              <div class="capture-panel scan-preview-panel">
+                <ScanLayerPreview
+                  :plan="layerPlan"
+                  :active-layer-index="selectedLayerIndex"
+                  @select="(idx) => (selectedLayerIndex = idx)"
+                />
+              </div>
+            </div>
+          </template>
+        </TaskScanModelPanel>
       </div>
-      <div v-else class="capture-scan-empty">
-        <h3>当前取型项目尚未绑定包装任务</h3>
-        <p>
-          三维扫描模型随任务档案保存。请先在「新建向导」选择「三维扫描」取型方式，或在任务详情页的「三维扫描」子页签中导入模型后再回到这里查看。
-        </p>
-        <button type="button" class="btn btn-secondary" @click="activeView = 'top'">
-          返回三视图取型
-        </button>
+      <div v-else class="scan-unbound-wrap">
+        <section class="capture-panel capture-scan-empty">
+          <h3>还没有绑定包装任务</h3>
+          <p class="capture-lead">先在新建向导里选好取型方式，或从任务页打开任务后再进行三维扫描。</p>
+          <button type="button" class="btn btn-secondary" @click="requestCaptureMode('photo')">
+            改用拍照取型
+          </button>
+        </section>
       </div>
     </section>
 
-    <!-- Approximate 3D Visual Hull Preview -->
-    <VisualHull3DPreview
-      v-if="activeView === 'preview3d'"
-      :project-id="activeProjectId"
-      :project-name="projectName"
-      :task-code="boundTask?.task_code ?? ''"
-      :top-has-photo="hasPhoto"
-      :top-px-per-mm="pxPerMm"
-      :top-contour="contourResult"
-      :front-has-photo="Boolean(frontPhotoFilename && frontPhotoWidthPx > 0)"
-      :front-px-per-mm="frontViewState.px_per_mm"
-      :front-contour="frontViewState.contour_result"
-      :side-has-photo="Boolean(sidePhotoFilename && sidePhotoWidthPx > 0)"
-      :side-px-per-mm="sideViewState.px_per_mm"
-      :side-contour="sideViewState.contour_result"
-      :layer-plan="layerPlan"
-      @switch-view="(v) => (activeView = v)"
-    />
-
-    <!-- Front / Side View Editor -->
-    <SideViewEditor
-      v-if="activeView === 'front' || activeView === 'side'"
-      :project-id="activeProjectId"
-      :view-kind="activeView"
-      :photo-filename="activeView === 'front' ? frontPhotoFilename : sidePhotoFilename"
-      :photo-width-px="activeView === 'front' ? frontPhotoWidthPx : sidePhotoWidthPx"
-      :photo-height-px="activeView === 'front' ? frontPhotoHeightPx : sidePhotoHeightPx"
-      :state="activeView === 'front' ? frontViewState : sideViewState"
-      :profile-result="profileResult"
-      :is-task-locked="isTaskLocked"
-      @update:state="handleSideViewStateUpdate(activeView, $event)"
-      @photo-updated="handleSideViewPhotoUpdated(activeView, $event)"
-      @contour-changed="handleSideViewContourChanged"
-      @back-to-top="activeView = 'top'"
-    />
-
-    <!-- Top View (Primary Capture, Layers, Support Blocks, Nesting & Export) -->
-    <div v-show="activeView === 'top'" class="capture-layout">
-    <!-- Left main canvas area -->
-    <section class="canvas-column">
-      <!-- Bound Task Context Bar -->
-      <div v-if="boundTask" :class="['task-context-bar', { 'task-context-locked': isTaskLocked }]">
-        <div class="task-context-left">
-          <span class="task-ctx-code">{{ boundTask.task_code }}</span>
-          <span class="task-ctx-ver">v{{ boundTask.version_no }}</span>
-          <strong class="task-ctx-name">{{ boundTask.artifact_name }}</strong>
-          <span class="task-ctx-status">{{ TASK_STATUS_LABELS[boundTask.status] }}</span>
-          <span v-if="boundTask.assignee" class="task-ctx-meta">负责人：{{ boundTask.assignee }}</span>
-          <span
-            v-if="boundTask.orientation_notes || boundTask.orientation_decided_by"
-            class="task-ctx-orient"
-            :title="`摆放朝向（由文物保护人员决定）：${boundTask.orientation_notes || '已附照'}`"
-          >
-            朝向：{{ boundTask.orientation_notes || "已附朝向照" }}
-            <template v-if="boundTask.orientation_decided_by">（决定人：{{ boundTask.orientation_decided_by }}）</template>
-          </span>
-          <span v-if="isTaskLocked" class="task-ctx-lock">
-            🔒 已定稿锁定（只读模式，修改须新建版本）
-          </span>
-        </div>
-        <div class="task-context-actions">
-          <ActionButton
-            v-if="isTaskLocked"
-            type="button"
-            class="btn btn-primary"
-            :loading="taskActionBusy"
-            loading-text="创建中…"
-            @click="handleCreateVersionFromCapture"
-          >
-            新建版本以修改
-          </ActionButton>
-          <ActionButton
-            type="button"
-            class="btn btn-subtle"
-            task-key="rppack:export"
-            :disabled="taskActionBusy"
-            loading-text="导出中…"
-            @click="handleExportBoundTaskRppack"
-          >
-            导出 .rppack
-          </ActionButton>
-          <button
-            type="button"
-            class="btn btn-subtle"
-            @click="emit('back-to-task', boundTask.id)"
-          >
-            返回任务详情
-          </button>
-        </div>
+    <!-- Photo Mode Workbench: Full-height Canvas on Left + Scrollable Inspector on Right -->
+    <section
+      v-show="captureMode === 'photo'"
+      class="capture-photo-view"
+      data-testid="capture-photo-view"
+    >
+      <div v-if="activeView === 'preview3d'" class="photo-full-stage">
+        <VisualHull3DPreview
+          :project-id="activeProjectId"
+          :project-name="projectName"
+          :task-code="boundTask?.task_code ?? ''"
+          :top-has-photo="hasPhoto"
+          :top-px-per-mm="pxPerMm"
+          :top-contour="contourResult"
+          :front-has-photo="Boolean(frontPhotoFilename && frontPhotoWidthPx > 0)"
+          :front-px-per-mm="frontViewState.px_per_mm"
+          :front-contour="frontViewState.contour_result"
+          :side-has-photo="Boolean(sidePhotoFilename && sidePhotoWidthPx > 0)"
+          :side-px-per-mm="sideViewState.px_per_mm"
+          :side-contour="sideViewState.contour_result"
+          :layer-plan="layerPlan"
+          @switch-view="(v) => (activeView = v)"
+        />
       </div>
 
-      <div v-if="taskNotice" class="task-notice-bar">
-        {{ taskNotice }}
+      <div v-else-if="activeView === 'front' || activeView === 'side'" class="photo-full-stage">
+        <SideViewEditor
+          :project-id="activeProjectId"
+          :view-kind="activeView"
+          :photo-filename="(activeView === 'front' ? frontPhotoFilename : sidePhotoFilename) ?? null"
+          :photo-width-px="activeView === 'front' ? frontPhotoWidthPx : sidePhotoWidthPx"
+          :photo-height-px="activeView === 'front' ? frontPhotoHeightPx : sidePhotoHeightPx"
+          :state="activeView === 'front' ? frontViewState : sideViewState"
+          :profile-result="profileResult"
+          :is-task-locked="isTaskLocked"
+          @update:state="handleSideViewStateUpdate(activeView, $event)"
+          @photo-updated="handleSideViewPhotoUpdated(activeView, $event)"
+          @contour-changed="handleSideViewContourChanged"
+          @back-to-top="activeView = 'top'"
+        />
       </div>
+
+      <div v-show="activeView === 'top'" class="photo-workbench">
+        <section class="canvas-column">
+          <!-- Task Lock / Export Context Bar (compact, only when needed) -->
+          <div v-if="boundTask && isTaskLocked" class="task-context-bar task-context-locked">
+            <div class="task-context-left">
+              <span class="task-ctx-lock">🔒 已定稿锁定（只读模式，修改须新建版本）</span>
+            </div>
+            <div class="task-context-actions">
+              <ActionButton
+                type="button"
+                class="btn btn-primary"
+                :loading="taskActionBusy"
+                loading-text="创建中…"
+                @click="handleCreateVersionFromCapture"
+              >
+                新建版本以修改
+              </ActionButton>
+            </div>
+          </div>
+
+          <div v-if="taskNotice" class="task-notice-bar">
+            {{ taskNotice }}
+          </div>
 
       <!-- Project & Canvas Toolbar -->
       <div class="toolbar">
@@ -4638,7 +5036,7 @@ onBeforeUnmount(() => {
         @drop="onCanvasDrop"
       >
         <!-- Scan-slice layer preview (per-layer contour vs model cross-section) -->
-        <div v-if="isScanSlicePlan && layerPlan && layerPlan.layers.length > 0" class="scan-layer-canvas-wrap">
+        <div v-if="captureMode === 'photo' && isScanSlicePlan && layerPlan && layerPlan.layers.length > 0" class="scan-layer-canvas-wrap">
           <ScanLayerPreview
             :plan="layerPlan"
             :active-layer-index="selectedLayerIndex"
@@ -5133,20 +5531,14 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Right resizable & collapsible parameter & measurement inspector -->
-    <ResizableRightPane
-      storage-key="capture"
-      title="参数与导出"
-      :default-width="380"
-      :min-width="320"
-      :max-width="720"
-    >
+    <!-- Right Scrollable Parameter Inspector (always side-by-side with Photo Canvas) -->
+    <aside class="photo-inspector">
       <div v-if="errorMessage" class="alert-err">
         {{ errorMessage }}
       </div>
 
       <!-- Step 1: ArUco Auto Calibration & Manual Fallback -->
-      <section class="panel">
+      <section class="capture-panel">
         <div class="panel-header">
           <h3>1. 标定与透视校正（mm）</h3>
           <span v-if="autoCalibratingBusy" class="pill-neutral">检测中…</span>
@@ -5155,6 +5547,7 @@ onBeforeUnmount(() => {
           <span v-else-if="autoCalibrationFailed" class="pill-err">识别失败</span>
           <span v-else class="pill-warn">待标定</span>
         </div>
+        <p class="capture-lead">先把照片校正到真实尺寸，后面的轮廓才按毫米计算。</p>
 
         <!-- Printable ArUco Calibration Board PDF generator -->
         <div class="board-pdf-box">
@@ -5745,11 +6138,15 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Step 2: OpenCV Background Segmentation -->
-      <section class="panel">
+      <section class="capture-panel">
         <div class="panel-header">
           <h3>2. 背景分割（OpenCV）</h3>
           <span v-if="extracting" class="pill-neutral">计算中…</span>
+          <span v-else-if="contourResult" class="pill-ok">已分割</span>
+          <span v-else-if="hasPhoto" class="pill-warn">待分割</span>
+          <span v-else class="pill-warn">还没有照片</span>
         </div>
+        <p class="capture-lead">把器物从背景里分出来，得到外轮廓。</p>
 
         <div class="segmented" role="group" aria-label="前景明暗模式">
           <button
@@ -5824,10 +6221,14 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Step 3: Quantitative Outward Offset & Spline Fitting -->
-      <section class="panel">
+      <section class="capture-panel">
         <div class="panel-header">
           <h3>3. 外扩间隙、拟合与节点修正</h3>
+          <span v-if="contourResult?.offset_contour" class="pill-ok">已外扩</span>
+          <span v-else-if="contourResult" class="pill-warn">待外扩</span>
+          <span v-else class="pill-warn">还没有轮廓</span>
         </div>
+        <p class="capture-lead">在轮廓外留出间隙，并按需要修正节点。</p>
 
         <div class="slider-header">
           <label class="field-label" for="offset-input">外扩间隙</label>
@@ -5944,13 +6345,14 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Step 4: Measurements in mm -->
-      <section class="panel">
+      <section class="capture-panel">
         <div class="panel-header">
           <h3>4. 轮廓测量（mm）</h3>
           <span v-if="contourResult?.is_manual_edited" class="pill-manual">已手动修正</span>
           <span v-else-if="contourResult?.is_preview" class="pill-warn">预览 1200px</span>
           <span v-else-if="contourResult" class="pill-ok">原图精度</span>
         </div>
+        <p class="capture-lead">查看校正后的长宽、面积和轮廓精度。</p>
 
         <div class="measurement-mode-row">
           <span class="kv-label">当前标定方式</span>
@@ -6103,1336 +6505,145 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Step 5: Layered Liner Design (mm) -->
-      <section class="panel">
-        <div class="panel-header">
-          <h3>5. 分层内衬方案（mm）</h3>
-          <div class="panel-pills">
-            <span v-if="isSelectedMaterialUnfinalized" class="pill-unfinalized">材料未定版</span>
-            <span v-if="generatingLayers" class="pill-neutral">计算中…</span>
-            <span v-else-if="layerPlan" class="pill-ok">{{ layerPlan.layer_count }} 层</span>
-            <span v-else class="pill-neutral">未生成</span>
-          </div>
-        </div>
-
-        <div v-if="isScanSlicePlan" class="quality-alert quality-alert-ok" data-testid="scan-layer-plan-banner">
-          <span>
-            当前分层方案来源：扫描模型 Z 轴切片（共 {{ layerPlan?.layer_count ?? 0 }} 层）。
-            轮廓只取外包、不挖内腔；可在「扫描模型」页调整材料/层厚/间隙后重新生成。
-          </span>
-        </div>
-
-        <div
-          v-if="isScanSlicePlan && layerPlan?.warnings && layerPlan.warnings.length > 0"
-          class="profile-warn-list"
-          data-testid="scan-layer-plan-warnings"
-        >
-          <div v-for="(w, wi) in layerPlan.warnings" :key="`scan-w-${wi}`">⚠ {{ w }}</div>
-        </div>
-
-        <div class="layer-form-field">
-          <label class="field-label" for="layer-material-select">选用材料档案</label>
-          <select
-            id="layer-material-select"
-            class="select-input"
-            :value="selectedMaterial?.id ?? ''"
-            :disabled="materials.length === 0 || generatingLayers"
-            @change="handleMaterialChange"
-          >
-            <option
-              v-for="mat in materials"
-              :key="mat.id"
-              :value="mat.id"
-              :disabled="mat.status === 'retired'"
-            >
-              {{ mat.name }} [{{ MATERIAL_TYPE_LABELS[mat.material_type] }} ·
-              {{ MATERIAL_STATUS_LABELS[mat.status] }}] ({{ mat.thickness_specs_mm.join("/") }}mm)
-            </option>
-          </select>
-        </div>
-
-        <div v-if="isSelectedMaterialUnfinalized && selectedMaterial" class="unfinalized-banner">
-          <strong>【材料未定版】</strong>
-          当前选用「{{ selectedMaterial.name }}」（未定版占位档案），界面与导出 DXF 文件均将自动附带「材料未定版」标记。
-        </div>
-
-        <div class="spacing-grid">
-          <div class="spacing-field">
-            <label class="field-label" for="artifact-height-mm">器物高度</label>
-            <div class="unit-input unit-input-sm">
-              <input
-                id="artifact-height-mm"
-                v-model.number="artifactHeightMm"
-                type="number"
-                min="1"
-                max="5000"
-                step="1"
-                :disabled="generatingLayers"
-                @input="scheduleAutoSave"
-                @change="onArtifactHeightCommit"
-              />
-              <span class="unit-suffix">mm</span>
-            </div>
-          </div>
-
-          <div class="spacing-field">
-            <label class="field-label" for="sheet-thickness-mm">材料板厚</label>
-            <div class="unit-input unit-input-sm">
-              <input
-                id="sheet-thickness-mm"
-                v-model.number="sheetThicknessMm"
-                type="number"
-                min="1"
-                max="500"
-                step="1"
-                :disabled="generatingLayers"
-                @input="scheduleAutoSave"
-                @change="scheduleAutoSave"
-              />
-              <span class="unit-suffix">mm</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="chip-row">
-          <button
-            v-for="specMm in availableThicknessSpecsMm"
-            :key="`thick-${specMm}`"
-            type="button"
-            class="chip-btn"
-            :class="{ active: Math.abs(sheetThicknessMm - specMm) < 1e-6 }"
-            :disabled="generatingLayers"
-            @click="selectSheetThicknessSpec(specMm)"
-          >
-            {{ specMm }} mm
-          </button>
-        </div>
-
-        <p v-if="predictedLayerSummary.valid" class="hint-line">
-          自动算层：<strong>{{ artifactHeightMm }} mm ÷ {{ sheetThicknessMm }} mm = {{ predictedLayerSummary.layerCount }} 层</strong>
-          （总内衬高 {{ predictedLayerSummary.totalHeightMm.toFixed(1) }} mm，余量
-          +{{ predictedLayerSummary.excessMm.toFixed(1) }} mm）
-        </p>
-
-        <!-- Three-View Height Profile Auto-Scaling Card -->
-        <div v-if="!isScanSlicePlan" class="profile-auto-card">
-          <div class="profile-auto-head">
-            <label class="profile-toggle-label">
-              <input
-                v-model="useProfileForLayers"
-                type="checkbox"
-                :disabled="!hasAnyProfileViewContour || generatingLayers || isTaskLocked"
-                @change="scheduleAutoSave"
-              />
-              <span>按三视图剖面自动分配每层长/宽缩放</span>
-            </label>
-            <span v-if="extractingProfile" class="pill-neutral">提剖面…</span>
-            <span v-else-if="profileResult?.success" class="pill-ok">
-              {{
-                profileResult.mode === "dual_view"
-                  ? "正+侧双剖面"
-                  : profileResult.mode === "front_only"
-                    ? "仅正面剖面"
-                    : "仅侧面剖面"
-              }}
-            </span>
-            <span v-else class="pill-neutral">未提取</span>
-          </div>
-
-          <div class="profile-view-links">
-            <button type="button" class="btn btn-xs btn-subtle" @click="activeView = 'front'">
-              正面图：{{ frontViewStatusText }}
-            </button>
-            <button type="button" class="btn btn-xs btn-subtle" @click="activeView = 'side'">
-              侧面图：{{ sideViewStatusText }}
-            </button>
-            <button
-              v-if="hasAnyProfileViewContour"
-              type="button"
-              class="btn btn-xs btn-subtle"
-              :disabled="isTaskLocked"
-              title="将正面/侧面测得的器物高度同步到器物高度输入框"
-              @click="applyMeasuredHeightFromProfile"
-            >
-              同步测得高度
-            </button>
-            <button
-              type="button"
-              class="btn btn-xs btn-subtle"
-              title="基于俯视/正面/侧面轮廓生成视觉外壳近似三维预览（非测量级）"
-              @click="activeView = 'preview3d'"
-            >
-              近似 3D 预览（{{ visualHullTabStatusText }}）
-            </button>
-          </div>
-
-          <div v-if="profileError" class="profile-fallback-alert">
-            <strong>剖面提取失败（已回退手动缩放）：</strong>{{ profileError }}
-          </div>
-          <div
-            v-else-if="profileResult?.success && profileResult.warnings.length > 0"
-            class="profile-warn-list"
-          >
-            <div v-for="(w, wi) in profileResult.warnings" :key="`pw-${wi}`">⚠ {{ w }}</div>
-          </div>
-        </div>
-
-        <div class="btn-row">
-          <ActionButton
-            type="button"
-            class="btn btn-primary btn-grow"
-            :loading="generatingLayers"
-            :disabled="!canGenerateLayers"
-            loading-text="正在生成分层…"
-            @click="runGenerateLayerPlan({ preserveOverrides: false })"
-          >
-            {{
-              useProfileForLayers && hasAnyProfileViewContour
-                ? layerPlan
-                  ? "按三视图剖面重算分层"
-                  : "按三视图剖面生成分层"
-                : layerPlan
-                  ? "重新生成分层方案"
-                  : "生成分层方案"
-            }}
-          </ActionButton>
-          <button
-            v-if="layerPlan && !isScanSlicePlan"
-            type="button"
-            class="btn btn-subtle"
-            :disabled="!canGenerateLayers"
-            title="将所有层恢复为 100% 缩放与当前全局外扩间隙"
-            @click="resetLayersToDefaultOffset"
-          >
-            重置为100%
-          </button>
-        </div>
-
-        <div v-if="isLayerPlanStale" class="quality-alert quality-alert-warn">
-          <span>取型基准轮廓已更新，建议点击同步更新各层几何。</span>
-          <button
-            type="button"
-            class="btn btn-xs btn-primary"
-            :disabled="!canGenerateLayers"
-            @click="runGenerateLayerPlan({ preserveOverrides: true })"
-          >
-            同步最新取型轮廓（保留逐层参数）
-          </button>
-        </div>
-
-        <div v-if="layerError" class="alert-err">
-          分层计算失败：{{ layerError }}
-        </div>
-
-        <!-- Per-layer editable table -->
-        <div v-if="layerPlan && layerPlan.layers.length > 0" class="layer-table-box">
-          <div class="layer-table-header">
-            <span>分层表（L1为底→Ln为顶，点击高亮预览）</span>
-            <span class="layer-table-sub">手动改缩放自动标记「手动」</span>
-          </div>
-
-          <div class="layer-rows">
-            <div
-              v-for="layer in layerPlan.layers"
-              :key="layer.layer_index"
-              class="layer-row-card"
-              :class="{ 'is-active': activeLayerSlice?.layer_index === layer.layer_index }"
-              :data-testid="`layer-row-${layer.layer_code}`"
-              @click="selectedLayerIndex = layer.layer_index"
-            >
-              <div class="layer-row-top">
-                <div class="layer-row-id">
-                  <span class="layer-code-badge">{{ layer.layer_code }}</span>
-                  <span
-                    class="scale-source-badge"
-                    :class="`src-${layer.scale_source ?? 'default'}`"
-                  >
-                    {{ SCALE_SOURCE_LABELS[layer.scale_source ?? "default"] }}
-                  </span>
-                  <span
-                    v-if="layer.support_blocks && layer.support_blocks.length > 0"
-                    class="support-count-badge"
-                  >
-                    支撑 {{ layer.support_blocks.length }}
-                  </span>
-                  <span class="layer-z-range">
-                    Z {{ layer.z_start_mm.toFixed(0) }}–{{ layer.z_end_mm.toFixed(0) }}mm
-                  </span>
-                </div>
-                <span class="layer-dims-pill">
-                  {{ layer.bbox_mm.width_mm.toFixed(1) }} × {{ layer.bbox_mm.height_mm.toFixed(1) }} mm
-                </span>
-              </div>
-
-              <div class="layer-row-controls layer-row-controls-3" @click.stop>
-                <label class="layer-mini-field">
-                  <span>长X</span>
-                  <div class="mini-unit-box">
-                    <input
-                      v-if="layerDraftValues[layer.layer_index]"
-                      v-model.number="layerDraftValues[layer.layer_index].scaleXPct"
-                      type="number"
-                      min="10"
-                      max="300"
-                      step="1"
-                      :disabled="generatingLayers || isTaskLocked || isScanSlicePlan"
-                      @input="onLayerParamInput(layer.layer_index, true)"
-                      @blur="onLayerParamCommit(layer.layer_index, true)"
-                      @keydown.enter="onLayerParamCommit(layer.layer_index, true)"
-                    />
-                    <span>%</span>
-                  </div>
-                </label>
-
-                <label class="layer-mini-field">
-                  <span>宽Y</span>
-                  <div class="mini-unit-box">
-                    <input
-                      v-if="layerDraftValues[layer.layer_index]"
-                      v-model.number="layerDraftValues[layer.layer_index].scaleYPct"
-                      type="number"
-                      min="10"
-                      max="300"
-                      step="1"
-                      :disabled="generatingLayers || isTaskLocked || isScanSlicePlan"
-                      @input="onLayerParamInput(layer.layer_index, true)"
-                      @blur="onLayerParamCommit(layer.layer_index, true)"
-                      @keydown.enter="onLayerParamCommit(layer.layer_index, true)"
-                    />
-                    <span>%</span>
-                  </div>
-                </label>
-
-                <label class="layer-mini-field">
-                  <span>间隙</span>
-                  <div class="mini-unit-box">
-                    <input
-                      v-if="layerDraftValues[layer.layer_index]"
-                      v-model.number="layerDraftValues[layer.layer_index].offsetMm"
-                      type="number"
-                      min="0"
-                      max="200"
-                      step="0.5"
-                      :disabled="generatingLayers || isTaskLocked || isScanSlicePlan"
-                      @input="onLayerParamInput(layer.layer_index, false)"
-                      @blur="onLayerParamCommit(layer.layer_index, false)"
-                      @keydown.enter="onLayerParamCommit(layer.layer_index, false)"
-                    />
-                    <span>mm</span>
-                  </div>
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <!-- Support Blocks Designer for Active Layer (DXF SUPPORT layer) -->
-          <div v-if="activeLayerSlice" class="support-designer-box">
-            <div class="support-designer-head">
-              <strong>{{ activeLayerSlice.layer_code }} 支撑块（SUPPORT 图层 · mm）</strong>
-              <span class="layer-table-sub">画布可拖动位置与尺寸</span>
-            </div>
-
-            <div class="support-add-row">
-              <button
-                type="button"
-                class="btn btn-xs btn-subtle"
-                :disabled="isTaskLocked"
-                @click="addSupportBlock('rect')"
-              >
-                + 矩形支撑块
-              </button>
-              <button
-                type="button"
-                class="btn btn-xs btn-subtle"
-                :disabled="isTaskLocked"
-                @click="addSupportBlock('circle')"
-              >
-                + 圆形支撑块
-              </button>
-              <button
-                type="button"
-                class="btn btn-xs btn-subtle"
-                :disabled="isTaskLocked"
-                @click="addSupportBlock('polygon')"
-              >
-                + 自由多边形
-              </button>
-            </div>
-
-            <div v-if="activeLayerSupportBlocks.length === 0" class="support-empty-hint">
-              当前层暂无支撑块。添加后将在画布以品红色轮廓显示，随该层 DXF 导出至 <code>SUPPORT</code> 图层，并在作业单标注位置与装配顺序。
-            </div>
-
-            <div v-else class="support-list">
-              <div
-                v-for="sb in activeLayerSupportBlocks"
-                :key="sb.id"
-                class="support-item-card"
-                :class="{ active: selectedSupportId === sb.id }"
-                @click="selectedSupportId = sb.id"
-              >
-                <div class="support-item-top">
-                  <div class="support-item-id">
-                    <span class="support-shape-pill">{{ SUPPORT_SHAPE_LABELS[sb.shape] }}</span>
-                    <input
-                      type="text"
-                      class="support-label-input"
-                      :value="sb.label"
-                      :disabled="isTaskLocked"
-                      @input="
-                        updateSupportBlockField(sb.id, (t) => {
-                          t.label = ($event.target as HTMLInputElement).value;
-                        })
-                      "
-                    />
-                    <label class="support-order-wrap" title="作业单装配顺序编号">
-                      <span>装配 #</span>
-                      <input
-                        type="number"
-                        min="1"
-                        max="99"
-                        step="1"
-                        class="support-order-input"
-                        :value="sb.assembly_order"
-                        :disabled="isTaskLocked"
-                        @input="
-                          updateSupportBlockField(sb.id, (t) => {
-                            t.assembly_order = Math.max(
-                              1,
-                              Math.round(Number(($event.target as HTMLInputElement).value) || 1)
-                            );
-                          })
-                        "
-                      />
-                    </label>
-                  </div>
-                  <button
-                    type="button"
-                    class="btn btn-xs btn-subtle btn-danger-text"
-                    :disabled="isTaskLocked"
-                    @click.stop="removeSupportBlock(sb.id)"
-                  >
-                    删除
-                  </button>
-                </div>
-
-                <div class="support-dims-grid" @click.stop>
-                  <label class="support-dim-cell">
-                    <span>中心X</span>
-                    <input
-                      type="number"
-                      step="0.5"
-                      :value="sb.center_x_mm"
-                      :disabled="isTaskLocked || sb.shape === 'polygon'"
-                      @input="
-                        updateSupportBlockField(sb.id, (t) => {
-                          t.center_x_mm = Number(($event.target as HTMLInputElement).value) || 0;
-                        })
-                      "
-                    />
-                  </label>
-                  <label class="support-dim-cell">
-                    <span>中心Y</span>
-                    <input
-                      type="number"
-                      step="0.5"
-                      :value="sb.center_y_mm"
-                      :disabled="isTaskLocked || sb.shape === 'polygon'"
-                      @input="
-                        updateSupportBlockField(sb.id, (t) => {
-                          t.center_y_mm = Number(($event.target as HTMLInputElement).value) || 0;
-                        })
-                      "
-                    />
-                  </label>
-                  <label v-if="sb.shape === 'circle'" class="support-dim-cell">
-                    <span>半径mm</span>
-                    <input
-                      type="number"
-                      min="2"
-                      step="0.5"
-                      :value="sb.radius_mm ?? sb.width_mm / 2"
-                      :disabled="isTaskLocked"
-                      @input="
-                        updateSupportBlockField(sb.id, (t) => {
-                          t.radius_mm = Number(($event.target as HTMLInputElement).value) || 5;
-                        })
-                      "
-                    />
-                  </label>
-                  <template v-else-if="sb.shape === 'rect'">
-                    <label class="support-dim-cell">
-                      <span>宽mm</span>
-                      <input
-                        type="number"
-                        min="2"
-                        step="0.5"
-                        :value="sb.width_mm"
-                        :disabled="isTaskLocked"
-                        @input="
-                          updateSupportBlockField(sb.id, (t) => {
-                            t.width_mm = Number(($event.target as HTMLInputElement).value) || 10;
-                          })
-                        "
-                      />
-                    </label>
-                    <label class="support-dim-cell">
-                      <span>高mm</span>
-                      <input
-                        type="number"
-                        min="2"
-                        step="0.5"
-                        :value="sb.height_mm"
-                        :disabled="isTaskLocked"
-                        @input="
-                          updateSupportBlockField(sb.id, (t) => {
-                            t.height_mm = Number(($event.target as HTMLInputElement).value) || 10;
-                          })
-                        "
-                      />
-                    </label>
-                  </template>
-                  <div v-else class="support-poly-actions">
-                    <span>{{ sb.points_mm?.length ?? 0 }} 顶点</span>
-                    <button
-                      type="button"
-                      class="btn btn-xs btn-subtle"
-                      :disabled="isTaskLocked"
-                      @click="addPolygonSupportVertex(sb.id)"
-                    >
-                      + 顶点
-                    </button>
-                  </div>
-                </div>
-
-                <input
-                  type="text"
-                  class="support-note-input"
-                  placeholder="支撑部位备注（如：垫于瓶腹下方）"
-                  :value="sb.notes ?? ''"
-                  :disabled="isTaskLocked"
-                  @click.stop
-                  @input="
-                    updateSupportBlockField(sb.id, (t) => {
-                      t.notes = ($event.target as HTMLInputElement).value;
-                    })
-                  "
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
+      <CaptureLayerPlanCard
+        v-if="captureMode === 'photo'"
+        title="5. 分层内衬方案（mm）"
+        subtitle="按器物高度和板厚生成分层，生成后可再逐层调整。"
+        :materials="materials"
+        :selected-material="selectedMaterial"
+        :is-selected-material-unfinalized="isSelectedMaterialUnfinalized"
+        :artifact-height-mm="artifactHeightMm"
+        :sheet-thickness-mm="sheetThicknessMm"
+        :available-thickness-specs-mm="availableThicknessSpecsMm"
+        :predicted-layer-summary="predictedLayerSummary"
+        :use-profile-for-layers="useProfileForLayers"
+        :has-any-profile-view-contour="hasAnyProfileViewContour"
+        :extracting-profile="extractingProfile"
+        :profile-result="profileResult"
+        :profile-error="profileError"
+        :front-view-status-text="frontViewStatusText"
+        :side-view-status-text="sideViewStatusText"
+        :visual-hull-tab-status-text="visualHullTabStatusText"
+        :is-scan-slice-plan="isScanSlicePlan"
+        :generating-layers="generatingLayers"
+        :can-generate-layers="canGenerateLayers"
+        :is-layer-plan-stale="isLayerPlanStale"
+        :layer-error="layerError"
+        :is-task-locked="isTaskLocked"
+        :layer-plan="layerPlan"
+        :active-layer-slice="activeLayerSlice"
+        :layer-draft-values="layerDraftValues"
+        :active-layer-support-blocks="activeLayerSupportBlocks"
+        :selected-support-id="selectedSupportId"
+        @material-change="handleMaterialChange"
+        @update:artifact-height-mm="(v) => (artifactHeightMm = v)"
+        @artifact-height-commit="onArtifactHeightCommit"
+        @update:sheet-thickness-mm="(v) => (sheetThicknessMm = v)"
+        @select-thickness-spec="selectSheetThicknessSpec"
+        @schedule-auto-save="scheduleAutoSave"
+        @update:use-profile-for-layers="(v) => (useProfileForLayers = v)"
+        @switch-view="(v) => (activeView = v)"
+        @apply-measured-height="applyMeasuredHeightFromProfile"
+        @generate-layers="runGenerateLayerPlan"
+        @reset-layers="resetLayersToDefaultOffset"
+        @select-layer="(idx) => (selectedLayerIndex = idx)"
+        @layer-draft-input="handleLayerDraftInput"
+        @layer-draft-commit="handleLayerDraftCommit"
+        @add-support-block="addSupportBlock"
+        @select-support="(id) => (selectedSupportId = id)"
+        @remove-support-block="removeSupportBlock"
+        @update-support-field="handleSupportFieldUpdate"
+        @add-polygon-vertex="addPolygonSupportVertex"
+      />
 
       <!-- Step 6: Equipment Selection & 2D Sheet Nesting (mm) -->
-      <section class="panel">
-        <div class="panel-header">
-          <h3>6. 设备与整板排版（mm）</h3>
-          <div class="panel-pills">
-            <span v-if="hasLaserEpeWarning" class="pill-err">激光+EPE警告</span>
-            <span v-if="nestingBusy" class="pill-neutral">排版中…</span>
-            <span
-              v-else-if="nestingResult && nestingResult.collision_check.passed"
-              class="pill-ok"
-            >
-              {{ nestingResult.sheet_count }} 板 · {{ nestingResult.overall_utilization_pct.toFixed(1) }}%
-            </span>
-            <span v-else-if="nestingResult" class="pill-warn">待调整</span>
-            <span v-else class="pill-neutral">未排版</span>
-          </div>
-        </div>
-
-        <div class="layer-form-field">
-          <label class="field-label" for="workshop-equipment-select">选用设备档案</label>
-          <select
-            id="workshop-equipment-select"
-            class="select-input"
-            :value="selectedEquipment?.id ?? ''"
-            :disabled="equipmentList.length === 0 || nestingBusy"
-            @change="handleEquipmentChange"
-          >
-            <option
-              v-for="eq in equipmentList"
-              :key="eq.id"
-              :value="eq.id"
-              :disabled="eq.status === 'retired'"
-            >
-              {{ eq.name }} [{{ EQUIPMENT_TYPE_LABELS[eq.equipment_type] }} ·
-              {{ EQUIPMENT_OUTPUT_LABELS[eq.output_format] }} ·
-              {{ EQUIPMENT_STATUS_LABELS[eq.status] }}]
-            </option>
-          </select>
-        </div>
-
-        <div v-if="selectedEquipment" class="kv-grid">
-          <div class="kv-item">
-            <span class="kv-label">台面尺寸</span>
-            <span class="kv-val">
-              {{ selectedEquipment.bed_length_mm.toFixed(0) }} ×
-              {{ selectedEquipment.bed_width_mm.toFixed(0) }} mm
-            </span>
-          </div>
-          <div class="kv-item">
-            <span class="kv-label">最大切厚 / 刀宽补偿</span>
-            <span class="kv-val">
-              {{ selectedEquipment.max_thickness_mm.toFixed(1) }} mm /
-              {{ selectedEquipment.kerf_mm.toFixed(2) }} mm
-            </span>
-          </div>
-        </div>
-
-        <!-- Mandatory safety & craft warnings -->
-        <div v-if="hasLaserEpeWarning" class="laser-epe-banner">
-          <strong>【激光切割 EPE 安全警告】</strong>
-          当前选用激光设备「{{ selectedEquipment?.name }}」切割 EPE 材料「{{
-            selectedMaterial?.name
-          }}」，热切割 EPE 易产生熔边变形、烟尘与起火风险，请改用振动刀或外协加工！
-        </div>
-
-        <div v-if="isSelectedEquipmentCnc" class="cnc-info-banner">
-          <strong>【数控铣仅建档案】</strong>
-          数控铣设备当前只维护档案及排版/作业单参考，不生成 CNC 刀路（G-code）。
-        </div>
-
-        <div v-if="exceedsEquipmentMaxThickness && selectedEquipment" class="unfinalized-banner">
-          <strong>【超出最大切厚】</strong>
-          当前板厚 {{ sheetThicknessMm }} mm 大于设备「{{ selectedEquipment.name }}」最大切厚
-          {{ selectedEquipment.max_thickness_mm }} mm。
-        </div>
-
-        <div class="divider"></div>
-
-        <!-- Sheet dimensions & spacing inputs (mm) -->
-        <div class="spacing-grid">
-          <div class="spacing-field">
-            <label class="field-label" for="sheet-length-mm">板材长 (X)</label>
-            <div class="unit-input unit-input-sm">
-              <input
-                id="sheet-length-mm"
-                v-model.number="sheetLengthMm"
-                type="number"
-                min="50"
-                max="10000"
-                step="10"
-                :disabled="nestingBusy"
-                @input="scheduleAutoSave"
-                @change="scheduleAutoSave"
-              />
-              <span class="unit-suffix">mm</span>
-            </div>
-          </div>
-
-          <div class="spacing-field">
-            <label class="field-label" for="sheet-width-mm">板材宽 (Y)</label>
-            <div class="unit-input unit-input-sm">
-              <input
-                id="sheet-width-mm"
-                v-model.number="sheetWidthMm"
-                type="number"
-                min="50"
-                max="10000"
-                step="10"
-                :disabled="nestingBusy"
-                @input="scheduleAutoSave"
-                @change="scheduleAutoSave"
-              />
-              <span class="unit-suffix">mm</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="chip-row">
-          <button
-            type="button"
-            class="chip-btn"
-            :disabled="nestingBusy"
-            @click="applySheetPreset(2000, 1200)"
-          >
-            2000×1200 mm
-          </button>
-          <button
-            type="button"
-            class="chip-btn"
-            :disabled="nestingBusy"
-            @click="applySheetPreset(1200, 1000)"
-          >
-            1200×1000 mm
-          </button>
-          <button
-            type="button"
-            class="chip-btn"
-            :disabled="nestingBusy"
-            @click="applySheetPreset(600, 400)"
-          >
-            600×400 mm
-          </button>
-          <button
-            v-if="selectedEquipment"
-            type="button"
-            class="chip-btn"
-            :disabled="nestingBusy"
-            @click="fillSheetSizeFromEquipment"
-          >
-            按设备台面填入
-          </button>
-        </div>
-
-        <div class="spacing-grid">
-          <div class="spacing-field">
-            <label class="field-label" for="sheet-margin-mm">板材留边</label>
-            <div class="unit-input unit-input-sm">
-              <input
-                id="sheet-margin-mm"
-                v-model.number="sheetMarginMm"
-                type="number"
-                min="0"
-                max="200"
-                step="1"
-                :disabled="nestingBusy"
-                @input="scheduleAutoSave"
-                @change="scheduleAutoSave"
-              />
-              <span class="unit-suffix">mm</span>
-            </div>
-          </div>
-
-          <div class="spacing-field">
-            <label class="field-label" for="sheet-gap-mm">件间间距</label>
-            <div class="unit-input unit-input-sm">
-              <input
-                id="sheet-gap-mm"
-                v-model.number="sheetPartGapMm"
-                type="number"
-                min="0"
-                max="200"
-                step="1"
-                :disabled="nestingBusy"
-                @input="scheduleAutoSave"
-                @change="scheduleAutoSave"
-              />
-              <span class="unit-suffix">mm</span>
-            </div>
-          </div>
-        </div>
-
-        <label class="checkbox-row">
-          <input
-            v-model="allowNestingRotation"
-            type="checkbox"
-            :disabled="nestingBusy"
-            @change="onAllowRotationChange"
-          />
-          <span>
-            允许 90° 旋转排版（自动叠加刀宽补偿 +{{
-              (selectedEquipment?.kerf_mm ?? 0).toFixed(2)
-            }} mm）
-          </span>
-        </label>
-
-        <ActionButton
-          type="button"
-          class="btn btn-full btn-primary"
-          :loading="nestingBusy"
-          :disabled="!canRunNesting"
-          loading-text="正在排版并执行轮廓碰撞校验…"
-          @click="runNestingLayout"
-        >
-          {{
-            nestingResult
-              ? "重新排版与碰撞校验"
-              : "执行整板排版（包围盒 + 轮廓碰撞校验）"
-          }}
-        </ActionButton>
-
-        <RulesAssistPanel
-          mode="task"
-          :disabled="isTaskLocked"
-          :task-id="boundTask?.id ?? null"
-          :cut-polyline="layerPlan?.layers[0]?.polyline_mm ?? []"
-          :artifact-height-mm="Number(artifactHeightMm)"
-          :thickness-specs-mm="selectedMaterial?.thickness_specs_mm ?? []"
-          :current-thickness-mm="Number(sheetThicknessMm)"
-          :sheet-length-mm="Number(sheetLengthMm)"
-          :sheet-width-mm="Number(sheetWidthMm)"
-          :margin-mm="Number(sheetMarginMm)"
-          :part-gap-mm="Number(sheetPartGapMm)"
-          :kerf-mm="selectedEquipment?.kerf_mm ?? 0"
-          :unit-price-cny-m2="selectedMaterial?.unit_price_cny_m2 ?? null"
-          :material-id="selectedMaterial?.id ?? null"
-          :material-name="selectedMaterial?.name ?? ''"
-          :max-thickness-mm="selectedEquipment?.max_thickness_mm ?? null"
-          :allow-rotation="allowNestingRotation"
-          :forced-rotation-deg="forcedNestingRotationDeg"
-          :nesting-result="nestingResult"
-          :layers="layerPlan?.layers ?? []"
-          :source-batch-code="boundTask?.task_code ?? ''"
-          :persist-nest-result="persistRemnantNest"
-          @adopt="adoptMaterialScheme"
-        />
-
-        <div v-if="nestingError" class="alert-err">
-          排版失败：{{ nestingError }}
-        </div>
-
-        <!-- Nesting result readout, split alerts & interactive SVG sheet preview -->
-        <div v-if="nestingResult" class="nesting-result-box">
-          <div
-            v-for="(msg, idx) in nestingResult.messages"
-            :key="`nest-msg-${idx}`"
-            :class="[
-              'nesting-msg',
-              nestingResult.has_unplaced
-                ? 'nesting-msg-err'
-                : nestingResult.split_required
-                  ? 'nesting-msg-warn'
-                  : 'nesting-msg-ok',
-            ]"
-          >
-            {{ msg }}
-          </div>
-
-          <div class="kv-grid metric-kv-grid">
-            <div class="kv-item">
-              <span class="kv-label">板数 / 已排件数</span>
-              <span class="kv-val kv-strong">
-                {{ nestingResult.sheet_count }} 张板 · {{ nestingResult.placed_count }}/{{
-                  nestingResult.total_layers
-                }}
-                层
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">材料利用率（净轮廓 / 包围盒）</span>
-              <span class="kv-val kv-strong">
-                {{ nestingResult.overall_utilization_pct.toFixed(2) }}% /
-                {{ nestingResult.overall_bbox_utilization_pct.toFixed(2) }}%
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">轮廓碰撞校验</span>
-              <span
-                :class="[
-                  'kv-val kv-strong',
-                  nestingResult.collision_check.passed ? 'text-ok' : 'text-err',
-                ]"
-              >
-                {{
-                  nestingResult.collision_check.passed
-                    ? "通过（0 重叠 · 0 越界）"
-                    : `异常（重叠 ${nestingResult.collision_check.overlap_pair_count} / 越界 ${nestingResult.collision_check.out_of_bounds_count}）`
-                }}
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">实测最小轮廓间距</span>
-              <span class="kv-val">
-                {{
-                  nestingResult.collision_check.min_clearance_mm !== null
-                    ? `${nestingResult.collision_check.min_clearance_mm.toFixed(2)} mm`
-                    : "单件"
-                }}
-              </span>
-            </div>
-          </div>
-
-          <!-- Sheet switcher when split into multiple sheets -->
-          <div v-if="nestingResult.sheets.length > 1" class="sheet-tabs">
-            <button
-              v-for="sheet in nestingResult.sheets"
-              :key="`sheet-tab-${sheet.sheet_index}`"
-              type="button"
-              :class="[
-                'chip-btn',
-                { active: activeNestedSheet?.sheet_index === sheet.sheet_index },
-              ]"
-              @click="activeSheetIndex = sheet.sheet_index"
-            >
-              {{ sheet.sheet_code }}（{{ sheet.part_count }}件 · {{ sheet.utilization_pct.toFixed(1) }}%）
-            </button>
-          </div>
-
-          <!-- Vector SVG Sheet Preview -->
-          <div v-if="activeNestedSheet" class="sheet-preview-card">
-            <div class="sheet-preview-meta">
-              <span>
-                {{ activeNestedSheet.sheet_code }} ·
-                {{ activeNestedSheet.sheet_length_mm.toFixed(0) }} ×
-                {{ activeNestedSheet.sheet_width_mm.toFixed(0) }} mm
-              </span>
-              <span>利用率 {{ activeNestedSheet.utilization_pct.toFixed(2) }}%</span>
-            </div>
-
-            <svg
-              class="sheet-preview-svg"
-              :viewBox="`0 0 ${activeNestedSheet.sheet_length_mm} ${activeNestedSheet.sheet_width_mm}`"
-              preserveAspectRatio="xMidYMid meet"
-            >
-              <rect
-                x="0"
-                y="0"
-                :width="activeNestedSheet.sheet_length_mm"
-                :height="activeNestedSheet.sheet_width_mm"
-                fill="#ffffff"
-                stroke="#64748b"
-                :stroke-width="Math.max(2, activeNestedSheet.sheet_length_mm * 0.004)"
-              />
-              <rect
-                v-if="nestingResult.margin_mm > 0"
-                :x="nestingResult.margin_mm"
-                :y="nestingResult.margin_mm"
-                :width="Math.max(0, activeNestedSheet.sheet_length_mm - 2 * nestingResult.margin_mm)"
-                :height="Math.max(0, activeNestedSheet.sheet_width_mm - 2 * nestingResult.margin_mm)"
-                fill="none"
-                stroke="#cbd5e1"
-                :stroke-width="Math.max(1, activeNestedSheet.sheet_length_mm * 0.002)"
-                stroke-dasharray="10 6"
-              />
-
-              <g
-                v-for="part in activeNestedSheet.parts"
-                :key="`svg-part-${activeNestedSheet.sheet_index}-${part.layer_index}`"
-              >
-                <rect
-                  :x="part.bbox_mm.min_x_mm"
-                  :y="activeNestedSheet.sheet_width_mm - part.bbox_mm.max_y_mm"
-                  :width="part.placed_width_mm"
-                  :height="part.placed_height_mm"
-                  fill="none"
-                  stroke="#94a3b8"
-                  :stroke-width="Math.max(1, activeNestedSheet.sheet_length_mm * 0.0018)"
-                  stroke-dasharray="6 4"
-                />
-                <polygon
-                  :points="nestedPartSvgPoints(part, activeNestedSheet.sheet_width_mm)"
-                  :fill="partColorForLayer(part.layer_index).fill"
-                  :stroke="partColorForLayer(part.layer_index).stroke"
-                  :stroke-width="Math.max(1.5, activeNestedSheet.sheet_length_mm * 0.003)"
-                />
-                <text
-                  :x="part.bbox_mm.min_x_mm + part.placed_width_mm * 0.5"
-                  :y="activeNestedSheet.sheet_width_mm - (part.bbox_mm.min_y_mm + part.placed_height_mm * 0.5)"
-                  text-anchor="middle"
-                  dominant-baseline="middle"
-                  :font-size="Math.max(12, Math.min(40, Math.min(part.placed_width_mm, part.placed_height_mm) * 0.22))"
-                  font-weight="700"
-                  :fill="partColorForLayer(part.layer_index).stroke"
-                >
-                  {{ part.layer_code }}{{ part.rotation_deg ? ` R${part.rotation_deg}°` : "" }}
-                </text>
-              </g>
-            </svg>
-          </div>
-
-          <ActionButton
-            v-if="nestingResult.sheets.length > 0 && !isSelectedEquipmentCnc"
-            type="button"
-            class="btn btn-full btn-subtle"
-            :loading="exportingNestedDxf"
-            loading-text="正在导出排版 DXF…"
-            @click="handleExportNestedDxf"
-          >
-            {{
-              nestingResult.sheet_count > 1
-                ? `导出整板排版 DXF（${nestingResult.sheet_count} 张板材）…`
-                : "导出整板排版 DXF…"
-            }}
-          </ActionButton>
-
-          <div v-if="lastNestedDxfResult" class="board-pdf-saved">
-            <div>已导出排版 DXF（{{ lastNestedDxfResult.sheet_count }} 张板）</div>
-            <div class="board-pdf-path" :title="lastNestedDxfResult.primary_path">
-              {{ lastNestedDxfResult.output_files.join("\n") }}
-            </div>
-          </div>
-        </div>
-      </section>
+      <CaptureNestingCard
+        v-if="captureMode === 'photo'"
+        title="6. 设备与整板排版（mm）"
+        subtitle="选择加工设备与板材尺寸，自动排版并检查轮廓是否重叠。"
+        :equipment-list="equipmentList"
+        :selected-equipment="selectedEquipment"
+        :selected-material="selectedMaterial"
+        :bound-task="boundTask"
+        :is-task-locked="isTaskLocked"
+        :has-laser-epe-warning="hasLaserEpeWarning"
+        :is-selected-equipment-cnc="isSelectedEquipmentCnc"
+        :exceeds-equipment-max-thickness="exceedsEquipmentMaxThickness"
+        :artifact-height-mm="artifactHeightMm"
+        :sheet-thickness-mm="sheetThicknessMm"
+        :sheet-length-mm="sheetLengthMm"
+        :sheet-width-mm="sheetWidthMm"
+        :sheet-margin-mm="sheetMarginMm"
+        :sheet-part-gap-mm="sheetPartGapMm"
+        :allow-nesting-rotation="allowNestingRotation"
+        :forced-nesting-rotation-deg="forcedNestingRotationDeg"
+        :layer-plan="layerPlan"
+        :nesting-busy="nestingBusy"
+        :can-run-nesting="canRunNesting"
+        :nesting-error="nestingError"
+        :nesting-result="nestingResult"
+        :active-nested-sheet="activeNestedSheet"
+        :exporting-nested-dxf="exportingNestedDxf"
+        :last-nested-dxf-result="lastNestedDxfResult"
+        :persist-remnant-nest="persistRemnantNest"
+        @equipment-change="handleEquipmentChange"
+        @update:sheet-length-mm="(v) => (sheetLengthMm = v)"
+        @update:sheet-width-mm="(v) => (sheetWidthMm = v)"
+        @update:sheet-margin-mm="(v) => (sheetMarginMm = v)"
+        @update:sheet-part-gap-mm="(v) => (sheetPartGapMm = v)"
+        @update:allow-nesting-rotation="(v) => { allowNestingRotation = v; onAllowRotationChange(); }"
+        @schedule-auto-save="scheduleAutoSave"
+        @apply-sheet-preset="({ lengthMm, widthMm }) => applySheetPreset(lengthMm, widthMm)"
+        @fill-sheet-from-equipment="fillSheetSizeFromEquipment"
+        @run-nesting="runNestingLayout"
+        @adopt-scheme="adoptMaterialScheme"
+        @select-sheet="(idx) => (activeSheetIndex = idx)"
+        @export-nested-dxf="handleExportNestedDxf"
+      />
 
       <!-- Step 7: DXF, Job Sheet PDF & Outsource Package ZIP Export (mm) -->
-      <section ref="exportPanelRef" class="panel">
-        <div class="panel-header">
-          <h3>7. 导出 DXF / 作业单 / 外协包（mm）</h3>
-          <div class="panel-pills">
-            <span v-if="isSelectedMaterialUnfinalized" class="pill-unfinalized">材料未定版</span>
-            <span v-if="lastExportResult && isExportStale" class="pill-warn">参数已变更</span>
-            <span
-              v-else-if="
-                lastLayeredExportResult ||
-                lastExportResult ||
-                lastJobSheetResult ||
-                lastOutsourceZipResult
-              "
-              class="pill-ok"
-            >
-              已导出
-            </span>
-            <span v-else class="pill-neutral">待导出</span>
-          </div>
-        </div>
-
-        <div class="field-row">
-          <label class="field-label" for="dxf-task-code">任务编号 (MARK)</label>
-          <input
-            id="dxf-task-code"
-            v-model="taskCode"
-            type="text"
-            class="task-code-input"
-            placeholder="例如 PS-0001"
-            :disabled="!contourResult || exportingDxf"
-          />
-        </div>
-
-        <p class="hint-line">
-          CUT 轮廓导出自动抽稀：弦高误差 <strong>≤ {{ DXF_CHORD_TOLERANCE_MM }} mm</strong>，尺寸误差
-          <strong>≤ {{ DXF_CHORD_TOLERANCE_MM }} mm</strong>，每层均带层号标记。
-        </p>
-
-        <!-- Layered DXF export mode selector when layer plan is ready -->
-        <template v-if="layerPlan && layerPlan.layers.length > 0">
-          <div class="segmented segmented-2" role="group" aria-label="分层 DXF 导出方式">
-            <button
-              type="button"
-              :class="['seg-btn', { active: layerExportMode === 'multi_layer' }]"
-              :disabled="exportingDxf"
-              @click="layerExportMode = 'multi_layer'"
-            >
-              一文件多图层
-            </button>
-            <button
-              type="button"
-              :class="['seg-btn', { active: layerExportMode === 'per_file' }]"
-              :disabled="exportingDxf"
-              @click="layerExportMode = 'per_file'"
-            >
-              一层一个文件
-            </button>
-          </div>
-
-          <p class="hint-line">
-            {{
-              layerExportMode === "multi_layer"
-                ? `生成 1 个 DXF 文件，含 L1_CUT / L1_MARK / L1_DIM … L${layerPlan.layer_count}_CUT 等独立图层。`
-                : `选择导出目录，自动生成 ${layerPlan.layer_count} 个 DXF 文件（*_L1.dxf … *_L${layerPlan.layer_count}.dxf）。`
-            }}
-          </p>
-
-          <ActionButton
-            type="button"
-            class="btn btn-full btn-primary"
-            :loading="exportingDxf"
-            :disabled="!canExportLayeredDxf"
-            loading-text="正在导出分层 DXF…"
-            @click="handleExportLayeredDxf"
-          >
-            {{
-              layerExportMode === "multi_layer"
-                ? `导出分层 DXF（一文件 ${layerPlan.layer_count} 图层）…`
-                : `导出分层 DXF（${layerPlan.layer_count} 个独立文件）…`
-            }}
-          </ActionButton>
-
-          <ActionButton
-            type="button"
-            class="btn btn-full btn-subtle"
-            :loading="exportingDxf"
-            :disabled="!canExportDxf"
-            loading-text="正在导出 DXF…"
-            @click="handleExportDxf"
-          >
-            仅导出单层取型轮廓 DXF…
-          </ActionButton>
-        </template>
-
-        <template v-else>
-          <p v-if="contourResult" class="hint-line">
-            导出目标：{{
-              contourResult.offset_contour
-                ? `外扩轮廓（+${contourResult.offset_mm.toFixed(2)} mm）`
-                : "原始拟合轮廓（间隙 +0.00 mm）"
-            }}
-          </p>
-
-          <ActionButton
-            type="button"
-            class="btn btn-full btn-primary"
-            :loading="exportingDxf"
-            :disabled="!canExportDxf"
-            loading-text="正在生成 DXF…"
-            @click="handleExportDxf"
-          >
-            导出 DXF 文件…
-          </ActionButton>
-        </template>
-
-        <div v-if="exportError" class="alert-err">
-          DXF 导出失败：{{ exportError }}
-        </div>
-
-        <!-- Layered DXF export summary card -->
-        <div v-if="lastLayeredExportResult" class="export-result-card">
-          <div class="export-result-header">
-            <div class="export-title-wrap">
-              <span class="export-result-title">
-                分层 DXF 已导出（{{
-                  lastLayeredExportResult.export_mode === "per_file"
-                    ? `${lastLayeredExportResult.output_files.length} 个文件`
-                    : "一文件多图层"
-                }}）
-              </span>
-              <span
-                v-if="lastLayeredExportResult.material_unfinalized"
-                class="pill-unfinalized"
-              >
-                材料未定版
-              </span>
-            </div>
-            <button
-              type="button"
-              class="btn btn-xs btn-subtle"
-              @click="copyLayeredExportPath"
-            >
-              {{ copiedExportPath ? "已复制" : "复制路径" }}
-            </button>
-          </div>
-
-          <div class="export-path-box" :title="lastLayeredExportResult.primary_path">
-            <div
-              v-for="filePath in lastLayeredExportResult.output_files"
-              :key="filePath"
-            >
-              {{ filePath }}
-            </div>
-          </div>
-
-          <div class="kv-grid metric-kv-grid">
-            <div class="kv-item">
-              <span class="kv-label">抽稀前后顶点数（合计）</span>
-              <span class="kv-val kv-strong">
-                {{ lastLayeredExportResult.total_raw_vertex_count }} →
-                {{ lastLayeredExportResult.total_decimated_vertex_count }}
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">抽稀最大弦高 / 尺寸误差</span>
-              <span class="kv-val text-ok">
-                {{ lastLayeredExportResult.max_chord_error_mm.toFixed(4) }} /
-                {{ lastLayeredExportResult.max_bbox_error_mm.toFixed(4) }} mm
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">材料 / 状态</span>
-              <span class="kv-val kv-strong">
-                {{ lastLayeredExportResult.material_name }}
-                {{ lastLayeredExportResult.material_unfinalized ? "（材料未定版）" : "" }}
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">高度 / 板厚 / 层数</span>
-              <span class="kv-val">
-                {{ lastLayeredExportResult.artifact_height_mm }} /
-                {{ lastLayeredExportResult.sheet_thickness_mm }} mm ·
-                {{ lastLayeredExportResult.layer_count }} 层
-              </span>
-            </div>
-          </div>
-
-          <div class="layered-summary-list">
-            <div
-              v-for="item in lastLayeredExportResult.layers"
-              :key="`exp-layer-${item.layer_index}`"
-              class="layered-summary-row"
-            >
-              <span class="layer-code-badge">{{ item.layer_code }}</span>
-              <span class="layered-summary-dims">
-                {{ item.bbox_mm.width_mm.toFixed(2) }} × {{ item.bbox_mm.height_mm.toFixed(2) }} mm
-              </span>
-              <span class="layered-summary-meta">
-                +{{ item.offset_mm.toFixed(1) }}mm · {{ (item.scale_ratio * 100).toFixed(0) }}%
-              </span>
-              <span class="layered-summary-verts">
-                {{ item.raw_vertex_count }}→{{ item.decimated_vertex_count }}点
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Single-contour DXF export summary card -->
-        <div v-if="lastExportResult" class="export-result-card">
-          <div class="export-result-header">
-            <div class="export-title-wrap">
-              <span class="export-result-title">单层 DXF 导出结果</span>
-              <span v-if="lastExportResult.material_unfinalized" class="pill-unfinalized">
-                材料未定版
-              </span>
-            </div>
-            <button
-              type="button"
-              class="btn btn-xs btn-subtle"
-              @click="copyExportedPath"
-            >
-              {{ copiedExportPath ? "已复制" : "复制路径" }}
-            </button>
-          </div>
-
-          <div class="export-path-box" :title="lastExportResult.file_path">
-            {{ lastExportResult.file_path }}
-          </div>
-
-          <div class="kv-grid metric-kv-grid">
-            <div class="kv-item">
-              <span class="kv-label">导出包围盒</span>
-              <span class="kv-val kv-strong">
-                {{ lastExportResult.bbox_mm.width_mm.toFixed(2) }} ×
-                {{ lastExportResult.bbox_mm.height_mm.toFixed(2) }} mm
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">外扩间隙</span>
-              <span class="kv-val kv-strong">
-                +{{ lastExportResult.offset_mm.toFixed(2) }} mm
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">抽稀前后顶点数</span>
-              <span class="kv-val kv-strong">
-                {{ lastExportResult.raw_vertex_count }} →
-                {{ lastExportResult.decimated_vertex_count }}
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">弦高 / 尺寸误差</span>
-              <span class="kv-val text-ok">
-                {{ lastExportResult.max_chord_error_mm.toFixed(4) }} /
-                {{ lastExportResult.bbox_error_mm.toFixed(4) }} mm
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">轮廓周长 / 面积</span>
-              <span class="kv-val">
-                {{ lastExportResult.perimeter_mm.toFixed(2) }} mm ·
-                {{ lastExportResult.area_mm2.toFixed(2) }} mm²
-              </span>
-            </div>
-            <div class="kv-item">
-              <span class="kv-label">任务编号 / 时间</span>
-              <span class="kv-val">
-                {{ lastExportResult.task_code }} · {{ lastExportResult.exported_at }}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-
-        <!-- Job Sheet PDF (one page per task) & Outsource Package ZIP -->
-        <div class="workshop-export-group">
-          <div class="workshop-export-title">生产作业单 PDF 与外协包（ZIP）</div>
-          <p class="hint-line">
-            作业单 PDF（一页 A4）：含样品照片、轮廓图与关键尺寸、材料表、分层表、间隙参数、设备档案名、试装验收勾选栏与任务二维码。
-          </p>
-
-          <ActionButton
-            type="button"
-            class="btn btn-full btn-accent-outline"
-            :loading="generatingJobSheet"
-            :disabled="!canGenerateJobSheet"
-            loading-text="正在生成作业单 PDF…"
-            @click="handleGenerateJobSheetPdf"
-          >
-            导出作业单 PDF（一页一任务）…
-          </ActionButton>
-
-          <ActionButton
-            type="button"
-            class="btn btn-full btn-primary"
-            :loading="exportingOutsourceZip"
-            :disabled="!canExportOutsourceZip"
-            loading-text="正在打包外协 ZIP…"
-            @click="handleExportOutsourceZip"
-          >
-            {{
-              isSelectedEquipmentCnc
-                ? "数控铣仅建档案（不导出外协刀路包）"
-                : "导出外协包 ZIP（DXF + 作业单 PDF + 材料表）…"
-            }}
-          </ActionButton>
-
-          <div v-if="jobSheetError" class="alert-err">
-            作业单 PDF 生成失败：{{ jobSheetError }}
-          </div>
-          <div v-if="outsourceZipError" class="alert-err">
-            外协包导出失败：{{ outsourceZipError }}
-          </div>
-
-          <div v-if="lastJobSheetResult" class="export-result-card">
-            <div class="export-result-header">
-              <div class="export-title-wrap">
-                <span class="export-result-title">
-                  作业单 PDF 已生成（{{ lastJobSheetResult.page_count }} 页 A4）
-                </span>
-                <span v-if="lastJobSheetResult.material_unfinalized" class="pill-unfinalized">
-                  材料未定版
-                </span>
-              </div>
-              <button
-                type="button"
-                class="btn btn-xs btn-subtle"
-                @click="copyTextToClipboard(lastJobSheetResult.file_path)"
-              >
-                复制路径
-              </button>
-            </div>
-            <div class="export-path-box" :title="lastJobSheetResult.file_path">
-              {{ lastJobSheetResult.file_path }}
-            </div>
-            <div class="kv-grid metric-kv-grid">
-              <div class="kv-item">
-                <span class="kv-label">任务二维码内容</span>
-                <span class="kv-val kv-strong">{{ lastJobSheetResult.qr_content }}</span>
-              </div>
-              <div class="kv-item">
-                <span class="kv-label">设备档案 / 样品照片</span>
-                <span class="kv-val">
-                  {{ lastJobSheetResult.equipment_name }} ·
-                  {{ lastJobSheetResult.has_sample_photo ? "已嵌入照片" : "无照片" }}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div v-if="lastOutsourceZipResult" class="export-result-card">
-            <div class="export-result-header">
-              <div class="export-title-wrap">
-                <span class="export-result-title">
-                  外协包 ZIP 已导出（{{ lastOutsourceZipResult.archive_entries.length }} 个文件）
-                </span>
-                <span v-if="lastOutsourceZipResult.material_unfinalized" class="pill-unfinalized">
-                  材料未定版
-                </span>
-              </div>
-              <button
-                type="button"
-                class="btn btn-xs btn-subtle"
-                @click="copyTextToClipboard(lastOutsourceZipResult.file_path)"
-              >
-                复制路径
-              </button>
-            </div>
-            <div class="export-path-box" :title="lastOutsourceZipResult.file_path">
-              {{ lastOutsourceZipResult.file_path }}
-            </div>
-            <div class="zip-entries-list">
-              <div
-                v-for="entry in lastOutsourceZipResult.archive_entries"
-                :key="entry"
-                class="zip-entry-item"
-              >
-                • {{ entry }}
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    </ResizableRightPane>
-    </div>
+      <div v-if="captureMode === 'photo'" ref="exportPanelRef">
+        <CaptureExportCard
+          title="7. 导出 DXF / 作业单 / 外协包（mm）"
+          subtitle="导出分层图纸、作业单和外协包，不用离开取型页。"
+          :is-selected-material-unfinalized="isSelectedMaterialUnfinalized"
+          :is-scan-slice-plan="isScanSlicePlan"
+          :is-export-stale="isExportStale"
+          :contour-result="contourResult"
+          :layer-plan="layerPlan"
+          :task-code="taskCode"
+          :layer-export-mode="layerExportMode"
+          :dxf-chord-tolerance-mm="DXF_CHORD_TOLERANCE_MM"
+          :exporting-dxf="exportingDxf"
+          :can-export-layered-dxf="canExportLayeredDxf"
+          :can-export-dxf="canExportDxf"
+          :export-error="exportError"
+          :last-layered-export-result="lastLayeredExportResult"
+          :last-export-result="lastExportResult"
+          :copied-export-path="copiedExportPath"
+          :generating-job-sheet="generatingJobSheet"
+          :can-generate-job-sheet="canGenerateJobSheet"
+          :job-sheet-error="jobSheetError"
+          :last-job-sheet-result="lastJobSheetResult"
+          :exporting-outsource-zip="exportingOutsourceZip"
+          :can-export-outsource-zip="canExportOutsourceZip"
+          :is-selected-equipment-cnc="isSelectedEquipmentCnc"
+          :outsource-zip-error="outsourceZipError"
+          :last-outsource-zip-result="lastOutsourceZipResult"
+          @update:task-code="(v) => (taskCode = v)"
+          @update:layer-export-mode="(m) => (layerExportMode = m)"
+          @export-layered-dxf="handleExportLayeredDxf"
+          @export-dxf="handleExportDxf"
+          @copy-layered-path="copyLayeredExportPath"
+          @copy-export-path="copyExportedPath"
+          @generate-job-sheet="handleGenerateJobSheetPdf"
+          @export-outsource-zip="handleExportOutsourceZip"
+          @copy-text="copyTextToClipboard"
+        />
+      </div>
+    </aside>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -7446,6 +6657,403 @@ onBeforeUnmount(() => {
   min-height: 0;
   margin: 0 auto;
   overflow: hidden;
+}
+.capture-mode-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  padding: 10px var(--space-5);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.capture-mode-left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.capture-mode-bar {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(136px, auto));
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+}
+.capture-mode-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.capture-mode-btn:hover:not(.active) {
+  background: var(--bg-hover);
+}
+.capture-mode-btn.active {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  box-shadow: var(--shadow-sm);
+}
+.capture-mode-note {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.capture-mode-task {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  min-width: 0;
+}
+.mode-task-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--accent);
+}
+.mode-task-ver {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+.mode-task-name {
+  font-weight: 600;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mode-task-lock {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  font-weight: 600;
+}
+.mode-switch-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay-backdrop);
+  padding: var(--space-4);
+}
+.mode-switch-dialog {
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-lg);
+}
+.mode-switch-title {
+  font-size: var(--text-md);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.mode-switch-dialog p {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+.mode-switch-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-btn-gap);
+  margin-top: var(--space-1);
+}
+
+/* Photo Mode Top 3-View Thumbnail Strip + Independent Approx-3D Zone */
+.photo-mode-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: var(--space-3);
+  align-items: stretch;
+  padding: 10px var(--space-5);
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.view-card-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  min-width: 0;
+}
+.approx-3d-section {
+  display: flex;
+  padding-left: var(--space-3);
+  border-left: 1px solid var(--border);
+  min-width: 0;
+}
+.view-thumb-card {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary);
+  box-shadow: var(--shadow-xs);
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+.view-thumb-card:hover:not(.active) {
+  border-color: var(--accent-border);
+  background: var(--bg-elevated);
+}
+.view-thumb-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.view-thumb-box {
+  width: 42px;
+  height: 42px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+.view-thumb-card.active .view-thumb-box {
+  border-color: var(--accent-border);
+  color: var(--accent);
+  background: var(--bg-surface);
+}
+.view-thumb-box img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.view-thumb-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.view-thumb-meta strong {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.view-thumb-card.active .view-thumb-meta strong {
+  color: var(--accent);
+}
+.view-thumb-meta small {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.view-thumb-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+.view-thumb-dot.ok {
+  background: var(--ok);
+}
+.view-thumb-dot.pending {
+  background: var(--warn);
+}
+.approx-3d-card {
+  border-style: dashed;
+}
+.approx-3d-card.active {
+  border-style: solid;
+}
+.approx-tag {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+}
+
+/* Photo Mode Left-Canvas / Right-Inspector Desktop Workbench */
+.capture-photo-view {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-app);
+}
+.photo-full-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  padding: var(--space-3) var(--space-5);
+}
+.photo-workbench {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 0;
+  overflow: hidden;
+}
+.photo-workbench > .canvas-column {
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--bg-app);
+}
+.photo-workbench > .canvas-column > .viewport {
+  flex: 1;
+  min-height: 0;
+}
+.photo-inspector {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-3) var(--space-4) var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  background: var(--bg-app);
+}
+.photo-inspector .segmented {
+  width: 100%;
+}
+
+/* Scan Mode Lightweight Next-Steps Banner & Slice Preview */
+.scan-layers-outcome {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.scan-next-steps-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-soft);
+}
+.next-steps-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+.next-steps-check {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--ok);
+  color: var(--text-on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: var(--text-sm);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.next-steps-info strong {
+  display: block;
+  font-size: var(--text-base);
+  color: var(--ok-strong);
+}
+.next-steps-info p {
+  margin: 2px 0 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.next-steps-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.scan-preview-panel {
+  padding: var(--space-4);
+}
+.scan-unbound-wrap {
+  max-width: 640px;
+  margin: 48px auto;
+  padding: 0 var(--space-5);
+}
+
+@media (max-width: 1080px) {
+  .photo-mode-flow {
+    grid-template-columns: 1fr;
+  }
+  .approx-3d-section {
+    padding-left: 0;
+    border-left: 0;
+  }
+  .photo-workbench {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
+  .photo-workbench > .canvas-column {
+    height: 460px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .photo-inspector {
+    height: auto;
+    overflow: visible;
+  }
 }
 .three-view-bar {
   display: flex;
@@ -7529,57 +7137,25 @@ onBeforeUnmount(() => {
 .capture-scan-view {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 14px 18px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
   background: var(--bg-app);
 }
 .capture-scan-inner {
-  max-width: 1120px;
-  margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-.capture-scan-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.capture-scan-head h3 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-.capture-scan-sub {
-  margin: 4px 0 0;
-  font-size: var(--text-sm);
-  color: var(--text-secondary);
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
 }
 .capture-scan-empty {
-  max-width: 620px;
-  margin: 48px auto;
-  padding: 28px;
   text-align: center;
-  background: var(--bg-surface);
-  border: 1px dashed var(--border);
-  border-radius: 12px;
-  display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 10px;
 }
-.capture-scan-empty h3 {
-  margin: 0;
-  font-size: 15px;
-}
-.capture-scan-empty p {
-  margin: 0;
-  font-size: var(--text-sm);
-  color: var(--text-secondary);
-  line-height: 1.6;
+.capture-scan-empty .btn {
+  align-self: center;
 }
 
 .task-ctx-orient {
@@ -8261,20 +7837,6 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 
-.panel {
-  width: 100%;
-  min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: var(--space-4);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-xs);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  box-sizing: border-box;
-}
-
 .panel-header {
   display: flex;
   align-items: center;
@@ -8291,127 +7853,6 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.pill-ok,
-.pill-warn,
-.pill-neutral,
-.pill-manual {
-  font-size: var(--text-xs);
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-}
-
-.pill-ok {
-  background: var(--ok-soft);
-  color: var(--ok-strong);
-}
-
-.pill-warn {
-  background: var(--warn-soft);
-  color: var(--warn-strong);
-}
-
-.pill-neutral {
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-}
-
-.pill-manual {
-  background: var(--info-soft);
-  color: var(--info-strong);
-  border: 1px solid var(--info-border);
-}
-
-.btn {
-  appearance: none;
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
-  min-height: 34px;
-  padding: 7px 13px;
-  font-size: var(--text-base);
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-
-.btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.btn-primary {
-  background: var(--accent);
-  color: var(--text-on-accent);
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-}
-
-.btn-subtle {
-  background: var(--bg-surface);
-  border-color: var(--border);
-  color: var(--text-primary);
-}
-
-.btn-subtle:hover:not(:disabled) {
-  background: var(--bg-subtle);
-}
-
-.btn-accent-outline {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
-}
-
-.btn-accent-outline:hover:not(:disabled) {
-  background: var(--accent-soft-hover);
-}
-
-.btn-danger-text {
-  color: var(--err);
-}
-
-.btn-icon {
-  width: 28px;
-  height: 28px;
-  min-height: 28px;
-  padding: 0;
-  background: var(--bg-surface);
-  border-color: var(--border);
-  color: var(--text-primary);
-}
-
-.btn-xs {
-  min-height: 26px;
-  padding: 3px 8px;
-  font-size: var(--text-xs);
-}
-
-.btn-full {
-  width: 100%;
-  min-height: var(--control-height-sm);
-  white-space: normal;
-  line-height: 1.35;
-  text-align: center;
-}
-
-.btn-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-btn-gap);
-  margin-top: var(--space-1);
-  min-width: 0;
-}
-
-.btn-row .btn {
-  flex: 1 1 110px;
-  min-width: 0;
-  white-space: normal;
-  line-height: 1.35;
-  text-align: center;
-}
-
 .field-row,
 .slider-header {
   display: flex;
@@ -8425,49 +7866,6 @@ onBeforeUnmount(() => {
 .field-label {
   font-size: 12px;
   color: var(--text-secondary);
-}
-
-.unit-input {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--bg-surface);
-  box-sizing: border-box;
-}
-
-.unit-input input {
-  width: 82px;
-  min-width: 0;
-  height: 28px;
-  border: 0;
-  padding: 0 8px;
-  font-size: 12px;
-  text-align: right;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-}
-
-.unit-input-sm input {
-  width: 68px;
-}
-
-.unit-input input:focus {
-  outline: none;
-}
-
-.unit-suffix {
-  padding: 0 7px;
-  height: 28px;
-  line-height: 28px;
-  font-size: 11px;
-  color: var(--text-secondary);
-  background: var(--bg-subtle);
-  border-left: 1px solid var(--border);
-  flex-shrink: 0;
 }
 
 .kv-grid {
@@ -8506,40 +7904,6 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
 }
 
-.segmented {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--bg-subtle);
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-}
-
-.seg-btn {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  border-radius: 6px;
-  padding: 5px 4px;
-  font-size: 11.5px;
-  cursor: pointer;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.seg-btn.active {
-  background: var(--bg-surface);
-  color: var(--accent);
-  font-weight: 600;
-  box-shadow: var(--shadow-xs);
-}
-
 .hint-line {
   margin: 0;
   font-size: var(--text-sm);
@@ -8567,34 +7931,6 @@ onBeforeUnmount(() => {
 .range-input {
   width: 100%;
   accent-color: var(--accent);
-}
-
-.chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-
-.chip-btn {
-  flex: 1 1 auto;
-  min-width: 0;
-  appearance: none;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  border-radius: 6px;
-  padding: 3px 6px;
-  font-size: 11px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.chip-btn.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
 }
 
 .divider {
@@ -8792,15 +8128,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.pill-err {
-  font-size: var(--text-xs);
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--err-soft);
-  color: var(--err-strong);
-}
-
 .board-pdf-box {
   display: flex;
   flex-direction: column;
@@ -8835,10 +8162,6 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   word-break: break-all;
   user-select: all;
-}
-
-.segmented-2 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .spacing-grid {
@@ -8981,17 +8304,6 @@ onBeforeUnmount(() => {
   gap: 5px;
 }
 
-.pill-unfinalized {
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 2px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--warn-soft);
-  color: var(--warn-strong);
-  border: 1px solid var(--warn-border);
-  white-space: nowrap;
-}
-
 .unfinalized-banner {
   padding: 7px 9px;
   border-radius: var(--radius-md);
@@ -9033,25 +8345,6 @@ onBeforeUnmount(() => {
   gap: 4px;
   width: 100%;
   min-width: 0;
-}
-
-.select-input {
-  display: block;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  height: 32px;
-  padding: 0 8px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font-size: 12px;
-  box-sizing: border-box;
-}
-
-.btn-grow {
-  flex: 1;
 }
 
 .layer-table-box {

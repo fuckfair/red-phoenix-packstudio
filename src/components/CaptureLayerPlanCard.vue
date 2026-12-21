@@ -1,0 +1,1211 @@
+<script setup lang="ts">
+import ActionButton from "./ActionButton.vue";
+import type {
+  CaptureViewTab,
+  HeightProfileResult,
+  LayerPlanResult,
+  LayerScaleSource,
+  LayerSliceMm,
+  MaterialProfile,
+  MaterialStatus,
+  MaterialType,
+  SupportBlockMm,
+  SupportBlockShape,
+} from "../lib/tauri";
+
+export interface LayerDraftEntry {
+  scaleXPct: number;
+  scaleYPct: number;
+  offsetMm: number;
+  scaleSource: LayerScaleSource;
+}
+
+const MATERIAL_TYPE_LABELS: Record<MaterialType, string> = {
+  surface: "表面",
+  cushion: "缓冲",
+  barrier: "阻隔",
+  case: "箱体",
+};
+
+const MATERIAL_STATUS_LABELS: Record<MaterialStatus, string> = {
+  active: "在用",
+  draft: "未定版",
+  retired: "停用",
+};
+
+const SCALE_SOURCE_LABELS: Record<LayerScaleSource, string> = {
+  auto_profile: "自动剖面",
+  manual: "手动",
+  default: "默认",
+  scan_slice: "扫描切片",
+};
+
+const SUPPORT_SHAPE_LABELS: Record<SupportBlockShape, string> = {
+  rect: "矩形",
+  circle: "圆形",
+  polygon: "多边形",
+};
+
+const props = withDefaults(
+  defineProps<{
+    title?: string;
+    subtitle?: string;
+    materials: MaterialProfile[];
+    selectedMaterial: MaterialProfile | null;
+    isSelectedMaterialUnfinalized: boolean;
+    artifactHeightMm: number;
+    sheetThicknessMm: number;
+    availableThicknessSpecsMm: number[];
+    predictedLayerSummary: {
+      valid: boolean;
+      layerCount: number;
+      totalHeightMm: number;
+      excessMm: number;
+    };
+    useProfileForLayers: boolean;
+    hasAnyProfileViewContour: boolean;
+    extractingProfile: boolean;
+    profileResult: HeightProfileResult | null;
+    profileError: string | null;
+    frontViewStatusText: string;
+    sideViewStatusText: string;
+    visualHullTabStatusText: string;
+    isScanSlicePlan: boolean;
+    generatingLayers: boolean;
+    canGenerateLayers: boolean;
+    isLayerPlanStale: boolean;
+    layerError: string | null;
+    isTaskLocked: boolean;
+    layerPlan: LayerPlanResult | null;
+    activeLayerSlice: LayerSliceMm | null;
+    layerDraftValues: Record<number, LayerDraftEntry>;
+    activeLayerSupportBlocks: SupportBlockMm[];
+    selectedSupportId: string | null;
+  }>(),
+  {
+    title: "5. 分层内衬方案（mm）",
+    subtitle: "",
+  }
+);
+
+const emit = defineEmits<{
+  (e: "material-change", event: Event): void;
+  (e: "update:artifactHeightMm", value: number): void;
+  (e: "artifact-height-commit"): void;
+  (e: "update:sheetThicknessMm", value: number): void;
+  (e: "select-thickness-spec", specMm: number): void;
+  (e: "schedule-auto-save"): void;
+  (e: "update:useProfileForLayers", value: boolean): void;
+  (e: "switch-view", view: CaptureViewTab): void;
+  (e: "apply-measured-height"): void;
+  (e: "generate-layers", options: { preserveOverrides: boolean }): void;
+  (e: "reset-layers"): void;
+  (e: "select-layer", layerIndex: number): void;
+  (
+    e: "layer-draft-input",
+    payload: {
+      layerIndex: number;
+      field: "scaleXPct" | "scaleYPct" | "offsetMm";
+      value: number;
+      isScaleChange: boolean;
+    }
+  ): void;
+  (e: "layer-draft-commit", payload: { layerIndex: number; isScaleChange: boolean }): void;
+  (e: "add-support-block", shape: SupportBlockShape): void;
+  (e: "select-support", supportId: string): void;
+  (e: "remove-support-block", supportId: string): void;
+  (
+    e: "update-support-field",
+    payload: {
+      supportId: string;
+      field: "label" | "assembly_order" | "center_x_mm" | "center_y_mm" | "radius_mm" | "width_mm" | "height_mm" | "notes";
+      value: string | number;
+    }
+  ): void;
+  (e: "add-polygon-vertex", supportId: string): void;
+}>();
+
+function onNumInput(
+  layerIndex: number,
+  field: "scaleXPct" | "scaleYPct" | "offsetMm",
+  isScaleChange: boolean,
+  event: Event
+): void {
+  const raw = (event.target as HTMLInputElement).value;
+  const parsed = Number(raw);
+  emit("layer-draft-input", {
+    layerIndex,
+    field,
+    value: Number.isFinite(parsed) ? parsed : 0,
+    isScaleChange,
+  });
+}
+</script>
+
+<template>
+  <section class="capture-panel">
+    <div class="panel-header">
+      <div>
+        <h3>{{ title }}</h3>
+        <p v-if="subtitle" class="card-subtitle">{{ subtitle }}</p>
+      </div>
+      <div class="panel-pills">
+        <span v-if="isScanSlicePlan" class="pill-manual" data-testid="layer-source-scan-pill">
+          来源：扫描切片
+        </span>
+        <span v-if="isSelectedMaterialUnfinalized" class="pill-unfinalized">材料未定版</span>
+        <span v-if="generatingLayers" class="pill-neutral">计算中…</span>
+        <span v-else-if="layerPlan" class="pill-ok">{{ layerPlan.layer_count }} 层</span>
+        <span v-else class="pill-neutral">未生成</span>
+      </div>
+    </div>
+
+    <div
+      v-if="isScanSlicePlan"
+      class="quality-alert quality-alert-ok"
+      data-testid="scan-layer-plan-banner"
+    >
+      <span>
+        当前分层方案来源：扫描模型 Z 轴切片（共 {{ layerPlan?.layer_count ?? 0 }} 层，总高
+        {{ layerPlan ? layerPlan.total_liner_height_mm.toFixed(1) : "0.0" }} mm）。
+        轮廓只取外包、不挖内腔；可直接逐层微调长/宽比例与外扩间隙（mm）。
+      </span>
+    </div>
+
+    <div
+      v-if="isScanSlicePlan && layerPlan?.warnings && layerPlan.warnings.length > 0"
+      class="profile-warn-list"
+      data-testid="scan-layer-plan-warnings"
+    >
+      <div v-for="(w, wi) in layerPlan.warnings" :key="`scan-w-${wi}`">⚠ {{ w }}</div>
+    </div>
+
+    <div class="layer-form-field">
+      <label class="field-label" for="layer-material-select">选用材料档案</label>
+        <select
+          id="layer-material-select"
+          class="select-input"
+          :value="selectedMaterial?.id ?? ''"
+          :disabled="materials.length === 0 || generatingLayers"
+          @change="emit('material-change', $event)"
+        >
+          <option
+            v-for="mat in materials"
+            :key="mat.id"
+            :value="mat.id"
+            :disabled="mat.status === 'retired'"
+          >
+            {{ mat.name }} [{{ MATERIAL_TYPE_LABELS[mat.material_type] }} ·
+            {{ MATERIAL_STATUS_LABELS[mat.status] }}] ({{ mat.thickness_specs_mm.join("/") }}mm)
+          </option>
+        </select>
+      </div>
+
+      <div v-if="isSelectedMaterialUnfinalized && selectedMaterial" class="unfinalized-banner">
+        <strong>【材料未定版】</strong>
+        当前选用「{{ selectedMaterial.name }}」（未定版占位档案），界面与导出 DXF 文件均将自动附带「材料未定版」标记。
+      </div>
+
+      <div class="spacing-grid">
+        <div class="spacing-field">
+          <label class="field-label" for="artifact-height-mm">器物高度</label>
+          <div class="unit-input unit-input-sm">
+            <input
+              id="artifact-height-mm"
+              :value="artifactHeightMm"
+              type="number"
+              min="1"
+              max="5000"
+              step="1"
+              :disabled="generatingLayers"
+              @input="
+                emit('update:artifactHeightMm', Number(($event.target as HTMLInputElement).value));
+                emit('schedule-auto-save');
+              "
+              @change="emit('artifact-height-commit')"
+            />
+            <span class="unit-suffix">mm</span>
+          </div>
+        </div>
+
+        <div class="spacing-field">
+          <label class="field-label" for="sheet-thickness-mm">材料板厚</label>
+          <div class="unit-input unit-input-sm">
+            <input
+              id="sheet-thickness-mm"
+              :value="sheetThicknessMm"
+              type="number"
+              min="1"
+              max="500"
+              step="1"
+              :disabled="generatingLayers"
+              @input="
+                emit('update:sheetThicknessMm', Number(($event.target as HTMLInputElement).value));
+                emit('schedule-auto-save');
+              "
+              @change="emit('schedule-auto-save')"
+            />
+            <span class="unit-suffix">mm</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="chip-row">
+        <button
+          v-for="specMm in availableThicknessSpecsMm"
+          :key="`thick-${specMm}`"
+          type="button"
+          class="chip-btn"
+          :class="{ active: Math.abs(sheetThicknessMm - specMm) < 1e-6 }"
+          :disabled="generatingLayers"
+          @click="emit('select-thickness-spec', specMm)"
+        >
+          {{ specMm }} mm
+        </button>
+      </div>
+
+      <p v-if="predictedLayerSummary.valid" class="hint-line">
+        自动算层：<strong>{{ artifactHeightMm }} mm ÷ {{ sheetThicknessMm }} mm = {{ predictedLayerSummary.layerCount }} 层</strong>
+        （总内衬高 {{ predictedLayerSummary.totalHeightMm.toFixed(1) }} mm，余量
+        +{{ predictedLayerSummary.excessMm.toFixed(1) }} mm）
+      </p>
+
+      <!-- Three-View Height Profile Auto-Scaling Card -->
+      <div v-if="!isScanSlicePlan" class="profile-auto-card">
+        <div class="profile-auto-head">
+          <label class="profile-toggle-label">
+            <input
+              :checked="useProfileForLayers"
+              type="checkbox"
+              :disabled="!hasAnyProfileViewContour || generatingLayers || isTaskLocked"
+              @change="
+                emit('update:useProfileForLayers', ($event.target as HTMLInputElement).checked);
+                emit('schedule-auto-save');
+              "
+            />
+            <span>按三视图剖面自动分配每层长/宽缩放</span>
+          </label>
+          <span v-if="extractingProfile" class="pill-neutral">提剖面…</span>
+          <span v-else-if="profileResult?.success" class="pill-ok">
+            {{
+              profileResult.mode === "dual_view"
+                ? "正+侧双剖面"
+                : profileResult.mode === "front_only"
+                  ? "仅正面剖面"
+                  : "仅侧面剖面"
+            }}
+          </span>
+          <span v-else class="pill-neutral">未提取</span>
+        </div>
+
+        <div class="profile-view-links">
+          <button type="button" class="btn btn-xs btn-subtle" @click="emit('switch-view', 'front')">
+            正面图：{{ frontViewStatusText }}
+          </button>
+          <button type="button" class="btn btn-xs btn-subtle" @click="emit('switch-view', 'side')">
+            侧面图：{{ sideViewStatusText }}
+          </button>
+          <button
+            v-if="hasAnyProfileViewContour"
+            type="button"
+            class="btn btn-xs btn-subtle"
+            :disabled="isTaskLocked"
+            title="将正面/侧面测得的器物高度同步到器物高度输入框"
+            @click="emit('apply-measured-height')"
+          >
+            同步测得高度
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs btn-subtle"
+            title="基于俯视/正面/侧面轮廓生成视觉外壳近似三维预览（非测量级）"
+            @click="emit('switch-view', 'preview3d')"
+          >
+            近似 3D 预览（{{ visualHullTabStatusText }}）
+          </button>
+        </div>
+
+        <div v-if="profileError" class="profile-fallback-alert">
+          <strong>剖面提取失败（已回退手动缩放）：</strong>{{ profileError }}
+        </div>
+        <div
+          v-else-if="profileResult?.success && profileResult.warnings.length > 0"
+          class="profile-warn-list"
+        >
+          <div v-for="(w, wi) in profileResult.warnings" :key="`pw-${wi}`">⚠ {{ w }}</div>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <ActionButton
+          type="button"
+          class="btn btn-primary btn-grow"
+          :loading="generatingLayers"
+          :disabled="!canGenerateLayers"
+          loading-text="正在生成分层…"
+          @click="emit('generate-layers', { preserveOverrides: false })"
+        >
+          {{
+            useProfileForLayers && hasAnyProfileViewContour
+              ? layerPlan
+                ? "按三视图剖面重算分层"
+                : "按三视图剖面生成分层"
+              : layerPlan
+                ? "重新生成分层方案"
+                : "生成分层方案"
+          }}
+        </ActionButton>
+        <button
+          v-if="layerPlan && !isScanSlicePlan"
+          type="button"
+          class="btn btn-subtle"
+          :disabled="!canGenerateLayers"
+          title="将所有层恢复为 100% 缩放与当前全局外扩间隙"
+          @click="emit('reset-layers')"
+        >
+          重置为100%
+        </button>
+      </div>
+
+      <div v-if="isLayerPlanStale" class="quality-alert quality-alert-warn">
+        <span>取型基准轮廓已更新，建议点击同步更新各层几何。</span>
+        <button
+          type="button"
+          class="btn btn-xs btn-primary"
+          :disabled="!canGenerateLayers"
+          @click="emit('generate-layers', { preserveOverrides: true })"
+        >
+          同步最新取型轮廓（保留逐层参数）
+        </button>
+      </div>
+
+    <div v-if="layerError" class="alert-err">
+      分层计算失败：{{ layerError }}
+    </div>
+
+    <!-- Per-layer editable table -->
+    <div v-if="layerPlan && layerPlan.layers.length > 0" class="layer-workspace-body">
+      <div class="layer-table-box">
+        <div class="layer-table-header">
+          <span>分层表（L1为底→Ln为顶，点击高亮预览）</span>
+          <span class="layer-table-sub">
+            {{
+              isScanSlicePlan
+                ? "来源标记「扫描切片」，可逐层调整长X/宽Y比例与外扩间隙（mm）"
+                : "手动改缩放自动标记「手动」"
+            }}
+          </span>
+        </div>
+
+        <div class="layer-rows">
+          <div
+            v-for="layer in layerPlan.layers"
+            :key="layer.layer_index"
+            class="layer-row-card"
+            :class="{ 'is-active': activeLayerSlice?.layer_index === layer.layer_index }"
+            :data-testid="`layer-row-${layer.layer_code}`"
+            @click="emit('select-layer', layer.layer_index)"
+          >
+            <div class="layer-row-top">
+              <div class="layer-row-id">
+                <span class="layer-code-badge">{{ layer.layer_code }}</span>
+                <span
+                  class="scale-source-badge"
+                  :class="`src-${layer.scale_source ?? 'default'}`"
+                >
+                  {{ SCALE_SOURCE_LABELS[layer.scale_source ?? "default"] }}
+                </span>
+                <span
+                  v-if="layer.support_blocks && layer.support_blocks.length > 0"
+                  class="support-count-badge"
+                >
+                  支撑 {{ layer.support_blocks.length }}
+                </span>
+                <span class="layer-z-range">
+                  Z {{ layer.z_start_mm.toFixed(0) }}–{{ layer.z_end_mm.toFixed(0) }}mm
+                </span>
+              </div>
+              <span class="layer-dims-pill" :data-testid="`layer-dims-${layer.layer_code}`">
+                {{ layer.bbox_mm.width_mm.toFixed(1) }} × {{ layer.bbox_mm.height_mm.toFixed(1) }} mm
+              </span>
+            </div>
+
+            <div class="layer-row-controls layer-row-controls-3" @click.stop>
+              <label class="layer-mini-field">
+                <span>长X</span>
+                <div class="mini-unit-box">
+                  <input
+                    v-if="layerDraftValues[layer.layer_index]"
+                    :value="layerDraftValues[layer.layer_index].scaleXPct"
+                    type="number"
+                    min="10"
+                    max="300"
+                    step="1"
+                    :data-testid="`layer-scale-x-${layer.layer_code}`"
+                    :disabled="generatingLayers || isTaskLocked"
+                    @input="onNumInput(layer.layer_index, 'scaleXPct', true, $event)"
+                    @blur="emit('layer-draft-commit', { layerIndex: layer.layer_index, isScaleChange: true })"
+                    @keydown.enter="emit('layer-draft-commit', { layerIndex: layer.layer_index, isScaleChange: true })"
+                  />
+                  <span>%</span>
+                </div>
+              </label>
+
+              <label class="layer-mini-field">
+                <span>宽Y</span>
+                <div class="mini-unit-box">
+                  <input
+                    v-if="layerDraftValues[layer.layer_index]"
+                    :value="layerDraftValues[layer.layer_index].scaleYPct"
+                    type="number"
+                    min="10"
+                    max="300"
+                    step="1"
+                    :data-testid="`layer-scale-y-${layer.layer_code}`"
+                    :disabled="generatingLayers || isTaskLocked"
+                    @input="onNumInput(layer.layer_index, 'scaleYPct', true, $event)"
+                    @blur="emit('layer-draft-commit', { layerIndex: layer.layer_index, isScaleChange: true })"
+                    @keydown.enter="emit('layer-draft-commit', { layerIndex: layer.layer_index, isScaleChange: true })"
+                  />
+                  <span>%</span>
+                </div>
+              </label>
+
+              <label class="layer-mini-field">
+                <span>间隙</span>
+                <div class="mini-unit-box">
+                  <input
+                    v-if="layerDraftValues[layer.layer_index]"
+                    :value="layerDraftValues[layer.layer_index].offsetMm"
+                    type="number"
+                    min="0"
+                    max="200"
+                    step="0.5"
+                    :data-testid="`layer-gap-${layer.layer_code}`"
+                    :disabled="generatingLayers || isTaskLocked"
+                    @input="onNumInput(layer.layer_index, 'offsetMm', false, $event)"
+                    @blur="emit('layer-draft-commit', { layerIndex: layer.layer_index, isScaleChange: false })"
+                    @keydown.enter="emit('layer-draft-commit', { layerIndex: layer.layer_index, isScaleChange: false })"
+                  />
+                  <span>mm</span>
+                </div>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Support Blocks Designer for Active Layer (DXF SUPPORT layer) -->
+        <div v-if="activeLayerSlice" class="support-designer-box">
+          <div class="support-designer-head">
+            <strong>{{ activeLayerSlice.layer_code }} 支撑块（SUPPORT 图层 · mm）</strong>
+            <span class="layer-table-sub">随该层 DXF 导出至 SUPPORT 图层</span>
+          </div>
+
+          <div class="support-add-row">
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="isTaskLocked"
+              @click="emit('add-support-block', 'rect')"
+            >
+              + 矩形支撑块
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="isTaskLocked"
+              @click="emit('add-support-block', 'circle')"
+            >
+              + 圆形支撑块
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              :disabled="isTaskLocked"
+              @click="emit('add-support-block', 'polygon')"
+            >
+              + 自由多边形
+            </button>
+          </div>
+
+          <div v-if="activeLayerSupportBlocks.length === 0" class="support-empty-hint">
+            当前层暂无支撑块。添加后随该层 DXF 导出至 <code>SUPPORT</code> 图层，并在作业单标注位置与装配顺序。
+          </div>
+
+          <div v-else class="support-list">
+            <div
+              v-for="sb in activeLayerSupportBlocks"
+              :key="sb.id"
+              class="support-item-card"
+              :class="{ active: selectedSupportId === sb.id }"
+              @click="emit('select-support', sb.id)"
+            >
+              <div class="support-item-top">
+                <div class="support-item-id">
+                  <span class="support-shape-pill">{{ SUPPORT_SHAPE_LABELS[sb.shape] }}</span>
+                  <input
+                    type="text"
+                    class="support-label-input"
+                    :value="sb.label"
+                    :disabled="isTaskLocked"
+                    @input="
+                      emit('update-support-field', {
+                        supportId: sb.id,
+                        field: 'label',
+                        value: ($event.target as HTMLInputElement).value,
+                      })
+                    "
+                  />
+                  <label class="support-order-wrap" title="作业单装配顺序编号">
+                    <span>装配 #</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="99"
+                      step="1"
+                      class="support-order-input"
+                      :value="sb.assembly_order"
+                      :disabled="isTaskLocked"
+                      @input="
+                        emit('update-support-field', {
+                          supportId: sb.id,
+                          field: 'assembly_order',
+                          value: Math.max(1, Math.round(Number(($event.target as HTMLInputElement).value) || 1)),
+                        })
+                      "
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-subtle btn-danger-text"
+                  :disabled="isTaskLocked"
+                  @click.stop="emit('remove-support-block', sb.id)"
+                >
+                  删除
+                </button>
+              </div>
+
+              <div class="support-dims-grid" @click.stop>
+                <label class="support-dim-cell">
+                  <span>中心X</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    :value="sb.center_x_mm"
+                    :disabled="isTaskLocked || sb.shape === 'polygon'"
+                    @input="
+                      emit('update-support-field', {
+                        supportId: sb.id,
+                        field: 'center_x_mm',
+                        value: Number(($event.target as HTMLInputElement).value) || 0,
+                      })
+                    "
+                  />
+                </label>
+                <label class="support-dim-cell">
+                  <span>中心Y</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    :value="sb.center_y_mm"
+                    :disabled="isTaskLocked || sb.shape === 'polygon'"
+                    @input="
+                      emit('update-support-field', {
+                        supportId: sb.id,
+                        field: 'center_y_mm',
+                        value: Number(($event.target as HTMLInputElement).value) || 0,
+                      })
+                    "
+                  />
+                </label>
+                <label v-if="sb.shape === 'circle'" class="support-dim-cell">
+                  <span>半径mm</span>
+                  <input
+                    type="number"
+                    min="2"
+                    step="0.5"
+                    :value="sb.radius_mm ?? sb.width_mm / 2"
+                    :disabled="isTaskLocked"
+                    @input="
+                      emit('update-support-field', {
+                        supportId: sb.id,
+                        field: 'radius_mm',
+                        value: Number(($event.target as HTMLInputElement).value) || 5,
+                      })
+                    "
+                  />
+                </label>
+                <template v-else-if="sb.shape === 'rect'">
+                  <label class="support-dim-cell">
+                    <span>宽mm</span>
+                    <input
+                      type="number"
+                      min="2"
+                      step="0.5"
+                      :value="sb.width_mm"
+                      :disabled="isTaskLocked"
+                      @input="
+                        emit('update-support-field', {
+                          supportId: sb.id,
+                          field: 'width_mm',
+                          value: Number(($event.target as HTMLInputElement).value) || 10,
+                        })
+                      "
+                    />
+                  </label>
+                  <label class="support-dim-cell">
+                    <span>高mm</span>
+                    <input
+                      type="number"
+                      min="2"
+                      step="0.5"
+                      :value="sb.height_mm"
+                      :disabled="isTaskLocked"
+                      @input="
+                        emit('update-support-field', {
+                          supportId: sb.id,
+                          field: 'height_mm',
+                          value: Number(($event.target as HTMLInputElement).value) || 10,
+                        })
+                      "
+                    />
+                  </label>
+                </template>
+                <div v-else class="support-poly-actions">
+                  <span>{{ sb.points_mm?.length ?? 0 }} 顶点</span>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-subtle"
+                    :disabled="isTaskLocked"
+                    @click="emit('add-polygon-vertex', sb.id)"
+                  >
+                    + 顶点
+                  </button>
+                </div>
+              </div>
+
+              <input
+                type="text"
+                class="support-note-input"
+                placeholder="支撑部位备注（如：垫于瓶腹下方）"
+                :value="sb.notes ?? ''"
+                :disabled="isTaskLocked"
+                @click.stop
+                @input="
+                  emit('update-support-field', {
+                    supportId: sb.id,
+                    field: 'notes',
+                    value: ($event.target as HTMLInputElement).value,
+                  })
+                "
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.panel-header h3 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.card-subtitle {
+  margin: 4px 0 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: var(--leading-normal);
+}
+
+.panel-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.quality-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.quality-alert-ok {
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-strong);
+}
+
+.quality-alert-warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+}
+
+.unfinalized-banner {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.alert-err {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--err-soft);
+  border: 1px solid var(--err-border);
+  color: var(--err-strong);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.profile-warn-list {
+  padding: 6px 10px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  color: var(--warn-strong);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.layer-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.field-label {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.spacing-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.spacing-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.hint-line {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+}
+
+.profile-auto-card {
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.profile-auto-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.profile-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.profile-view-links {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.profile-fallback-alert {
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: var(--err-soft);
+  border: 1px solid var(--err-border);
+  border-radius: var(--radius-xs);
+  color: var(--err-strong);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.layer-workspace-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.layer-table-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.layer-table-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.layer-table-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.layer-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.layer-row-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.layer-row-card:hover {
+  border-color: var(--accent-border);
+}
+
+.layer-row-card.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.layer-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.layer-row-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.layer-code-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border: 1px solid var(--info-border);
+  font-size: var(--text-xs);
+  font-weight: 700;
+}
+
+.layer-row-card.is-active .layer-code-badge {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.scale-source-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-weight: 600;
+}
+
+.scale-source-badge.src-auto_profile,
+.scale-source-badge.src-scan_slice {
+  background: var(--info-soft);
+  color: var(--info-strong);
+}
+
+.scale-source-badge.src-manual {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+}
+
+.scale-source-badge.src-default {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.support-count-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border: 1px solid var(--info-border);
+  font-weight: 600;
+}
+
+.layer-z-range {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.layer-dims-pill {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--info-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.layer-row-controls-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.layer-mini-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.mini-unit-box {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  box-sizing: border-box;
+}
+
+.mini-unit-box input {
+  width: 0;
+  flex: 1;
+  min-width: 28px;
+  border: 0;
+  outline: none;
+  font-size: var(--text-xs);
+  text-align: right;
+  color: var(--text-primary);
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+}
+
+.support-designer-box {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.support-designer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  color: var(--info-strong);
+  margin-bottom: 6px;
+}
+
+.support-add-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.support-empty-hint {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  background: var(--info-soft);
+  border: 1px dashed var(--info-border);
+  border-radius: var(--radius-xs);
+  padding: 6px 8px;
+  line-height: 1.45;
+}
+
+.support-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.support-item-card {
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.support-item-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: var(--shadow-xs);
+}
+
+.support-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.support-item-id {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.support-shape-pill {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--info-strong);
+  background: var(--bg-surface);
+  border: 1px solid var(--info-border);
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+}
+
+.support-label-input {
+  width: 54px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  padding: 2px 5px;
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+
+.support-order-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--text-xs);
+  color: var(--info-strong);
+}
+
+.support-order-input {
+  width: 38px;
+  font-size: var(--text-xs);
+  padding: 2px 4px;
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  text-align: center;
+}
+
+.support-dims-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  align-items: center;
+}
+
+.support-dim-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 10px;
+  color: var(--info-strong);
+}
+
+.support-dim-cell input {
+  width: 100%;
+  font-size: var(--text-xs);
+  padding: 2px 4px;
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+
+.support-poly-actions {
+  grid-column: span 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+  color: var(--info-strong);
+}
+
+.support-note-input {
+  width: 100%;
+  font-size: var(--text-xs);
+  padding: 3px 6px;
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+</style>

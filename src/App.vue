@@ -343,7 +343,8 @@ onMounted(() => {
           :initial-project-id="activeCaptureProjectId"
           :initial-view-tab="activeCaptureViewTab"
           @project-selected="handleCaptureProjectSelected"
-          @back-to-task="(id) => handleBackToTask(id)"
+          @back-to-task="(id, subTab) => handleBackToTask(id, subTab)"
+          @open-batch-nesting="handleOpenBatchNesting"
           @task-version-created="handleTaskVersionCreated"
           @db-updated="loadDatabaseStatus"
         />

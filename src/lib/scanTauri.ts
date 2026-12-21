@@ -208,6 +208,8 @@ export interface ApplyThreePointPoseInput {
   model_id: number;
   points_mm: [number, number, number][];
   backfill_task_dims?: boolean;
+  /** false previews the upright pose and does not save it. */
+  commit?: boolean;
 }
 
 export interface ApplyThreePointPoseResponse extends ScanModelWithPreviewResponse {
@@ -216,6 +218,7 @@ export interface ApplyThreePointPoseResponse extends ScanModelWithPreviewRespons
   triangle_area_mm2: number;
   dims_backfilled: boolean;
   task_dims_mm: TaskDimsBackfillSummary | null;
+  after_bbox_mm?: ScanModelBboxMm | null;
 }
 
 export interface GenerateScanModelLayerPlanInput {
