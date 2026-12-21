@@ -1725,6 +1725,9 @@ export interface PackagingTask {
   material_name: string | null;
   material_status: MaterialStatus | null;
   equipment_name: string | null;
+  /** Saved capture-page mode. Null means infer from photos and scan models. */
+  capture_mode?: "photo" | "scan" | null;
+  has_scan_model?: boolean;
 }
 
 export interface TaskInput {
@@ -1845,6 +1848,14 @@ export async function createTask(input: TaskInput): Promise<TaskDetail> {
 
 export async function updateTask(id: number, input: TaskInput): Promise<TaskDetail> {
   return invoke<TaskDetail>("update_task", { id, input });
+}
+
+export async function setTaskCaptureMode(
+  taskId: number,
+  mode: "photo" | "scan"
+): Promise<PackagingTask | null> {
+  const updated = await invoke<PackagingTask | null>("set_task_capture_mode", { taskId, mode });
+  return updated && typeof updated === "object" ? updated : null;
 }
 
 export async function deleteTask(taskId: number): Promise<void> {

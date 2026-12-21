@@ -145,6 +145,11 @@ async function installScanTauriMock(page: Page): Promise<void> {
     (window as unknown as Record<string, unknown>).__setMockPickedScanFile = (p: string) => {
       nextPickedScanFile = p;
     };
+    (window as unknown as Record<string, unknown>).__setMockTaskProgress = (
+      patch: Record<string, unknown>
+    ) => {
+      Object.assign(tasks[0], patch);
+    };
 
     function buildInspectForPath(filePath: string, scaleFactor: number) {
       if (filePath.endsWith("raw_cloud.ply")) {
@@ -724,8 +729,28 @@ async function installScanTauriMock(page: Page): Promise<void> {
             return makeTaskDetail(found);
           }
           case "list_materials":
+            return [];
           case "list_equipment":
+            return [
+              {
+                id: 10,
+                name: "振动刀-默认",
+                equipment_type: "oscillating_knife",
+                bed_length_mm: 2000,
+                bed_width_mm: 1200,
+                max_thickness_mm: 50,
+                kerf_mm: 0.2,
+                output_format: "dxf",
+                status: "active",
+                notes: "默认振动刀切割台",
+                created_at: now,
+                updated_at: now,
+              },
+            ];
           case "list_backups":
+          case "list_nesting_batches":
+          case "list_loading_plans":
+          case "list_remnants":
             return [];
           case "get_backup_config":
             return {
@@ -1051,6 +1076,7 @@ async function installScanTauriMock(page: Page): Promise<void> {
             const pts = (inp.points_mm as Array<[number, number, number]>) || [];
             if (pts.length !== 3) throw new Error("三点定底面必须提供恰好 3 个点。");
             (window as unknown as Record<string, unknown>).__lastThreePointPoints = pts;
+            const commit = inp.commit !== false;
             const sourcePath = String(found.source_path || "");
             const isBowl = sourcePath.endsWith("bowl_squat.stl");
             const isFigurine = sourcePath.endsWith("irregular_figurine.stl");
@@ -1062,6 +1088,18 @@ async function installScanTauriMock(page: Page): Promise<void> {
             const angles: [number, number, number] = isFigurine
               ? [-33.2, 21.4, 57.8]
               : [0.0, 0.0, 0.0];
+            if (!commit) {
+              return {
+                model: { ...found },
+                inspect: makePosedInspectForRecord(found),
+                angles_deg: angles,
+                plane_normal_current: [0.12, -0.08, -0.9896],
+                triangle_area_mm2: 1420.5,
+                dims_backfilled: false,
+                task_dims_mm: null,
+                after_bbox_mm: uprightDims,
+              };
+            }
             found.pose_rotation_x_deg = angles[0];
             found.pose_rotation_y_deg = angles[1];
             found.pose_rotation_z_deg = angles[2];
@@ -1165,6 +1203,8 @@ async function installScanTauriMock(page: Page): Promise<void> {
               width_mm: inspect.bbox_mm.width_y_mm,
               height_mm: inspect.bbox_mm.height_z_mm,
               capture_project_id: 100 + newId,
+              capture_mode: "scan",
+              has_scan_model: true,
             };
             tasks.unshift(newTask);
             const rec = {
@@ -1206,7 +1246,25 @@ async function installScanTauriMock(page: Page): Promise<void> {
           case "get_task_by_capture_project": {
             const pid = Number(args.projectId ?? args.captureProjectId ?? 0);
             const found = tasks.find((t) => Number(t.capture_project_id) === pid);
-            return found ? { ...found } : null;
+            if (!found) return null;
+            return {
+              ...found,
+              capture_mode: found.capture_mode ?? null,
+              has_scan_model: scanModels.some((m) => m.task_id === found.id),
+            };
+          }
+          case "set_task_capture_mode": {
+            const id = Number(args.taskId ?? args.task_id);
+            const mode = String(args.mode || "");
+            const found = tasks.find((t) => t.id === id);
+            if (!found) throw new Error("task not found");
+            if (mode !== "photo" && mode !== "scan") throw new Error("bad capture mode");
+            found.capture_mode = mode;
+            (window as unknown as Record<string, unknown>).__mockCaptureMode = mode;
+            return {
+              ...found,
+              has_scan_model: scanModels.some((m) => m.task_id === found.id),
+            };
           }
           case "save_capture_project": {
             const inp = (args.input as Record<string, unknown>) || {};
@@ -1427,6 +1485,70 @@ async function installScanTauriMock(page: Page): Promise<void> {
               has_box_design: false,
               warnings: [],
               generated_at: now,
+            };
+          }
+          case "pick_dxf_save_path":
+            return "/tmp/packstudio-scan-e2e-layered.dxf";
+          case "pick_dxf_export_directory":
+            return "/tmp/packstudio-scan-e2e-dxf-dir";
+          case "export_layered_dxf": {
+            const layers = Array.isArray(args.layers)
+              ? (args.layers as Array<Record<string, unknown>>)
+              : [];
+            const mode = String(args.exportMode || "multi_layer");
+            const outPath = String(args.outputPath || "/tmp/packstudio-scan-e2e-layered.dxf");
+            return {
+              unit: "mm",
+              export_mode: mode,
+              primary_path: outPath,
+              output_files: [outPath],
+              layer_count: layers.length,
+              artifact_height_mm: Number(args.artifactHeightMm ?? 240),
+              sheet_thickness_mm: Number(args.sheetThicknessMm ?? 30),
+              material_name: String(args.materialName || "EPE-DEFAULT"),
+              material_status: String(args.materialStatus || "active"),
+              material_unfinalized: false,
+              total_raw_vertex_count: layers.length * 48,
+              total_decimated_vertex_count: layers.length * 36,
+              max_chord_error_mm: 0.042,
+              max_bbox_error_mm: 0.015,
+              layers: layers.map((l, idx) => ({
+                layer_index: Number(l.layer_index ?? idx + 1),
+                layer_code: String(l.layer_code ?? `L${idx + 1}`),
+                bbox_mm: l.bbox_mm ?? { width_mm: 130, height_mm: 130 },
+                offset_mm: Number(l.offset_mm ?? 5),
+                scale_ratio: Number(l.scale_ratio ?? 1),
+                raw_vertex_count: 48,
+                decimated_vertex_count: 36,
+              })),
+            };
+          }
+          case "export_nested_dxf": {
+            const nr = (args.nestingResult as Record<string, unknown>) || {};
+            const outPath = String(args.outputPath || "/tmp/packstudio-scan-e2e-nested.dxf");
+            return {
+              unit: "mm",
+              sheet_count: Number(nr.sheet_count ?? 1),
+              primary_path: outPath,
+              output_files: [outPath],
+            };
+          }
+          case "pick_outsource_zip_path":
+            return "/tmp/packstudio-scan-e2e-outsource.zip";
+          case "export_outsource_package": {
+            const outPath = String(args.outputPath || "/tmp/packstudio-scan-e2e-outsource.zip");
+            return {
+              file_path: outPath,
+              unit: "mm",
+              file_size_bytes: 98_400,
+              dxf_files: ["RP-POP4-001_分层.dxf"],
+              archive_entries: [
+                "RP-POP4-001_分层.dxf",
+                "RP-POP4-001_作业单.pdf",
+                "material_bom.csv",
+              ],
+              material_name: "EPE-DEFAULT",
+              material_unfinalized: false,
             };
           }
           default:
@@ -1738,9 +1860,9 @@ test("Three-point base plane pose: low-confidence auto suggests three-point, pic
   await expect(page.getByTestId("scan-pose-suggestion")).toHaveCount(0);
   await expect(page.getByTestId("scan-three-point-panel")).toBeVisible();
   await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 0 / 3");
+  await expect(page.getByTestId("scan-pick-hint")).toContainText("点选底面第 1/3 个点");
   await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
 
-  // Pick 3 points on the model surface in the 3D viewer canvas.
   const canvas = page.getByTestId("scan-3d-canvas");
   await expect(canvas).toBeVisible();
   await canvas.scrollIntoViewIfNeeded();
@@ -1749,6 +1871,30 @@ test("Three-point base plane pose: low-confidence auto suggests three-point, pic
   if (!box) return;
   const cx = box.x + box.width / 2;
   const cy = box.y + box.height / 2;
+
+  // A click that misses the surface still snaps to the nearest point on the model.
+  let snapped = false;
+  for (let x = 6; x < box.width / 2; x += 6) {
+    await page.mouse.click(box.x + x, cy);
+    const kind = await canvas.getAttribute("data-last-pick");
+    const countText = await page.getByTestId("scan-three-point-count").innerText();
+    if (countText.includes("1 / 3")) {
+      expect(kind).toBe("snap");
+      snapped = true;
+      break;
+    }
+  }
+  expect(snapped).toBe(true);
+  await page.getByTestId("scan-three-point-undo-btn").click();
+  await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 0 / 3");
+
+  // Dragging the view must not add a point.
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx + 90, cy + 36, { steps: 8 });
+  await page.mouse.up();
+  await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 0 / 3");
+
   await page.mouse.click(cx, cy);
   await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 1 / 3");
   await expect(page.getByTestId("scan-picked-points")).toContainText("点 1");
@@ -1756,7 +1902,10 @@ test("Three-point base plane pose: low-confidence auto suggests three-point, pic
   await expect(page.getByTestId("scan-three-point-count")).toContainText("已选 2 / 3");
   await page.mouse.click(cx - 22, cy + 14);
 
-  // 3rd point auto-fits plane normal, uprights and backfills task dims (height matches physical 185 mm).
+  // 3 points preview the upright result and do not save until confirmed.
+  await expect(page.getByTestId("scan-three-point-compare")).toBeVisible();
+  await expect(page.getByTestId("scan-meta-pose-source")).toContainText("未摆正");
+  await page.getByTestId("scan-three-point-apply-btn").click();
   await expect(page.getByTestId("scan-notice-banner")).toContainText("已按三点定底面扶正");
   await expect(page.getByTestId("scan-notice-banner")).toContainText("已回填任务");
   await expect(page.getByTestId("scan-three-point-panel")).toHaveCount(0);
@@ -1853,6 +2002,215 @@ test("Scan mesh slicing acceptance: demo bottle pose -> generate 8-layer design 
   // 6. Existing job sheet PDF export works for scan-slice layers (no photo contour required).
   await page.getByRole("button", { name: /导出作业单 PDF（一页一任务）/ }).click();
   await expect(page.locator("body")).toContainText("packstudio-scan-e2e-jobsheet.pdf");
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Capture page modes stay exclusive, keep scan data, and default the slice gap to 5 mm", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(`${err.name}: ${err.message}`));
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await installScanTauriMock(page);
+  await page.goto("/");
+  await expect(page.locator(".startup-splash")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "包装设计任务" })).toBeVisible();
+  await page.getByRole("tab", { name: "取型", exact: true }).click();
+  await expect(page.getByTestId("capture-mode-bar")).toBeVisible();
+
+  // 1. Photo mode: 3-view thumbnail cards + independent approx-3D zone + left-canvas right-inspector workbench.
+  await expect(page.getByTestId("capture-mode-photo")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("photo-mode-flow")).toBeVisible();
+  await expect(page.getByTestId("card-view-top")).toBeVisible();
+  await expect(page.getByTestId("card-view-front")).toBeVisible();
+  await expect(page.getByTestId("card-view-side")).toBeVisible();
+  await expect(page.getByTestId("approx-3d-section")).toBeVisible();
+  await expect(page.getByTestId("capture-scan-view")).toBeHidden();
+  await expect(page.getByRole("heading", { name: /标定与透视校正/ })).toBeVisible();
+  const photoCols = await page.getByTestId("photo-view-cards").evaluate((el) =>
+    getComputedStyle(el).gridTemplateColumns.split(" ").filter((part) => part && part !== "none").length
+  );
+  expect(photoCols).toBe(3);
+  const workbenchCols = await page.locator(".photo-workbench").evaluate((el) =>
+    getComputedStyle(el).gridTemplateColumns.split(" ").filter((part) => part && part !== "none").length
+  );
+  expect(workbenchCols).toBe(2);
+  await page.screenshot({ path: "test-results/capture-photo-mode.png", animations: "disabled" });
+
+  // 2. Switch to Scan mode: photo UI completely hidden; focused 3-step workbench starts at Step 1 Import.
+  await page.getByTestId("capture-mode-scan").click();
+  await expect(page.getByTestId("capture-mode-switch-dialog")).toHaveCount(0);
+  await expect(page.getByTestId("capture-mode-scan")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("capture-scan-view")).toBeVisible();
+  await expect(page.getByTestId("photo-mode-flow")).toBeHidden();
+  await expect(page.getByTestId("card-view-top")).toBeHidden();
+  await expect(page.getByTestId("approx-3d-section")).toBeHidden();
+  await expect(page.getByTestId("scan-step-bar")).toBeVisible();
+  await expect(page.getByTestId("scan-step-import")).toHaveClass(/current/);
+  await expect(page.getByTestId("scan-step-pose")).not.toHaveClass(/current|done/);
+  await expect(page.getByTestId("scan-step-layers")).not.toHaveClass(/current|done/);
+  await expect(page.getByTestId("scan-step-card-import")).toBeVisible();
+  await expect(page.getByTestId("scan-step-card-pose")).toBeHidden();
+  await page.screenshot({ path: "test-results/capture-scan-step1-import.png", animations: "disabled" });
+
+  // 3. Import demo bottle -> automatically focuses Step 2 (Pose) with full 3D workbench & before/after comparison.
+  await page.getByRole("button", { name: /一键导入演示瓶体 STL/ }).click();
+  await expect(page.getByTestId("scan-model-meta")).toContainText("POP4_演示瓶体_梅瓶.stl");
+  await expect(page.getByTestId("scan-step-import")).toHaveClass(/done/);
+  await expect(page.getByTestId("scan-step-pose")).toHaveClass(/current/);
+  await expect(page.getByTestId("scan-step-card-pose")).toBeVisible();
+  await expect(page.getByTestId("scan-before-after")).toBeVisible();
+  await expect(page.getByTestId("scan-step-card-import")).toBeHidden();
+  await page.screenshot({ path: "test-results/capture-scan-step2-pose.png", animations: "disabled" });
+
+  // 4. Enter Three-Point Picking mode -> floating top-center prompt & progress dots, then cancel cleanly.
+  await page.getByTestId("scan-three-point-btn").click();
+  await expect(page.getByTestId("scan-three-point-panel")).toBeVisible();
+  await expect(page.getByTestId("scan-pick-hint")).toContainText("点选底面第 1/3 个点");
+  await page.screenshot({ path: "test-results/capture-scan-step2-threepoint.png", animations: "disabled" });
+  await page.getByTestId("scan-three-point-cancel-btn").click();
+  await expect(page.getByTestId("scan-three-point-panel")).toHaveCount(0);
+
+  // 5. Switch to Photo and back to Scan -> scan data preserved without loss.
+  await page.getByTestId("capture-mode-photo").click();
+  await expect(page.getByTestId("capture-mode-switch-dialog")).toHaveCount(0);
+  await expect(page.getByTestId("photo-mode-flow")).toBeVisible();
+  await expect(page.getByTestId("capture-scan-view")).toBeHidden();
+  await page.getByTestId("capture-mode-scan").click();
+  await expect(page.getByTestId("scan-model-meta")).toContainText("POP4_演示瓶体_梅瓶.stl");
+
+  // 6. Advance to Step 3 (Generate Layers): aligned 3-column inline form, default 5 mm gap.
+  await page.getByTestId("scan-next-to-layers-btn").click();
+  await expect(page.getByTestId("scan-step-layers")).toHaveClass(/current/);
+  await expect(page.getByTestId("scan-slice-card")).toBeVisible();
+  await expect(page.getByTestId("scan-slice-gap-input")).toHaveValue("5");
+  await expect(page.getByTestId("scan-slice-hint")).toContainText("间隙 5 mm");
+  const formCols = await page.locator(".slice-form-grid").evaluate((el) =>
+    getComputedStyle(el).gridTemplateColumns.split(" ").filter((part) => part && part !== "none").length
+  );
+  expect(formCols).toBe(3);
+  const fieldCols = await page.locator(".slice-field").first().evaluate((el) =>
+    getComputedStyle(el).gridTemplateColumns.split(" ").filter((part) => part && part !== "none").length
+  );
+  expect(fieldCols).toBe(2);
+
+  await page.getByTestId("scan-generate-layer-plan-btn").click();
+  await expect(page.getByTestId("scan-notice-banner")).toContainText("已生成扫描切片分层设计");
+  await expect(page.getByTestId("scan-step-layers")).toHaveClass(/done/);
+  await expect(page.getByTestId("scan-next-steps-card")).toBeVisible();
+  await expect(page.getByTestId("scan-layer-preview")).toBeVisible();
+  await page.screenshot({ path: "test-results/capture-scan-step3-layers.png", animations: "disabled" });
+
+  // 7. Switching mode after layers exist shows modal warning with layer source; cancel stays, confirm persists mode.
+  await page.getByTestId("capture-mode-photo").click();
+  await expect(page.getByTestId("capture-mode-switch-dialog")).toBeVisible();
+  await expect(page.getByTestId("capture-mode-switch-dialog")).toContainText("已有分层来自「三维扫描」");
+  await page.getByTestId("capture-mode-switch-cancel").click();
+  await expect(page.getByTestId("capture-scan-view")).toBeVisible();
+  await expect(page.getByTestId("scan-model-meta")).toContainText("POP4_演示瓶体_梅瓶.stl");
+
+  await page.getByTestId("capture-mode-photo").click();
+  await page.getByTestId("capture-mode-switch-confirm").click();
+  await expect(page.getByTestId("photo-mode-flow")).toBeVisible();
+  await expect(page.getByTestId("capture-scan-view")).toBeHidden();
+  await page.waitForFunction(
+    () => (window as unknown as { __mockCaptureMode?: string }).__mockCaptureMode === "photo"
+  );
+
+  await page.getByRole("tab", { name: "任务", exact: true }).click();
+  await page.getByRole("tab", { name: "取型", exact: true }).click();
+  await expect(page.getByTestId("capture-mode-photo")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("capture-scan-view")).toBeHidden();
+  await expect(page.getByTestId("photo-mode-flow")).toBeVisible();
+
+  await page.getByTestId("capture-mode-scan").click();
+  await expect(page.getByTestId("capture-mode-switch-dialog")).toContainText("已有分层来自「三维扫描」");
+  await page.getByTestId("capture-mode-switch-confirm").click();
+  await expect(page.getByTestId("scan-model-meta")).toContainText("POP4_演示瓶体_梅瓶.stl");
+  await expect(page.getByTestId("scan-slice-gap-input")).toHaveValue("5");
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Scan 3-step focused workbench guides to nesting, task job sheet, and DXF export after slicing", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(`${err.name}: ${err.message}`));
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await installScanTauriMock(page);
+  await page.goto("/");
+  await expect(page.locator(".startup-splash")).toHaveCount(0);
+
+  // 1. Capture -> 3D Scan: Step 1 Import -> Step 2 Auto Upright -> Step 3 Generate 8 Layers.
+  await page.getByRole("tab", { name: "取型", exact: true }).click();
+  await page.getByTestId("capture-mode-scan").click();
+  await expect(page.getByTestId("scan-step-import")).toHaveClass(/current/);
+  await expect(page.getByTestId("scan-step-pose")).toBeVisible();
+  await expect(page.getByTestId("scan-step-layers")).toBeVisible();
+
+  await page.getByRole("button", { name: /一键导入演示瓶体 STL/ }).click();
+  await expect(page.getByTestId("scan-step-import")).toHaveClass(/done/);
+  await expect(page.getByTestId("scan-step-pose")).toHaveClass(/current/);
+
+  await page.getByTestId("scan-auto-upright-btn").click();
+  await page.getByTestId("scan-confirm-suggestion-btn").click();
+  await expect(page.getByTestId("scan-step-pose")).toHaveClass(/done/);
+
+  await page.getByTestId("scan-next-to-layers-btn").click();
+  await expect(page.getByTestId("scan-step-layers")).toHaveClass(/current/);
+  await page.getByTestId("scan-generate-layer-plan-btn").click();
+  await expect(page.getByTestId("scan-step-layers")).toHaveClass(/done/);
+
+  // 2. Lightweight outcome bar: preview slices, quick DXF export, and direct navigation to Nesting & Task Job Sheet.
+  await expect(page.getByTestId("scan-next-steps-card")).toBeVisible();
+  await expect(page.getByTestId("scan-layer-preview")).toContainText("共 8 层");
+  await page.getByTestId("scan-layer-chip-L5").click();
+  await expect(page.getByTestId("scan-layer-contour-dims")).toContainText("130.00 × 130.00 mm");
+
+  await page.getByTestId("scan-goto-nesting-btn").click();
+  await expect(page.getByRole("tab", { name: "拼板批次", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+
+  await page.getByRole("tab", { name: "取型", exact: true }).click();
+  await page.getByTestId("scan-step-layers").locator("button").click();
+  await page.getByTestId("scan-goto-jobsheet-btn").click();
+  await expect(page.getByRole("tab", { name: "任务", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+  await expect(page.getByText("GB/T 23862 按重分档箱型建议")).toBeVisible();
+
+  // 3. Workflow Guide still includes scan route and deep-links cleanly to Scan mode.
+  await page.getByRole("tab", { name: "使用流程", exact: true }).click();
+  await page.getByTestId("guide-route-scan").click();
+  await expect(page.getByTestId("guide-route-scan")).toHaveAttribute("aria-pressed", "true");
+  await page.getByTestId("guide-step-chip-scan-pose").click();
+  await page
+    .locator(".spotlight-card")
+    .getByRole("button", { name: /去「三维扫描」摆正模型/ })
+    .click();
+  await expect(page.getByRole("tab", { name: "取型", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+  await expect(page.getByTestId("capture-mode-scan")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("capture-scan-view")).toBeVisible();
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);

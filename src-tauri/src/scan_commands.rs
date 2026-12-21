@@ -114,6 +114,9 @@ pub struct ApplyThreePointPoseInput {
     pub points_mm: Vec<Vec<f64>>,
     #[serde(default = "default_true")]
     pub backfill_task_dims: bool,
+    /// false computes the upright pose for preview and does not write it.
+    #[serde(default = "default_true")]
+    pub commit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +128,7 @@ pub struct ApplyThreePointPoseResponse {
     pub triangle_area_mm2: f64,
     pub dims_backfilled: bool,
     pub task_dims_mm: Option<Value>,
+    pub after_bbox_mm: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -768,6 +772,21 @@ pub async fn apply_scan_model_three_point_pose(
             .get("triangle_area_mm2")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
+        let after_bbox_mm = Some(bbox.clone());
+
+        if !input.commit {
+            let inspect = build_loaded_inspect(&model, &database, &sidecar)?;
+            return Ok(ApplyThreePointPoseResponse {
+                model,
+                inspect,
+                angles_deg: json!([rx, ry, rz]),
+                plane_normal_current,
+                triangle_area_mm2,
+                dims_backfilled: false,
+                task_dims_mm: None,
+                after_bbox_mm,
+            });
+        }
 
         let saved_model = database.with_conn(|conn| {
             save_scan_model_pose_conn(
@@ -821,6 +840,7 @@ pub async fn apply_scan_model_three_point_pose(
             triangle_area_mm2,
             dims_backfilled,
             task_dims_mm,
+            after_bbox_mm,
         })
     })
     .await
@@ -1051,6 +1071,7 @@ pub async fn create_task_and_import_scan_model(
             material_id: None,
             equipment_id: None,
         })?;
+        database.set_task_capture_mode(detail.task.id, "scan")?;
 
         let imported = import_scan_model_core(
             &ImportScanModelInput {

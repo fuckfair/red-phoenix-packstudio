@@ -2307,6 +2307,15 @@ fn update_task(
 }
 
 #[tauri::command]
+fn set_task_capture_mode(
+    task_id: i64,
+    mode: String,
+    database: tauri::State<'_, DatabaseState>,
+) -> Result<PackagingTask, String> {
+    database.set_task_capture_mode(task_id, &mode)
+}
+
+#[tauri::command]
 fn delete_task(
     task_id: i64,
     database: tauri::State<'_, DatabaseState>,
@@ -4534,6 +4543,7 @@ pub fn run() {
             get_task_by_capture_project,
             create_task,
             update_task,
+            set_task_capture_mode,
             delete_task,
             finalize_task,
             mark_task_packed,

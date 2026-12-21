@@ -1,0 +1,414 @@
+/* ============================================================================
+ * Shared Capture & Scan Controls / Panels
+ * Scoped to :is(.capture-shell, .scan-panel) so it works identically in:
+ *   1) CaptureWorkspace (Photo + Scan modes)
+ *   2) CaptureLayerPlanCard / CaptureNestingCard / CaptureExportCard
+ *   3) TaskScanModelPanel mounted standalone inside TasksWorkspace drawer
+ * without affecting unrelated workspaces.
+ * ============================================================================ */
+
+.capture-flow-strip {
+  padding: 10px var(--space-5);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.capture-step-row {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* --- Unified Card Surface (16px padding, 12px radius, 16px/600 title) --- */
+.capture-panel {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  box-sizing: border-box;
+}
+
+.capture-panel-head,
+.capture-panel > .panel-header,
+.capture-panel .panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.capture-panel-head h3,
+.capture-panel .panel-header h3 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: 1.55;
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.capture-lead {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+}
+
+.capture-field {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+/* --- Unified Status Pills (12px/500, 2px 9px, 999px, identical 24px height) --- */
+:is(.capture-shell, .scan-panel) :is(.pill, .pill-ok, .pill-warn, .pill-err, .pill-neutral, .pill-manual, .pill-low, .pill-unfinalized) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 18px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+:is(.capture-shell, .scan-panel) .pill-ok {
+  background: var(--ok-soft);
+  color: var(--ok-strong);
+}
+
+:is(.capture-shell, .scan-panel) .pill-warn {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+}
+
+:is(.capture-shell, .scan-panel) .pill-err,
+:is(.capture-shell, .scan-panel) .pill-low {
+  background: var(--err-soft);
+  color: var(--err-strong);
+  border-color: var(--err-border);
+}
+
+:is(.capture-shell, .scan-panel) .pill-neutral {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+:is(.capture-shell, .scan-panel) .pill-manual {
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border-color: var(--info-border);
+}
+
+:is(.capture-shell, .scan-panel) .pill-unfinalized {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border-color: var(--warn-border);
+  font-weight: 600;
+}
+
+/* --- Unified Buttons (exact 36px height, 14px/600, 8px radius) --- */
+:is(.capture-shell, .scan-panel) .btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  height: 36px;
+  min-height: 36px;
+  padding: 0 14px;
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  box-sizing: border-box;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+:is(.capture-shell, .scan-panel) .btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+:is(.capture-shell, .scan-panel) .btn-primary {
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+
+:is(.capture-shell, .scan-panel) .btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+:is(.capture-shell, .scan-panel) .btn-secondary,
+:is(.capture-shell, .scan-panel) .btn-subtle {
+  background: var(--bg-surface);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+:is(.capture-shell, .scan-panel) .btn-secondary:hover:not(:disabled),
+:is(.capture-shell, .scan-panel) .btn-subtle:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+:is(.capture-shell, .scan-panel) .btn-accent-outline {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+:is(.capture-shell, .scan-panel) .btn-accent-outline:hover:not(:disabled) {
+  background: var(--accent-soft-hover);
+}
+
+:is(.capture-shell, .scan-panel) .btn-danger-text {
+  color: var(--err);
+}
+
+:is(.capture-shell, .scan-panel) .btn-full {
+  width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 7px 14px;
+  white-space: normal;
+  line-height: 1.35;
+  text-align: center;
+}
+
+:is(.capture-shell, .scan-panel) .btn-icon {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: var(--bg-surface);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+:is(.capture-shell, .scan-panel) .btn-xs {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+}
+
+:is(.capture-shell, .scan-panel) .btn-link {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+:is(.capture-shell, .scan-panel) .btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-btn-gap);
+  margin-top: var(--space-1);
+  min-width: 0;
+}
+
+:is(.capture-shell, .scan-panel) .btn-row .btn {
+  flex: 1 1 110px;
+  min-width: 0;
+  height: auto;
+  min-height: 36px;
+  padding: 7px 12px;
+  white-space: normal;
+  line-height: 1.35;
+  text-align: center;
+}
+
+:is(.capture-shell, .scan-panel) .btn-grow {
+  flex: 1;
+}
+
+/* --- Unified Inputs & Selects (exact 36px height, 13px font, 8px radius) --- */
+:is(.capture-shell, .scan-panel) .capture-select,
+:is(.capture-shell, .scan-panel) .select-input {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  box-sizing: border-box;
+}
+
+:is(.capture-shell, .scan-panel) .capture-select:focus,
+:is(.capture-shell, .scan-panel) .select-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--shadow-focus);
+}
+
+:is(.capture-shell, .scan-panel) .unit-input {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg-input);
+  box-sizing: border-box;
+}
+
+:is(.capture-shell, .scan-panel) .field-row > .unit-input {
+  width: auto;
+}
+
+:is(.capture-shell, .scan-panel) .unit-input input {
+  flex: 1 1 auto;
+  width: 0;
+  min-width: 0;
+  height: 34px;
+  border: 0;
+  padding: 0 10px;
+  font-size: var(--text-sm);
+  text-align: right;
+  color: var(--text-primary);
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
+}
+
+:is(.capture-shell, .scan-panel) .field-row > .unit-input input {
+  flex: 0 0 auto;
+  width: 82px;
+}
+
+:is(.capture-shell, .scan-panel) .field-row > .unit-input.unit-input-sm input {
+  width: 72px;
+}
+
+:is(.capture-shell, .scan-panel) .unit-input input:focus {
+  outline: none;
+}
+
+:is(.capture-shell, .scan-panel) .unit-suffix {
+  padding: 0 9px;
+  height: 34px;
+  line-height: 34px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-left: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+/* --- Unified Preset Chips (exact 22px height, 11px font, 6px radius) --- */
+:is(.capture-shell, .scan-panel) .chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+:is(.capture-shell, .scan-panel) .chip-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+:is(.capture-shell, .scan-panel) .chip-btn:hover:not(:disabled):not(.active) {
+  border-color: var(--accent-border);
+}
+
+:is(.capture-shell, .scan-panel) .chip-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+:is(.capture-shell, .scan-panel) .chip-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* --- Unified Secondary Segmented Control (exact 32px height, 8px/6px radius, 12px font) --- */
+:is(.capture-shell, .scan-panel) .segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 3px;
+  height: 32px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+:is(.capture-shell, .scan-panel) .segmented-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+:is(.capture-shell, .scan-panel) .seg-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 0 8px;
+  font-size: var(--text-xs);
+  line-height: 1;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+:is(.capture-shell, .scan-panel) .seg-btn.active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}

@@ -102,6 +102,8 @@ const tasks = ref<PackagingTask[]>([]);
 const batches = ref<NestingBatchSummary[]>([]);
 const loadingPlans = ref<LoadingPlanSummary[]>([]);
 const loadingTasks = ref<boolean>(false);
+type GuideRouteMode = "photo" | "scan";
+const guideRoute = ref<GuideRouteMode>("photo");
 const activeStepId = ref<string>("create-task");
 const notice = ref<string | null>(null);
 
@@ -423,12 +425,162 @@ const STEPS: GuideStep[] = [
   },
 ];
 
+const SCAN_STEPS: GuideStep[] = [
+  {
+    num: 1,
+    id: "scan-import",
+    title: "导入模型（STL / OBJ / PLY 网格 + 单位校验）",
+    shortTitle: "导入",
+    phase: "三维扫描",
+    purpose:
+      "将三维扫描仪（如 POP 4 / Revo Scan）导出的三角网格模型导入当前任务，系统自动检查包围盒单位并在异常时提供显式倍率换算，绝不静默缩放。",
+    entryPath: "顶部导航「取型」→ 切换「三维扫描」→ 步骤 1「导入模型」（或文件夹监听自动弹窗）",
+    keyParams: [
+      "支持 STL / OBJ / PLY 三角网格文件（点云文件须先在扫描软件中完成融合建网）",
+      "单位校验：疑似米（m）或厘米（cm）导出时，弹窗给出 ×1000 / ×10 换算后尺寸，确认后再存入任务",
+      "设备绑定：可从设备库选择扫描仪型号，或一键导入演示瓶体 STL 快速演练",
+    ],
+    commonMistakes: [
+      "直接导入未建网的点云 PLY：系统会提示回 Revo Scan 执行「融合 → 建网（Mesh）」后再导入。",
+      "未核对单位换算弹窗就直接保持原值，导致 240 mm 器物按 0.24 mm 导入。",
+    ],
+    targetTab: "capture",
+    openDesign: true,
+    designViewTab: "scan",
+    demoTaskHint: "与拍照取型数据各自保留，切换模式不丢失模型",
+    actionLabel: "去「三维扫描」导入模型",
+  },
+  {
+    num: 2,
+    id: "scan-pose",
+    title: "模型摆正（自动建议 / 三点定底面 / 手动微调）",
+    shortTitle: "摆正",
+    phase: "姿态校正",
+    purpose:
+      "将扫描坐标系下的倾斜模型底面放平、Z 轴对齐真实高度，对比摆正前后尺寸（mm）与任务录入尺寸的偏差（超 5 mm 自动标黄），确认后再写回任务。",
+    entryPath: "「取型 → 三维扫描」→ 步骤 2「摆正」",
+    keyParams: [
+      "自动摆正（仅建议预览）：分析主轴与底面平面并展示前后尺寸，确认后才写入数据库",
+      "三点定底面：自动切换仰视底面、边缘吸附拾取，选满 3 点后先看扶正前后对比再确认",
+      "手动微调：支持 XYZ 角度输入与 ±90° 快捷翻转，原始扫描文件保持无损",
+    ],
+    commonMistakes: [
+      "在 3D 视图里拖动旋转后以为已摆正：鼠标拖拽只改查看视角，必须确认建议、确认扶正或点「保存手动姿态」。",
+      "矮宽器物（碗/盘）自动建议置信度低时强行采用：应改用「三点定底面」指定底面。",
+    ],
+    targetTab: "capture",
+    openDesign: true,
+    designViewTab: "scan",
+    demoTaskHint: "支持边缘吸附拾取、拖拽不误选点、确认后才保存",
+    actionLabel: "去「三维扫描」摆正模型",
+  },
+  {
+    num: 3,
+    id: "scan-layers",
+    title: "生成分层（按板厚沿 Z 轴切片 + 外扩间隙）",
+    shortTitle: "生成分层",
+    phase: "内衬设计",
+    purpose:
+      "基于摆正后的真实三维网格，按所选内衬材料与层厚（10/20/30/50 mm）沿高度逐层切出截面外包轮廓，并四周自动外扩留边间隙（默认 5 mm）。",
+    entryPath: "「取型 → 三维扫描」→ 步骤 3「生成分层」",
+    keyParams: [
+      "材料、层厚（mm）与间隙（默认 5 mm）同行配置，预计层数随高度与层厚实时计算",
+      "安全下限：间隙低于 2 mm 会触发定稿红灯阻断，大于 15 mm 触发黄灯确认",
+      "各层截面外轮廓与原始模型截面可逐层核对，避免过紧碰伤器物",
+    ],
+    commonMistakes: [
+      "未摆正就直接切片导致内衬槽口歪斜，应先完成第 2 步摆正并确认。",
+      "层厚超过绑定加工设备的最大切厚，应换薄板分层或调整加工设备。",
+    ],
+    targetTab: "capture",
+    openDesign: true,
+    designViewTab: "scan",
+    demoTaskHint: "间隙默认 5 mm · 预计层数实时计算",
+    actionLabel: "去「三维扫描」生成分层",
+  },
+  {
+    num: 4,
+    id: "scan-nesting",
+    title: "排版（整板下料排样与多任务拼板）",
+    shortTitle: "排版",
+    phase: "下料排版",
+    purpose:
+      "将三维切片生成的各层内衬排入标准板材（mm），自动执行零重叠零越界校验并叠加刀宽，保存批次后登记整块余料并按占比分摊材料费。",
+    entryPath: "扫描步骤条点击「4 排版」或顶部导航「拼板批次」",
+    keyParams: [
+      "板材长宽（如 2000×1200 mm）、留边（10 mm）、件间间距（10 mm）与旋转开关",
+      "同材同厚自动归组拼板，支持整块余料（≥ 200 mm）登记与下次销账复用",
+      "保存生产批次后，任务排版进度自动打勾并同步材料成本",
+    ],
+    commonMistakes: [
+      "排完版忘记点「保存生产批次」，导致任务进度未更新且成本报表缺记录。",
+    ],
+    targetTab: "batch_nesting",
+    demoTaskHint: "三维切片分层与拍照分层共用同一套零重叠排版引擎",
+    actionLabel: "去「拼板批次」执行排版",
+  },
+  {
+    num: 5,
+    id: "scan-jobsheet",
+    title: "作业单（箱体尺寸计算与生产作业单 PDF / DXF）",
+    shortTitle: "作业单",
+    phase: "生产交付",
+    purpose:
+      "按三维切片分层尺寸完成 GB/T 23862 箱体 / 囊匣外尺寸计算，并导出切割 DXF 与单页 A4 生产作业单 PDF（含尺寸、材料表、分层清单、朝向与二维码）。",
+    entryPath: "扫描步骤条点击「5 作业单」→ 任务详情「箱体 / 囊匣」与「导出作业单 PDF」",
+    keyParams: [
+      "核对四周/上下缓冲余量与箱壁厚度（mm），保存箱体计算结果以同步标签与外箱装载",
+      "导出作业单与 DXF 前自动执行红黄灯合理性检查，黄灯项须填写放行理由留痕",
+    ],
+    commonMistakes: [
+      "未保存箱体计算结果就直接导出作业单或标签，导致包装单元外尺寸显示「未计算」。",
+    ],
+    targetTab: "tasks",
+    taskSubTab: "box",
+    demoTaskHint: "自动继承三维切片分层的外廓尺寸（mm）",
+    actionLabel: "去「任务 · 箱体与作业单」",
+  },
+  {
+    num: 6,
+    id: "scan-finalize",
+    title: "定稿（试装复核、定稿锁定与 .rppack 归档）",
+    shortTitle: "定稿",
+    phase: "审核归档",
+    purpose:
+      "试装核对无误后执行定稿锁定，防止误改切割图纸；所有扫描模型、摆正姿态、分层参数与审核理由统一写入留痕，可随时导出 .rppack 归档包。",
+    entryPath: "扫描步骤条点击「6 定稿」→ 任务详情顶部「定稿并锁定设计」",
+    keyParams: [
+      "红灯项（间隙 < 2 mm、总高不足等）阻断定稿，须回到扫描步骤修正",
+      "定稿后如需微调，点击「新建版本」保留历史版本并继续编辑",
+      "可随时导出单任务 .rppack 归档文件，跨电脑恢复完整设计数据",
+    ],
+    commonMistakes: [
+      "定稿后发现界面锁定无法修改：点「新建版本」创建 v2 即可安全迭代。",
+    ],
+    targetTab: "tasks",
+    taskSubTab: "audit",
+    demoTaskHint: "定稿锁定后全部 6 步流程完成打勾",
+    actionLabel: "去「任务 · 定稿与留痕」",
+  },
+];
+
+const currentSteps = computed<GuideStep[]>(() =>
+  guideRoute.value === "scan" ? SCAN_STEPS : STEPS
+);
+
+function selectGuideRoute(next: GuideRouteMode): void {
+  if (guideRoute.value === next) return;
+  guideRoute.value = next;
+  activeStepId.value = next === "scan" ? SCAN_STEPS[0].id : STEPS[0].id;
+  notice.value = null;
+}
+
 const activeStep = computed<GuideStep>(
-  () => STEPS.find((s) => s.id === activeStepId.value) ?? STEPS[0]
+  () => currentSteps.value.find((s) => s.id === activeStepId.value) ?? currentSteps.value[0]
 );
 
 const activeStepIndex = computed<number>(() =>
-  STEPS.findIndex((s) => s.id === activeStep.value.id)
+  currentSteps.value.findIndex((s) => s.id === activeStep.value.id)
 );
 
 const demoTaskCount = computed<number>(
@@ -500,20 +652,36 @@ function jumpToStep(step: GuideStep): void {
     }
     notice.value = `尚未导入演示任务（${step.demoTaskCode}），已为您直接打开「${step.shortTitle}」对应工作区；如需用演示数据跟练，可点右上角去「设置与关于」一键导入。`;
   }
+  if (guideRoute.value === "scan") {
+    const preferredTask =
+      tasks.value.find((t) => t.has_scan_model || t.capture_mode === "scan") ?? tasks.value[0];
+    if (preferredTask) {
+      if (step.openDesign) {
+        emit("open-task-design", preferredTask, step.designViewTab ?? "scan");
+        return;
+      }
+      if (step.targetTab === "tasks") {
+        emit("open-task", preferredTask.id, step.taskSubTab ?? "info");
+        return;
+      }
+    }
+  }
   emit("open-tab", step.targetTab);
 }
 
 function goPrev(): void {
+  const list = currentSteps.value;
   const idx = activeStepIndex.value;
   if (idx > 0) {
-    activeStepId.value = STEPS[idx - 1].id;
+    activeStepId.value = list[idx - 1].id;
   }
 }
 
 function goNext(): void {
+  const list = currentSteps.value;
   const idx = activeStepIndex.value;
-  if (idx >= 0 && idx < STEPS.length - 1) {
-    activeStepId.value = STEPS[idx + 1].id;
+  if (idx >= 0 && idx < list.length - 1) {
+    activeStepId.value = list[idx + 1].id;
   }
 }
 
@@ -527,7 +695,13 @@ onMounted(() => {
     <div class="guide-container">
       <header class="guide-header">
         <div>
-          <h2 class="guide-title">车间作业使用流程（13 步标准操作指南 · 单位 mm）</h2>
+          <h2 class="guide-title">
+            {{
+              guideRoute === "scan"
+                ? "车间作业使用流程（三维扫描 6 步操作指南 · 单位 mm）"
+                : "车间作业使用流程（13 步标准操作指南 · 单位 mm）"
+            }}
+          </h2>
           <p class="guide-sub">
             按真实文物包装生产顺序编写，点击任意步骤查看操作目的、入口位置、关键参数与常见错误，并可直接带入演示任务一键跳转实操。
           </p>
@@ -563,13 +737,56 @@ onMounted(() => {
         {{ notice }}
       </div>
 
-      <!-- Interactive 13-step flow map -->
-      <nav class="flow-rail" aria-label="13 步作业流程总览">
+      <!-- Route selector: Photo capture (13 steps) vs 3D Scan (6 steps) -->
+      <div class="guide-route-bar">
+        <div
+          class="guide-route-switch"
+          role="group"
+          aria-label="作业路线切换"
+          data-testid="guide-route-switch"
+        >
+          <button
+            type="button"
+            class="guide-route-btn"
+            :class="{ active: guideRoute === 'photo' }"
+            :aria-pressed="guideRoute === 'photo'"
+            data-testid="guide-route-photo"
+            @click="selectGuideRoute('photo')"
+          >
+            拍照取型路线（13 步）
+          </button>
+          <button
+            type="button"
+            class="guide-route-btn"
+            :class="{ active: guideRoute === 'scan' }"
+            :aria-pressed="guideRoute === 'scan'"
+            data-testid="guide-route-scan"
+            @click="selectGuideRoute('scan')"
+          >
+            三维扫描路线（6 步）
+          </button>
+        </div>
+        <span class="guide-route-note">
+          {{
+            guideRoute === "scan"
+              ? "适用于异形、复杂曲面或高精度器物：导入三维网格 → 摆正 → 生成分层 → 排版 → 作业单 → 定稿。"
+              : "适用于平面、瓷器、瓶体等常规器物：三视图拍照标定、轮廓修正到装箱归档。"
+          }}
+        </span>
+      </div>
+
+      <!-- Interactive flow map -->
+      <nav
+        class="flow-rail"
+        :aria-label="guideRoute === 'scan' ? '三维扫描 6 步作业流程总览' : '13 步作业流程总览'"
+        data-testid="guide-flow-rail"
+      >
         <button
-          v-for="step in STEPS"
+          v-for="step in currentSteps"
           :key="step.id"
           type="button"
           :class="['flow-chip', { active: step.id === activeStep.id }]"
+          :data-testid="`guide-step-chip-${step.id}`"
           @click="activeStepId = step.id"
         >
           <span class="chip-num">{{ step.num }}</span>
@@ -582,7 +799,7 @@ onMounted(() => {
         <div class="spotlight-head">
           <div>
             <div class="spotlight-meta">
-              <span class="step-badge">第 {{ activeStep.num }} / {{ STEPS.length }} 步</span>
+              <span class="step-badge">第 {{ activeStep.num }} / {{ currentSteps.length }} 步</span>
               <span class="phase-badge">{{ activeStep.phase }}</span>
               <span v-if="activeStep.demoTaskHint" class="hint-badge">{{ activeStep.demoTaskHint }}</span>
             </div>
@@ -600,7 +817,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn-secondary"
-              :disabled="activeStepIndex >= STEPS.length - 1"
+              :disabled="activeStepIndex >= currentSteps.length - 1"
               @click="goNext"
             >
               下一步 →
@@ -630,8 +847,79 @@ onMounted(() => {
           <div class="diagram-box" aria-hidden="true">
             <svg viewBox="0 0 320 170" class="step-svg">
               <rect x="4" y="4" width="312" height="162" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" />
+              <!-- Scan route schematics -->
+              <template v-if="activeStep.id === 'scan-import'">
+                <rect x="24" y="24" width="124" height="106" rx="6" fill="#eff6ff" stroke="#3b82f6" />
+                <polygon points="86,40 116,58 116,96 86,114 56,96 56,58" fill="#60a5fa" opacity="0.45" stroke="#1d4ed8" stroke-width="2" />
+                <text x="42" y="122" font-size="9.5" font-weight="600" fill="#1e3a8a">STL / OBJ / PLY</text>
+                <rect x="164" y="24" width="132" height="106" rx="6" fill="#ecfdf5" stroke="#10b981" />
+                <text x="176" y="48" font-size="10.5" font-weight="700" fill="#065f46">显式单位校验</text>
+                <text x="176" y="70" font-size="9.5" fill="#334155">异常弹窗提示换算</text>
+                <text x="176" y="88" font-size="9.5" fill="#334155">×1000 / ×10 预览</text>
+                <text x="176" y="108" font-size="9.5" fill="#047857">绝不静默缩放</text>
+                <text x="54" y="152" font-size="10" fill="#334155">导入三角网格 · 绑定扫描仪与尺寸核对</text>
+              </template>
+              <template v-else-if="activeStep.id === 'scan-pose'">
+                <polygon points="56,116 96,42 126,56 86,130" fill="#fef3c7" stroke="#d97706" stroke-width="2" />
+                <text x="58" y="142" font-size="9.5" fill="#92400e">摆正前（倾斜）</text>
+                <path d="M138 84 L174 84" stroke="var(--accent)" stroke-width="2.2" />
+                <polygon points="172,79 182,84 172,89" fill="var(--accent)" />
+                <rect x="196" y="38" width="44" height="84" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="2" />
+                <circle cx="204" cy="122" r="3.5" fill="#dc2626" />
+                <circle cx="218" cy="122" r="3.5" fill="#dc2626" />
+                <circle cx="232" cy="122" r="3.5" fill="#dc2626" />
+                <text x="184" y="142" font-size="9.5" font-weight="600" fill="#1e40af">三点定底面 / 扶正</text>
+                <text x="48" y="158" font-size="9.5" fill="#475569">自动建议 · 三点吸附选点 · 前后尺寸对比确认</text>
+              </template>
+              <template v-else-if="activeStep.id === 'scan-layers'">
+                <rect x="104" y="24" width="112" height="22" rx="4" fill="#bfdbfe" stroke="#2563eb" />
+                <text x="122" y="39" font-size="10" font-weight="700" fill="#1e3a8a">L4 · 真实截面</text>
+                <rect x="86" y="52" width="148" height="22" rx="4" fill="#93c5fd" stroke="#2563eb" />
+                <text x="118" y="67" font-size="10" font-weight="700" fill="#1e3a8a">L3 · 外扩 +5 mm</text>
+                <rect x="70" y="80" width="180" height="22" rx="4" fill="#60a5fa" stroke="#1d4ed8" />
+                <text x="118" y="95" font-size="10" font-weight="700" fill="#ffffff">L2 · 外扩 +5 mm</text>
+                <rect x="54" y="108" width="212" height="22" rx="4" fill="#2563eb" stroke="#1e3a8a" />
+                <text x="118" y="123" font-size="10" font-weight="700" fill="#ffffff">L1 · 底面起始层</text>
+                <text x="48" y="152" font-size="10" fill="#334155">沿 Z 轴逐层切片 · 间隙默认 5 mm · 实时算层</text>
+              </template>
+              <template v-else-if="activeStep.id === 'scan-nesting'">
+                <rect x="20" y="24" width="280" height="110" rx="5" fill="#ffffff" stroke="#334155" stroke-width="2" />
+                <rect x="30" y="34" width="76" height="44" rx="4" fill="#dbeafe" stroke="#2563eb" />
+                <text x="54" y="60" font-size="10" font-weight="700" fill="#1e40af">L1</text>
+                <rect x="114" y="34" width="76" height="44" rx="4" fill="#dcfce7" stroke="#16a34a" />
+                <text x="138" y="60" font-size="10" font-weight="700" fill="#166534">L2</text>
+                <rect x="30" y="86" width="160" height="38" rx="4" fill="#fef3c7" stroke="#d97706" />
+                <text x="72" y="109" font-size="10" font-weight="700" fill="#92400e">L3–L8 · 零重叠校验</text>
+                <rect x="200" y="34" width="90" height="90" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-dasharray="5 3" />
+                <text x="214" y="76" font-size="10" font-weight="600" fill="#475569">整块余料</text>
+                <text x="216" y="92" font-size="9" fill="#64748b">≥ 200 mm</text>
+                <text x="64" y="154" font-size="10" fill="#334155">同材同厚拼板 · 登记余料并分摊材料成本</text>
+              </template>
+              <template v-else-if="activeStep.id === 'scan-jobsheet'">
+                <rect x="36" y="28" width="144" height="102" rx="6" fill="#fef3c7" stroke="#b45309" stroke-width="2" />
+                <rect x="52" y="44" width="112" height="70" rx="4" fill="#ffffff" stroke="#d97706" stroke-dasharray="4 3" />
+                <rect x="68" y="58" width="80" height="42" rx="4" fill="#dbeafe" stroke="#2563eb" />
+                <text x="82" y="83" font-size="10" font-weight="700" fill="#1e40af">扫描内衬</text>
+                <rect x="198" y="32" width="94" height="94" rx="6" fill="#ffffff" stroke="#334155" />
+                <rect x="208" y="44" width="36" height="36" fill="#0f172a" />
+                <text x="250" y="58" font-size="9" font-weight="700" fill="#111827">作业单</text>
+                <text x="250" y="74" font-size="9" fill="var(--accent)">A4 PDF</text>
+                <text x="208" y="102" font-size="9" fill="#334155">DXF + 尺寸表</text>
+                <text x="48" y="152" font-size="10" fill="#334155">箱体尺寸核对 · 一页 A4 生产作业单导出</text>
+              </template>
+              <template v-else-if="activeStep.id === 'scan-finalize'">
+                <rect x="28" y="34" width="76" height="86" rx="6" fill="#fef3c7" stroke="#d97706" />
+                <text x="42" y="80" font-size="10" font-weight="700" fill="#92400e">试装复核</text>
+                <path d="M108 77 L124 77" stroke="#64748b" stroke-width="2" />
+                <rect x="126" y="34" width="76" height="86" rx="6" fill="#dcfce7" stroke="#16a34a" />
+                <text x="140" y="80" font-size="10" font-weight="700" fill="#166534">定稿锁定</text>
+                <path d="M206 77 L222 77" stroke="#64748b" stroke-width="2" />
+                <rect x="224" y="34" width="68" height="86" rx="6" fill="#eff6ff" stroke="#2563eb" />
+                <text x="234" y="80" font-size="10" font-weight="700" fill="#1e40af">.rppack</text>
+                <text x="58" y="150" font-size="10" fill="#334155">红黄灯门禁校验 · 版本与模型全链路留痕</text>
+              </template>
               <!-- Step 1: Task form -->
-              <template v-if="activeStep.num === 1">
+              <template v-else-if="activeStep.num === 1">
                 <rect x="24" y="24" width="120" height="122" rx="6" fill="#ffffff" stroke="#94a3b8" />
                 <rect x="34" y="38" width="70" height="10" rx="3" fill="var(--accent)" opacity="0.85" />
                 <rect x="34" y="58" width="100" height="8" rx="3" fill="#cbd5e1" />
@@ -841,14 +1129,20 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- Full 13-step quick reference table -->
+      <!-- Quick reference table -->
       <section class="overview-card">
         <div class="overview-head">
-          <h3>全流程 13 步速查清单（可任选步骤直接跳转实操）</h3>
+          <h3>
+            {{
+              guideRoute === "scan"
+                ? "三维扫描 6 步速查清单（可任选步骤直接跳转实操）"
+                : "全流程 13 步速查清单（可任选步骤直接跳转实操）"
+            }}
+          </h3>
         </div>
         <div class="step-cards-grid">
           <article
-            v-for="step in STEPS"
+            v-for="step in currentSteps"
             :key="`card-${step.id}`"
             :class="['mini-step-card', { active: step.id === activeStep.id }]"
             @click="activeStepId = step.id"
@@ -946,6 +1240,58 @@ onMounted(() => {
   border: 1px solid var(--info-border);
   color: var(--info-strong);
   font-size: var(--text-sm);
+}
+
+.guide-route-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.guide-route-switch {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(150px, auto));
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.guide-route-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.guide-route-btn:hover:not(.active) {
+  color: var(--text-primary);
+}
+
+.guide-route-btn.active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.guide-route-note {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .flow-rail {

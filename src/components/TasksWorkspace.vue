@@ -2759,9 +2759,15 @@ onBeforeUnmount(() => {
           :task-material-id="selectedDetail.task.material_id"
           :default-offset-mm="selectedDetail.project.offset_mm"
           :layer-design-thickness-mm="selectedLayerDesignThicknessMm"
+          :has-layer-plan="selectedDetail.task.has_layer_plan"
+          :has-nesting="selectedDetail.task.has_nesting"
+          :has-job-sheet="Boolean(lastJobSheetExport) || selectedDetail.task.has_box_design || selectedDetail.task.status === 'trial_pending' || selectedDetail.task.status === 'finalized' || selectedDetail.task.status === 'packed'"
+          :task-status="selectedDetail.task.status"
           @db-updated="emit('db-updated')"
           @model-updated="loadAll(selectedDetail.task.id)"
           @layer-plan-generated="handleScanLayerPlanGenerated"
+          @open-batch-nesting="(ids) => emit('open-batch-nesting', ids)"
+          @open-task="(_id, subTab) => (detailSubTab = subTab ?? 'info')"
         />
 
         <!-- SUB-TAB 2: Box / Clamshell Dimension Calculator (mm, GB/T 23862) -->

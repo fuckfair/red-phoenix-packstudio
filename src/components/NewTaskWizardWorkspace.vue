@@ -38,6 +38,7 @@ import {
   readCapturePhotoObjectUrl,
   readCaptureViewPhotoObjectUrl,
   saveCaptureProject,
+  setTaskCaptureMode,
   saveTaskBoxDesign,
   saveWizardDraft,
   updateTask,
@@ -713,6 +714,13 @@ async function ensureTaskCreated(): Promise<{ tId: number; pId: number }> {
   });
   taskId.value = detail.task.id;
   projectId.value = detail.project.id;
+  try {
+    const saved = await setTaskCaptureMode(detail.task.id, captureMode.value);
+    if (saved) detail.task.capture_mode = saved.capture_mode ?? captureMode.value;
+    else detail.task.capture_mode = captureMode.value;
+  } catch {
+    detail.task.capture_mode = captureMode.value;
+  }
   activeTask.value = detail.task;
   activeProject.value = detail.project;
   emit("db-updated");

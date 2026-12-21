@@ -21,6 +21,8 @@ const props = defineProps<{
   /** Three-point base selection mode: click model surface to pick points (mm). */
   pickMode?: boolean;
   pickPoints?: [number, number, number][];
+  /** Camera move requested by the picking flow. */
+  viewPreset?: "iso" | "top" | "bottom" | "front" | "side" | null;
 }>();
 
 const emit = defineEmits<{
@@ -42,7 +44,11 @@ let resizeObserver: ResizeObserver | null = null;
 let rafId: number | null = null;
 let pickTargets: THREE.Mesh[] = [];
 let pickDownPos: { x: number; y: number } | null = null;
+let pickDragging = false;
 let pickCleanup: Array<() => void> = [];
+let hoverMarker: THREE.Mesh | null = null;
+const SNAP_SCREEN_PX = 48;
+const PICK_DRAG_PX = 8;
 
 function decodeFloat32Base64(b64: string): Float32Array {
   const binary = window.atob(b64);
@@ -294,7 +300,7 @@ function rebuildSceneContent(reframeCamera = false): void {
   if (showGrid.value) {
     const gridSpan = Math.max(40, Math.ceil((Math.max(L, W) * 1.8) / 20) * 20);
     const gridDivs = Math.max(8, Math.min(30, Math.round(gridSpan / 20)));
-    const grid = new THREE.GridHelper(gridSpan, gridDivs, 0xcbd5e1, 0xe2e8f0);
+    const grid = new THREE.GridHelper(gridSpan, gridDivs, 0xd4cbc0, 0xe8e1d7);
     grid.position.set(0, -0.2, 0);
     contentGroup.add(grid);
   }
@@ -304,8 +310,8 @@ function rebuildSceneContent(reframeCamera = false): void {
   let solidMesh: THREE.Mesh | null = null;
   if (renderMode.value === "solid" || renderMode.value === "solid_wireframe") {
     const solidMat = new THREE.MeshStandardMaterial({
-      color: 0x3b82f6,
-      roughness: 0.45,
+      color: 0x5c7f91,
+      roughness: 0.4,
       metalness: 0.08,
       side: THREE.DoubleSide,
       polygonOffset: renderMode.value === "solid_wireframe",
@@ -319,10 +325,10 @@ function rebuildSceneContent(reframeCamera = false): void {
   if (renderMode.value === "wireframe" || renderMode.value === "solid_wireframe") {
     const wireGeo = renderMode.value === "wireframe" ? geo : geo.clone();
     const wireMat = new THREE.MeshBasicMaterial({
-      color: renderMode.value === "wireframe" ? 0x1d4ed8 : 0x0f172a,
+      color: renderMode.value === "wireframe" ? 0x324a55 : 0x1c1917,
       wireframe: true,
       transparent: renderMode.value === "solid_wireframe",
-      opacity: renderMode.value === "solid_wireframe" ? 0.28 : 0.92,
+      opacity: renderMode.value === "solid_wireframe" ? 0.24 : 0.9,
     });
     const wireMesh = new THREE.Mesh(wireGeo, wireMat);
     contentGroup.add(wireMesh);
@@ -330,40 +336,42 @@ function rebuildSceneContent(reframeCamera = false): void {
   }
   if (solidMesh) pickTargets.push(solidMesh);
 
-  // Bounding box wireframe + L/W/H mm labels (centered in XY, base at Z=0 matching preview mesh)
+  // Bounding box wireframe + L/W/H mm labels (placed cleanly outside edges)
   if (showBbox.value) {
     const boxGeo = new THREE.BoxGeometry(L, H, W);
     const edgeGeo = new THREE.EdgesGeometry(boxGeo);
     const edgeMat = new THREE.LineBasicMaterial({
-      color: 0x334155,
+      color: 0x5a6a72,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.62,
     });
     const wire = new THREE.LineSegments(edgeGeo, edgeMat);
     wire.position.set(0, H * 0.5, 0);
     contentGroup.add(wire);
     boxGeo.dispose();
 
-    const lblW = Math.max(36, maxDim * 0.34);
-    const pad = Math.max(10, maxDim * 0.09);
+    if (!props.pickMode) {
+      const lblW = Math.max(34, maxDim * 0.3);
+      const pad = Math.max(14, maxDim * 0.14);
 
-    const xLbl = createTextSprite(`长 X = ${bb.length_x_mm.toFixed(1)} mm`, lblW);
-    xLbl.position.set(0, 2, W * 0.5 + pad);
-    contentGroup.add(xLbl);
+      const xLbl = createTextSprite(`长 X ${bb.length_x_mm.toFixed(1)} mm`, lblW);
+      xLbl.position.set(0, 3, W * 0.5 + pad);
+      contentGroup.add(xLbl);
 
-    const yLbl = createTextSprite(`宽 Y = ${bb.width_y_mm.toFixed(1)} mm`, lblW);
-    yLbl.position.set(-L * 0.5 - pad * 1.2, 2, 0);
-    contentGroup.add(yLbl);
+      const yLbl = createTextSprite(`宽 Y ${bb.width_y_mm.toFixed(1)} mm`, lblW);
+      yLbl.position.set(L * 0.5 + pad * 1.15, 3, 0);
+      contentGroup.add(yLbl);
 
-    const zLbl = createTextSprite(`高 Z = ${bb.height_z_mm.toFixed(1)} mm`, lblW);
-    zLbl.position.set(-L * 0.5 - pad * 1.2, H * 0.5, -W * 0.5);
-    contentGroup.add(zLbl);
+      const zLbl = createTextSprite(`高 Z ${bb.height_z_mm.toFixed(1)} mm`, lblW);
+      zLbl.position.set(-L * 0.5 - pad * 1.2, H * 0.55, W * 0.5 + pad * 0.4);
+      contentGroup.add(zLbl);
+    }
   }
 
   // Three-point picked markers (PackStudio mm -> Three X, Z_up, Y swap)
   const pts = props.pickPoints ?? [];
   if (pts.length > 0) {
-    const markerRadius = Math.max(1.2, maxDim * 0.012);
+    const markerRadius = Math.max(3.2, maxDim * 0.028);
     const colors = [0xf97316, 0x0ea5e9, 0x22c55e];
     const markerVecs: THREE.Vector3[] = [];
     for (let i = 0; i < Math.min(pts.length, 3); i++) {
@@ -380,6 +388,9 @@ function rebuildSceneContent(reframeCamera = false): void {
       marker.position.copy(vec);
       marker.renderOrder = 30;
       contentGroup.add(marker);
+      const num = createTextSprite(String(i + 1), Math.max(18, markerRadius * 3.2));
+      num.position.set(vec.x, vec.y + markerRadius * 2.4, vec.z);
+      contentGroup.add(num);
     }
     if (markerVecs.length >= 2) {
       const lineGeo = new THREE.BufferGeometry().setFromPoints(markerVecs);
@@ -396,7 +407,7 @@ function rebuildSceneContent(reframeCamera = false): void {
   }
 
   if (reframeCamera) {
-    setCameraPreset("iso");
+    setCameraPreset(props.pickMode ? "bottom" : "iso");
   }
 }
 
@@ -423,8 +434,14 @@ function setCameraPreset(preset: "iso" | "top" | "bottom" | "front" | "side"): v
   } else if (preset === "front") {
     camera.position.set(0, H * 0.5, maxDim * 1.9);
   } else if (preset === "bottom") {
-    // Angled below the model for picking bottom base plane points.
-    camera.position.set(maxDim * 0.45, -maxDim * 1.85, maxDim * 0.45);
+    // Look up at the base, pulled back so the whole bottom stays inside the frame.
+    const aspect = Math.max(0.4, camera.aspect || 1);
+    const vFov = (camera.fov * Math.PI) / 180;
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+    const radius = Math.hypot(L, W, H) * 0.55;
+    const dist = (radius / Math.sin(Math.min(vFov, hFov) / 2)) * 1.35;
+    const dir = new THREE.Vector3(0.35, -1, 0.35).normalize();
+    camera.position.copy(target).addScaledVector(dir, dist);
   } else if (preset === "side") {
     camera.position.set(maxDim * 1.9, H * 0.5, 0);
   }
@@ -459,24 +476,93 @@ function detachPickHandlers(): void {
   pickDownPos = null;
 }
 
-function performPick(ev: PointerEvent): void {
-  if (!camera || !renderer || pickTargets.length === 0) return;
-  const rect = renderer.domElement.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-  const ndcX = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-  const ndcY = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+function packPoint(hit: THREE.Vector3): [number, number, number] {
+  return [Number(hit.x.toFixed(3)), Number(hit.z.toFixed(3)), Number(hit.y.toFixed(3))];
+}
+
+function nearestSurfacePoint(
+  ndcX: number,
+  ndcY: number
+): { point: THREE.Vector3; kind: "direct" | "snap" } | null {
+  if (!camera || !renderer || pickTargets.length === 0) return null;
   const raycaster = new THREE.Raycaster();
   raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
-  const hits = raycaster.intersectObjects(pickTargets, false);
-  if (hits.length === 0) return;
-  const hit = hits[0].point;
-  // Three.js (X, Z_up, Y) -> PackStudio (X, Y, Z_up) in preview coordinate frame (mm).
-  const point: [number, number, number] = [
-    Number(hit.x.toFixed(3)),
-    Number(hit.z.toFixed(3)),
-    Number(hit.y.toFixed(3)),
-  ];
-  emit("pick", point);
+  const direct = raycaster.intersectObjects(pickTargets, false);
+  if (direct.length > 0) return { point: direct[0].point.clone(), kind: "direct" };
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const pxToNdcX = 2 / rect.width;
+  const pxToNdcY = 2 / rect.height;
+  let bestDist = SNAP_SCREEN_PX;
+  let best: THREE.Vector3 | null = null;
+  const step = 8;
+  for (let dy = -SNAP_SCREEN_PX; dy <= SNAP_SCREEN_PX; dy += step) {
+    for (let dx = -SNAP_SCREEN_PX; dx <= SNAP_SCREEN_PX; dx += step) {
+      const dist = Math.hypot(dx, dy);
+      if (dist === 0 || dist > SNAP_SCREEN_PX || dist >= bestDist) continue;
+      raycaster.setFromCamera(
+        new THREE.Vector2(ndcX + dx * pxToNdcX, ndcY - dy * pxToNdcY),
+        camera
+      );
+      const hits = raycaster.intersectObjects(pickTargets, false);
+      if (hits.length > 0) {
+        bestDist = dist;
+        best = hits[0].point.clone();
+      }
+    }
+  }
+  return best ? { point: best, kind: "snap" } : null;
+}
+
+function pointerNdc(ev: PointerEvent): { ndcX: number; ndcY: number } | null {
+  if (!renderer) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return {
+    ndcX: ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+    ndcY: -((ev.clientY - rect.top) / rect.height) * 2 + 1,
+  };
+}
+
+function updateHoverMarker(point: THREE.Vector3 | null): void {
+  if (!scene) return;
+  if (!hoverMarker) {
+    hoverMarker = new THREE.Mesh(
+      new THREE.SphereGeometry(1, 16, 12),
+      new THREE.MeshBasicMaterial({
+        color: 0xe4572e,
+        transparent: true,
+        opacity: 0.85,
+        depthTest: false,
+      })
+    );
+    hoverMarker.renderOrder = 45;
+    hoverMarker.visible = false;
+    scene.add(hoverMarker);
+  }
+  if (!point || !props.pickMode) {
+    hoverMarker.visible = false;
+    if (renderer) renderer.domElement.dataset.pickHover = "0";
+    return;
+  }
+  const bb = props.bboxMm;
+  const maxDim = Math.max(10, bb?.length_x_mm ?? 120, bb?.width_y_mm ?? 120, bb?.height_z_mm ?? 180);
+  const radius = Math.max(2.4, maxDim * 0.02);
+  hoverMarker.scale.setScalar(radius);
+  hoverMarker.position.copy(point);
+  hoverMarker.visible = true;
+  if (renderer) renderer.domElement.dataset.pickHover = "1";
+}
+
+function performPick(ev: PointerEvent): void {
+  if (!camera || !renderer || pickTargets.length === 0) return;
+  const ndc = pointerNdc(ev);
+  if (!ndc) return;
+  const found = nearestSurfacePoint(ndc.ndcX, ndc.ndcY);
+  renderer.domElement.dataset.lastPick = found ? found.kind : "miss";
+  if (!found) return;
+  emit("pick", packPoint(found.point));
 }
 
 function attachPickHandlers(dom: HTMLCanvasElement): void {
@@ -484,19 +570,41 @@ function attachPickHandlers(dom: HTMLCanvasElement): void {
   const onPointerDown = (ev: PointerEvent) => {
     if (!props.pickMode || ev.button !== 0) return;
     pickDownPos = { x: ev.clientX, y: ev.clientY };
+    pickDragging = false;
+  };
+  const onPointerMove = (ev: PointerEvent) => {
+    if (!props.pickMode) {
+      updateHoverMarker(null);
+      return;
+    }
+    if (pickDownPos) {
+      const moved = Math.hypot(ev.clientX - pickDownPos.x, ev.clientY - pickDownPos.y);
+      if (moved > PICK_DRAG_PX) pickDragging = true;
+    }
+    if (pickDragging) {
+      updateHoverMarker(null);
+      return;
+    }
+    const ndc = pointerNdc(ev);
+    if (!ndc) return;
+    const found = nearestSurfacePoint(ndc.ndcX, ndc.ndcY);
+    updateHoverMarker(found ? found.point : null);
   };
   const onPointerUp = (ev: PointerEvent) => {
     if (!props.pickMode || ev.button !== 0 || !pickDownPos) return;
     const moved = Math.hypot(ev.clientX - pickDownPos.x, ev.clientY - pickDownPos.y);
+    const dragged = pickDragging || moved > PICK_DRAG_PX;
     pickDownPos = null;
-    if (moved <= 6) {
-      performPick(ev);
-    }
+    pickDragging = false;
+    if (!dragged) performPick(ev);
   };
   dom.addEventListener("pointerdown", onPointerDown);
+  dom.addEventListener("pointermove", onPointerMove);
   dom.addEventListener("pointerup", onPointerUp);
+  dom.addEventListener("pointerleave", () => updateHoverMarker(null));
   pickCleanup.push(() => {
     dom.removeEventListener("pointerdown", onPointerDown);
+    dom.removeEventListener("pointermove", onPointerMove);
     dom.removeEventListener("pointerup", onPointerUp);
   });
 }
@@ -517,7 +625,7 @@ function initThreeScene(): void {
     const height = Math.max(260, host.clientHeight || 300);
 
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(0xf8fafc);
+    scene.background = new THREE.Color(0xf5f0e8);
 
     camera = new THREE.PerspectiveCamera(42, width / height, 0.5, 20000);
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
@@ -536,13 +644,13 @@ function initThreeScene(): void {
       webglError.value = "3D 画面暂时中断，请重新加载预览。";
     });
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.72);
+    const ambient = new THREE.AmbientLight(0xfffdf9, 0.88);
     scene.add(ambient);
-    const dir1 = new THREE.DirectionalLight(0xffffff, 0.8);
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.92);
     dir1.position.set(450, 680, 480);
     scene.add(dir1);
-    const dir2 = new THREE.DirectionalLight(0xdbeafe, 0.45);
-    dir2.position.set(-420, 300, -360);
+    const dir2 = new THREE.DirectionalLight(0xfef3e2, 0.55);
+    dir2.position.set(-420, -300, -360);
     scene.add(dir2);
 
     controls = new OrbitControls(camera, renderer.domElement);
@@ -577,6 +685,12 @@ function cleanupThreeScene(): void {
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
+  }
+  if (hoverMarker) {
+    scene?.remove(hoverMarker);
+    hoverMarker.geometry.dispose();
+    disposeMaterial(hoverMarker.material as THREE.Material);
+    hoverMarker = null;
   }
   if (controls) {
     controls.dispose();
@@ -614,6 +728,22 @@ watch(
     // Camera orbit only reframes when a different preview mesh is loaded,
     // not while live draft pose rotation updates the bounding box.
     rebuildSceneContent(meshChanged);
+  }
+);
+
+watch(
+  () => props.pickMode,
+  (on) => {
+    if (renderer) renderer.domElement.style.cursor = on ? "crosshair" : "";
+    if (on) setCameraPreset(props.viewPreset === "bottom" || !props.viewPreset ? "bottom" : props.viewPreset);
+    if (!on) updateHoverMarker(null);
+  }
+);
+
+watch(
+  () => props.viewPreset,
+  (preset) => {
+    if (preset) setCameraPreset(preset);
   }
 );
 
@@ -697,18 +827,23 @@ onBeforeUnmount(() => {
         class="viewer-canvas-host"
         :class="{ hidden: Boolean(webglError), 'pick-mode': Boolean(pickMode) }"
       ></div>
+      <div
+        v-if="pickMode && !webglError"
+        class="viewer-pick-banner"
+        data-testid="scan-pick-hint"
+      >
+        <span class="pick-banner-dot"></span>
+        <strong>点选底面第 {{ Math.min(3, (pickPoints?.length ?? 0) + 1) }}/3 个点</strong>
+        <span class="pick-banner-sub">拖动旋转视角，不会误触发选点</span>
+      </div>
       <div v-if="bboxMm && !webglError" class="viewer-hud">
         <span v-if="modelLabel" class="hud-name">{{ modelLabel }}</span>
         <span class="hud-dims">
           {{ bboxMm.length_x_mm.toFixed(1) }} × {{ bboxMm.width_y_mm.toFixed(1) }} ×
           {{ bboxMm.height_z_mm.toFixed(1) }} mm
         </span>
-        <span class="hud-tip">
-          {{
-            pickMode
-              ? `三点定底面：点击模型表面选点（已选 ${pickPoints?.length ?? 0}/3）· 拖拽旋转视角/滚轮缩放`
-              : "查看视角：左键旋转 · 滚轮缩放 · 右键平移（不改模型姿态）"
-          }}
+        <span v-if="!pickMode" class="hud-tip" data-testid="scan-pick-hint">
+          左键拖动旋转视角，滚轮缩放。
         </span>
       </div>
     </div>
@@ -717,8 +852,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .viewer-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   overflow: hidden;
   background: var(--bg-surface);
 }
@@ -728,34 +866,45 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border);
 }
 
 .toolbar-group {
   display: inline-flex;
+  align-items: center;
   gap: 2px;
-  background: var(--bg-surface);
+  height: 32px;
+  background: var(--bg-app);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   padding: 2px;
+  box-sizing: border-box;
 }
 
 .tb-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   font-weight: 500;
-  padding: 3px 8px;
-  border-radius: 5px;
+  line-height: 1;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
 .tb-group-label {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
   padding: 0 4px 0 6px;
   align-self: center;
@@ -767,8 +916,10 @@ onBeforeUnmount(() => {
 }
 
 .tb-btn.active {
-  background: var(--accent);
-  color: var(--text-on-accent);
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
 }
 
 .toolbar-toggles {
@@ -789,8 +940,41 @@ onBeforeUnmount(() => {
 .viewer-stage {
   position: relative;
   width: 100%;
-  height: 300px;
-  background: var(--bg-app);
+  flex: 1 1 auto;
+  min-height: 280px;
+  background: #f5f0e8;
+}
+
+.viewer-pick-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: var(--radius-pill);
+  background: rgba(28, 25, 23, 0.9);
+  color: #fffdf9;
+  font-size: var(--text-sm);
+  box-shadow: var(--shadow-md);
+  pointer-events: none;
+  z-index: 4;
+  white-space: nowrap;
+}
+
+.pick-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+  box-shadow: 0 0 0 3px rgba(228, 87, 46, 0.35);
+}
+
+.pick-banner-sub {
+  color: var(--canvas-text-muted);
+  font-size: var(--text-xs);
 }
 
 .viewer-canvas-host {
@@ -800,6 +984,11 @@ onBeforeUnmount(() => {
 
 .viewer-canvas-host.hidden {
   display: none;
+}
+
+.viewer-canvas-host.pick-mode,
+.viewer-canvas-host.pick-mode canvas {
+  cursor: crosshair;
 }
 
 .viewer-canvas-host.pick-mode {
