@@ -47,10 +47,10 @@ PackStudio 当前侧车运行环境锁定为 **Python 3.13.17 + `numpy==2.5.5` +
 
 ### 3.1 测试集与缺陷构造（全量单位：mm）
 
-原型脚本位于 [docs/spike/](file:///Users/headplan/orca/workspaces/red-phoenix-packstudio/pack-27-mesh-repair-spike/docs/spike/)：
-- [generate_defective_meshes.py](file:///Users/headplan/orca/workspaces/red-phoenix-packstudio/pack-27-mesh-repair-spike/docs/spike/generate_defective_meshes.py)：确定性生成 3 组干净水密真值模型及对应的破损 STL。
-- [mesh_metrics.py](file:///Users/headplan/orca/workspaces/red-phoenix-packstudio/pack-27-mesh-repair-spike/docs/spike/mesh_metrics.py)：独立纯 NumPy 中立评估器（所有候选输出均用同一套标准度量，避免库“自己给自己打分”）。
-- [benchmark_candidates.py](file:///Users/headplan/orca/workspaces/red-phoenix-packstudio/pack-27-mesh-repair-spike/docs/spike/benchmark_candidates.py)：支持在各候选独立虚拟环境中隔离运行并输出 JSON 指标。
+原型脚本位于 [docs/spike/](spike/)：
+- [generate_defective_meshes.py](spike/generate_defective_meshes.py)：确定性生成 3 组干净水密真值模型及对应的破损 STL。
+- [mesh_metrics.py](spike/mesh_metrics.py)：独立纯 NumPy 中立评估器（所有候选输出均用同一套标准度量，避免库“自己给自己打分”）。
+- [benchmark_candidates.py](spike/benchmark_candidates.py)：支持在各候选独立虚拟环境中隔离运行并输出 JSON 指标。
 
 3 组合成测试模型均对齐 PackStudio 业务场景与尺寸基准：
 
