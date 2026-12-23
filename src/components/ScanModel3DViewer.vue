@@ -892,6 +892,14 @@ onBeforeUnmount(() => {
         <strong>点选底面第 {{ Math.min(3, (pickPoints?.length ?? 0) + 1) }}/3 个点</strong>
         <span class="pick-banner-sub">拖动旋转视角，不会误触发选点</span>
       </div>
+      <div
+        v-if="previewMesh?.decimation_warning && !webglError"
+        class="viewer-decimation-banner"
+        role="status"
+        data-testid="scan-decimation-warning"
+      >
+        {{ previewMesh.decimation_warning }}
+      </div>
       <div v-if="bboxMm && !webglError" class="viewer-hud">
         <span v-if="modelLabel" class="hud-name">{{ modelLabel }}</span>
         <span class="hud-dims">
@@ -1092,6 +1100,22 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
+}
+
+.viewer-decimation-banner {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  z-index: 4;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  pointer-events: none;
 }
 
 .viewer-hud {

@@ -1986,6 +1986,8 @@ function buildScanOverallMesh(
     indices_u32_b64: string;
     preview_triangle_count: number;
     is_decimated: boolean;
+    decimation_method?: "none" | "voxel_clustering" | "stride_fallback";
+    decimation_warning?: string | null;
   } | null,
   activeModel: {
     face_count: number;
@@ -2000,6 +2002,7 @@ function buildScanOverallMesh(
     originalTriangleCount: activeModel?.face_count ?? previewMesh.preview_triangle_count,
     previewTriangleCount: previewMesh.preview_triangle_count,
     isDecimated: previewMesh.is_decimated,
+    decimationWarning: previewMesh.decimation_warning ?? null,
     metaNote: activeModel ? `${activeModel.file_format.toUpperCase()} 扫描网格` : undefined,
   };
 }

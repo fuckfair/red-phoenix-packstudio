@@ -25,6 +25,7 @@ export interface OverallPreviewMeshData {
   originalTriangleCount: number;
   previewTriangleCount: number;
   isDecimated: boolean;
+  decimationWarning?: string | null;
   metaNote?: string;
 }
 
@@ -169,6 +170,14 @@ const effectiveNoticeText = computed<string>(() => {
 const isDecimatedAny = computed<boolean>(
   () => Boolean(props.mesh?.isDecimated) || clientDecimated.value
 );
+
+const effectiveDecimationWarning = computed<string | null>(() => {
+  if (props.mesh?.decimationWarning) return props.mesh.decimationWarning;
+  if (clientDecimated.value) {
+    return "当前模型面数较高，前端已自动启用均匀抽稀以保障流畅交互（画面可能略稀疏，原始模型与分层精度不受影响）。";
+  }
+  return null;
+});
 
 const meshStatsText = computed<string>(() => {
   const m = props.mesh;
@@ -768,35 +777,52 @@ function updateActiveCalloutSprite(): void {
   calloutSpriteGroup.add(sprite);
 }
 
+let explodeGuideHalfX = 0;
+let explodeGuideHalfY = 0;
+
 function updateExplodeGuides(): void {
   if (!explodeGuidesGroup) return;
-  clearGroup(explodeGuidesGroup);
-  if (explodeGapMm.value <= 0 || layerEntries.length <= 1 || !showLinerSlabs.value) return;
+  const visible = explodeGapMm.value > 0 && layerEntries.length > 1 && showLinerSlabs.value;
+  if (!visible) {
+    explodeGuidesGroup.visible = false;
+    return;
+  }
 
   const last = layerEntries[layerEntries.length - 1];
-  const topY = last.layer.zEndMm + last.orderIndex * explodeGapMm.value;
-  const corners: [number, number][] = [
-    [-outerHalfX, -outerHalfY],
-    [outerHalfX, -outerHalfY],
-    [outerHalfX, outerHalfY],
-    [-outerHalfX, outerHalfY],
-  ];
-  for (const [cx, cz] of corners) {
-    const geo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(cx, 0, cz),
-      new THREE.Vector3(cx, topY, cz),
-    ]);
-    const mat = new THREE.LineDashedMaterial({
-      color: 0x94a3b8,
-      dashSize: 5,
-      gapSize: 4,
-      transparent: true,
-      opacity: 0.55,
-    });
-    const line = new THREE.Line(geo, mat);
-    line.computeLineDistances();
-    explodeGuidesGroup.add(line);
+  const topY = Math.max(1, last.layer.zEndMm + last.orderIndex * explodeGapMm.value);
+
+  // Build 4 unit-height corner guide lines once per outer envelope; slider drags only scale.y (zero alloc)
+  if (
+    explodeGuidesGroup.children.length === 0 ||
+    explodeGuideHalfX !== outerHalfX ||
+    explodeGuideHalfY !== outerHalfY
+  ) {
+    clearGroup(explodeGuidesGroup);
+    explodeGuideHalfX = outerHalfX;
+    explodeGuideHalfY = outerHalfY;
+    const corners: [number, number][] = [
+      [-outerHalfX, -outerHalfY],
+      [outerHalfX, -outerHalfY],
+      [outerHalfX, outerHalfY],
+      [-outerHalfX, outerHalfY],
+    ];
+    for (const [cx, cz] of corners) {
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(cx, 0, cz),
+        new THREE.Vector3(cx, 1, cz),
+      ]);
+      const mat = new THREE.LineBasicMaterial({
+        color: 0x94a3b8,
+        transparent: true,
+        opacity: 0.45,
+      });
+      const line = new THREE.Line(geo, mat);
+      explodeGuidesGroup.add(line);
+    }
   }
+
+  explodeGuidesGroup.scale.set(1, topY, 1);
+  explodeGuidesGroup.visible = true;
 }
 
 /** O(N_layers) zero-allocation interactive update for explode slider, isolation, hover & toggles. */
@@ -841,7 +867,7 @@ function updateExplodeAndStyles(): void {
 
   updateExplodeGuides();
   updateActiveCalloutSprite();
-  scheduleRender(1);
+  scheduleRender(0);
 }
 
 function scheduleRender(dampingFrames = 0): void {
@@ -911,7 +937,7 @@ function setCameraPreset(preset: "iso" | "top" | "front" | "side"): void {
 
   controls.target.copy(target);
   controls.update();
-  scheduleRender(1);
+  scheduleRender(0);
 }
 
 function updateRendererSize(): void {
@@ -1231,6 +1257,16 @@ defineExpose({
       :data-testid="noticeTestId || (mode === 'photo' ? 'vh-disclaimer-banner' : 'scan-overall-notice')"
     >
       <span>{{ effectiveNoticeText }}</span>
+    </div>
+
+    <!-- Explicit Fallback Decimation Warning (never silent if stride fallback triggers) -->
+    <div
+      v-if="hasData && effectiveDecimationWarning"
+      class="overall-notice-bar is-photo"
+      role="status"
+      data-testid="overall-decimation-warning"
+    >
+      <span>{{ effectiveDecimationWarning }}</span>
     </div>
 
     <!-- Optional Mode-Specific Pre-Controls (Photo readiness, generation, converged deviation summary) -->

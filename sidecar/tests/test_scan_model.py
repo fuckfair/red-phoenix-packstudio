@@ -287,6 +287,8 @@ class ScanModelTests(unittest.TestCase):
 
         preview = _build_preview_mesh(verts, faces, max_preview_triangles=40_000)
         self.assertTrue(preview["is_decimated"])
+        self.assertEqual(preview["decimation_method"], "voxel_clustering")
+        self.assertIsNone(preview["decimation_warning"])
         self.assertGreater(preview["preview_triangle_count"], 5_000)
         self.assertLessEqual(preview["preview_triangle_count"], 40_000)
 
@@ -297,6 +299,32 @@ class ScanModelTests(unittest.TestCase):
         self.assertAlmostEqual(float(span[0]), 120.0, delta=3.0)
         self.assertAlmostEqual(float(span[1]), 120.0, delta=3.0)
         self.assertAlmostEqual(float(span[2]), 240.0, delta=3.0)
+
+    def test_voxel_lod_fallback_reports_explicit_warning_and_never_silent(self) -> None:
+        """When extreme geometry distribution triggers stride fallback, warning must be surfaced explicitly."""
+        from packstudio_sidecar.scan_model import (
+            STRIDE_FALLBACK_DECIMATION_WARNING,
+            _build_preview_mesh,
+        )
+
+        # Dense tiny cluster inside [0, 0.05] mm + one distant outlier vertex at 1000 mm:
+        # voxel cell_size (~100 mm) collapses the entire micro-patch into a single voxel,
+        # forcing valid_faces == 0 and exercising the deterministic stride_fallback branch.
+        rng = np.random.default_rng(29)
+        n_tris = 1_200
+        patch_verts = rng.uniform(0.0, 0.05, size=(n_tris * 3, 3)).astype(np.float32)
+        outlier = np.array([[1000.0, 1000.0, 1000.0]], dtype=np.float32)
+        verts = np.vstack([patch_verts, outlier])
+        faces = np.arange(n_tris * 3, dtype=np.uint32).reshape(n_tris, 3)
+
+        preview = _build_preview_mesh(verts, faces, max_preview_triangles=200)
+        self.assertTrue(preview["is_decimated"])
+        self.assertEqual(preview["decimation_method"], "stride_fallback")
+        self.assertEqual(preview["decimation_warning"], STRIDE_FALLBACK_DECIMATION_WARNING)
+        self.assertIn("均匀抽稀", preview["decimation_warning"])
+        self.assertIn("原始模型", preview["decimation_warning"])
+        self.assertGreater(preview["preview_triangle_count"], 0)
+        self.assertLessEqual(preview["preview_triangle_count"], 200)
 
 
 if __name__ == "__main__":
