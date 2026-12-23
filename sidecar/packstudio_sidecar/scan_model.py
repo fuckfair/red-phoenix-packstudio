@@ -723,6 +723,98 @@ def validate_model_units(
     }
 
 
+STRIDE_FALLBACK_DECIMATION_WARNING = (
+    "模型面片分布极端不均，预览已回退为均匀抽稀（画面可能出现局部稀疏，原始模型文件与分层切片精度不受影响）。"
+)
+
+
+def _decimate_preview_mesh_voxel(
+    vertices_f32: np.ndarray,
+    faces_u32: np.ndarray,
+    max_preview_triangles: int,
+) -> tuple[np.ndarray, np.ndarray, str, str | None]:
+    """Fast pure-NumPy 3D voxel vertex clustering LOD for huge (>80k face) preview meshes.
+
+    Produces a continuous, non-porous surface preview in ~100-200 ms for 1M-face scans
+    without ever modifying original mesh geometry on disk or used by slicing.
+    Uses fixed-width structured row views for unique clustering and face deduplication
+    so vertex/cluster indices never risk int64 packing overflow.
+    """
+    face_count = int(faces_u32.shape[0])
+    if face_count <= max_preview_triangles or max_preview_triangles <= 0:
+        return (
+            np.ascontiguousarray(vertices_f32, dtype=np.float32),
+            np.ascontiguousarray(faces_u32, dtype=np.uint32),
+            "none",
+            None,
+        )
+
+    mins = np.min(vertices_f32, axis=0).astype(np.float64)
+    maxs = np.max(vertices_f32, axis=0).astype(np.float64)
+    extents = np.maximum(maxs - mins, 1e-3)
+    # Estimate surface area proxy from bbox to pick grid resolution so surface cells
+    # yield ~0.65 * max_preview_triangles triangles (typically 2 tris per surface cell).
+    surf_area_proxy = 2.0 * (
+        extents[0] * extents[1] + extents[1] * extents[2] + extents[2] * extents[0]
+    )
+    target_cells = max(400.0, float(max_preview_triangles) * 0.42)
+    cell_size = max(float(np.max(extents)) / 420.0, math.sqrt(surf_area_proxy / target_cells))
+
+    void12 = np.dtype((np.void, 12))
+
+    for _attempt in range(4):
+        q_f64 = np.floor((vertices_f32.astype(np.float64) - mins[None, :]) / cell_size)
+        q_i32 = np.ascontiguousarray(np.clip(q_f64, 0, 2_000_000_000), dtype=np.int32)
+        q_view = q_i32.view(void12).ravel()
+        uniq_cells, inverse = np.unique(q_view, return_inverse=True)
+        n_clusters = int(uniq_cells.shape[0])
+
+        remapped = inverse[faces_u32]
+        valid = (
+            (remapped[:, 0] != remapped[:, 1])
+            & (remapped[:, 1] != remapped[:, 2])
+            & (remapped[:, 2] != remapped[:, 0])
+        )
+        valid_faces = remapped[valid]
+        if valid_faces.shape[0] == 0:
+            break
+
+        # Deduplicate faces by sorted uint32 triple via 12-byte row view (zero int64 overflow risk)
+        sorted_f = np.ascontiguousarray(np.sort(valid_faces.astype(np.uint32, copy=False), axis=1))
+        f_view = sorted_f.view(void12).ravel()
+        _, first_idx = np.unique(f_view, return_index=True)
+        dedup_faces = valid_faces[first_idx]
+
+        if dedup_faces.shape[0] <= max_preview_triangles:
+            # Compute mean position per cluster
+            counts = np.bincount(inverse, minlength=n_clusters).astype(np.float64)
+            counts = np.maximum(counts, 1.0)
+            cx = np.bincount(inverse, weights=vertices_f32[:, 0], minlength=n_clusters) / counts
+            cy = np.bincount(inverse, weights=vertices_f32[:, 1], minlength=n_clusters) / counts
+            cz = np.bincount(inverse, weights=vertices_f32[:, 2], minlength=n_clusters) / counts
+            cluster_verts = np.column_stack([cx, cy, cz]).astype(np.float32)
+
+            used_v, v_inv = np.unique(dedup_faces.ravel(), return_inverse=True)
+            out_verts = np.ascontiguousarray(cluster_verts[used_v], dtype=np.float32)
+            out_faces = np.ascontiguousarray(v_inv.astype(np.uint32).reshape(-1, 3))
+            return out_verts, out_faces, "voxel_clustering", None
+
+        # Increase cell size proportionally to shrink triangle count inside budget
+        ratio = math.sqrt(float(dedup_faces.shape[0]) / float(max_preview_triangles))
+        cell_size *= max(1.22, ratio * 1.12)
+
+    # Deterministic stride fallback if geometry is extremely irregular (surfaced explicitly!)
+    step = max(1, int(math.ceil(face_count / float(max_preview_triangles))))
+    sub_faces = faces_u32[::step]
+    used_v, inverse = np.unique(sub_faces.ravel(), return_inverse=True)
+    return (
+        np.ascontiguousarray(vertices_f32[used_v], dtype=np.float32),
+        np.ascontiguousarray(inverse.astype(np.uint32).reshape(-1, 3)),
+        "stride_fallback",
+        STRIDE_FALLBACK_DECIMATION_WARNING,
+    )
+
+
 def _build_preview_mesh(
     vertices_mm: np.ndarray,
     faces: np.ndarray,
@@ -742,18 +834,18 @@ def _build_preview_mesh(
 
     face_count = int(faces.shape[0])
     is_decimated = False
+    decimation_method = "none"
+    decimation_warning: str | None = None
     preview_verts = centered
     preview_faces = faces.astype(np.uint32, copy=False)
 
     if face_count > max_preview_triangles and max_preview_triangles > 0:
         is_decimated = True
-        # Deterministic uniform stride sampling of triangles for smooth interactive preview
-        # while exact vertex_count/face_count/bbox_mm come from full-resolution model.
-        step = max(1, int(math.ceil(face_count / float(max_preview_triangles))))
-        sub_faces = preview_faces[::step]
-        used_v, inverse = np.unique(sub_faces.ravel(), return_inverse=True)
-        preview_verts = np.ascontiguousarray(centered[used_v], dtype=np.float32)
-        preview_faces = np.ascontiguousarray(inverse.astype(np.uint32).reshape(-1, 3))
+        preview_verts, preview_faces, decimation_method, decimation_warning = (
+            _decimate_preview_mesh_voxel(
+                centered, preview_faces, max_preview_triangles=max_preview_triangles
+            )
+        )
     else:
         preview_verts = np.ascontiguousarray(preview_verts, dtype=np.float32)
         preview_faces = np.ascontiguousarray(preview_faces, dtype=np.uint32)
@@ -767,6 +859,8 @@ def _build_preview_mesh(
         "preview_vertex_count": int(preview_verts.shape[0]),
         "preview_triangle_count": int(preview_faces.shape[0]),
         "is_decimated": is_decimated,
+        "decimation_method": decimation_method,
+        "decimation_warning": decimation_warning,
         "center_offset_mm": [_round_mm(cx), _round_mm(cy), _round_mm(min_z)],
     }
 

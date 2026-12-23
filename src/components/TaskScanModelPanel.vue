@@ -2944,7 +2944,14 @@ onMounted(() => {
           </div>
         </div>
 
-        <slot name="layers-result" />
+        <slot
+          name="layers-result"
+          :preview-mesh="displayedPreviewMesh"
+          :bbox-mm="displayedBboxMm"
+          :active-model="activeModel"
+          :loading-preview="loadingPreview"
+          :has-saved-pose="hasSavedPose"
+        />
       </section>
     </div>
   </div>

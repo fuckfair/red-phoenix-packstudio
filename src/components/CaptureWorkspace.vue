@@ -5,6 +5,10 @@ import CaptureExportCard from "./CaptureExportCard.vue";
 import CaptureLayerPlanCard from "./CaptureLayerPlanCard.vue";
 import CaptureNestingCard from "./CaptureNestingCard.vue";
 import RulesCheckDialog from "./RulesCheckDialog.vue";
+import Overall3DPreview, {
+  type OverallPreviewLayer,
+  type OverallPreviewMeshData,
+} from "./Overall3DPreview.vue";
 import ScanLayerPreview from "./ScanLayerPreview.vue";
 import SideViewEditor from "./SideViewEditor.vue";
 import TaskScanModelPanel from "./TaskScanModelPanel.vue";
@@ -1954,6 +1958,55 @@ async function handleCaptureScanModelUpdated(): Promise<void> {
   }
 }
 
+const scanOverallIsolateLayerIndex = ref<number | null>(null);
+
+const scanOverallLayers = computed<OverallPreviewLayer[]>(() => {
+  const plan = layerPlan.value;
+  if (!plan || !plan.layers.length) return [];
+  return plan.layers.map((ly) => ({
+    layerIndex: ly.layer_index,
+    layerCode: ly.layer_code,
+    zStartMm: ly.z_start_mm,
+    zEndMm: ly.z_end_mm,
+    thicknessMm: ly.thickness_mm,
+    offsetMm: ly.offset_mm,
+    contourCenteredMm: ly.polyline_mm ?? [],
+    sectionCenteredMm: ly.section_polyline_mm ?? [],
+    contourWidthMm: ly.bbox_mm.width_mm,
+    contourDepthMm: ly.bbox_mm.height_mm,
+    sectionWidthMm: ly.section_bbox_mm?.width_mm,
+    sectionDepthMm: ly.section_bbox_mm?.height_mm,
+    warningMessage: ly.warning ?? null,
+  }));
+});
+
+function buildScanOverallMesh(
+  previewMesh: {
+    vertices_f32_b64: string;
+    indices_u32_b64: string;
+    preview_triangle_count: number;
+    is_decimated: boolean;
+    decimation_method?: "none" | "voxel_clustering" | "stride_fallback";
+    decimation_warning?: string | null;
+  } | null,
+  activeModel: {
+    face_count: number;
+    source_filename: string;
+    file_format: string;
+  } | null
+): OverallPreviewMeshData | null {
+  if (!previewMesh) return null;
+  return {
+    verticesF32B64: previewMesh.vertices_f32_b64,
+    indicesU32B64: previewMesh.indices_u32_b64,
+    originalTriangleCount: activeModel?.face_count ?? previewMesh.preview_triangle_count,
+    previewTriangleCount: previewMesh.preview_triangle_count,
+    isDecimated: previewMesh.is_decimated,
+    decimationWarning: previewMesh.decimation_warning ?? null,
+    metaNote: activeModel ? `${activeModel.file_format.toUpperCase()} 扫描网格` : undefined,
+  };
+}
+
 function handleScanLayersInvalidated(): void {
   if (captureMode.value !== "scan") return;
   layerPlan.value = null;
@@ -1963,6 +2016,7 @@ function handleScanLayersInvalidated(): void {
   lastJobSheetResult.value = null;
   lastOutsourceZipResult.value = null;
   selectedLayerIndex.value = null;
+  scanOverallIsolateLayerIndex.value = null;
   if (boundTask.value) {
     boundTask.value = { ...boundTask.value, has_layer_plan: false, has_nesting: false };
   }
@@ -4781,58 +4835,98 @@ onBeforeUnmount(() => {
           @open-batch-nesting="(ids) => emit('open-batch-nesting', ids)"
           @open-task="(id, subTab) => emit('back-to-task', id, subTab)"
         >
-          <template #layers-result>
-            <div
-              v-if="captureMode === 'scan' && layerPlan && layerPlan.layers.length > 0"
-              class="scan-layers-outcome"
-              data-testid="scan-layers-outcome"
-            >
-              <div class="scan-next-steps-card" data-testid="scan-next-steps-card">
-                <div class="next-steps-info">
-                  <span class="next-steps-check" aria-hidden="true">✓</span>
-                  <div>
-                    <strong>
-                      已生成 {{ layerPlan.layer_count }} 层随型内衬（总高 {{ layerPlan.total_liner_height_mm.toFixed(0) }} mm）
-                    </strong>
-                    <p>可核对下方每层截面轮廓，或直接前往整板排版与导出作业单。</p>
+          <template #layers-result="slotProps">
+            <div class="scan-layers-stack">
+              <div
+                v-if="captureMode === 'scan' && layerPlan && layerPlan.layers.length > 0"
+                class="scan-layers-outcome"
+                data-testid="scan-layers-outcome"
+              >
+                <div class="scan-next-steps-card" data-testid="scan-next-steps-card">
+                  <div class="next-steps-info">
+                    <span class="next-steps-check" aria-hidden="true">✓</span>
+                    <div>
+                      <strong>
+                        已生成 {{ layerPlan.layer_count }} 层随型内衬（总高 {{ layerPlan.total_liner_height_mm.toFixed(0) }} mm）
+                      </strong>
+                      <p>可核对下方总体预览与每层截面轮廓，或直接前往整板排版与导出作业单。</p>
+                    </div>
                   </div>
-                </div>
-                <div class="next-steps-actions">
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    data-testid="scan-goto-nesting-btn"
-                    @click="emit('open-batch-nesting', [boundTask.id])"
-                  >
-                    前往整板排版 →
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    data-testid="scan-goto-jobsheet-btn"
-                    @click="emit('back-to-task', boundTask.id, 'box')"
-                  >
-                    去任务页导出作业单
-                  </button>
-                  <ActionButton
-                    type="button"
-                    class="btn btn-subtle"
-                    data-testid="scan-quick-export-dxf-btn"
-                    :loading="exportingDxf"
-                    loading-text="导出中…"
-                    :disabled="!canExportLayeredDxf"
-                    @click="handleExportLayeredDxf"
-                  >
-                    导出分层 DXF
-                  </ActionButton>
+                  <div class="next-steps-actions">
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      data-testid="scan-goto-nesting-btn"
+                      @click="emit('open-batch-nesting', [boundTask.id])"
+                    >
+                      前往整板排版 →
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      data-testid="scan-goto-jobsheet-btn"
+                      @click="emit('back-to-task', boundTask.id, 'box')"
+                    >
+                      去任务页导出作业单
+                    </button>
+                    <ActionButton
+                      type="button"
+                      class="btn btn-subtle"
+                      data-testid="scan-quick-export-dxf-btn"
+                      :loading="exportingDxf"
+                      loading-text="导出中…"
+                      :disabled="!canExportLayeredDxf"
+                      @click="handleExportLayeredDxf"
+                    >
+                      导出分层 DXF
+                    </ActionButton>
+                  </div>
                 </div>
               </div>
 
-              <div class="capture-panel scan-preview-panel">
+              <!-- Unified Overall 3D Preview Card (shared with Photo mode; guided empty state before layers) -->
+              <Overall3DPreview
+                mode="scan"
+                title="总体预览"
+                card-test-id="scan-overall-preview-card"
+                canvas-test-id="scan-overall-3d-canvas"
+                isolate-test-id-prefix="scan-overall"
+                notice-test-id="scan-overall-notice"
+                :notice-text="
+                  slotProps.hasSavedPose
+                    ? '真实扫描模型按已摆正姿态居中叠加各层 EPE 内衬；合拢时可检查包覆与间隙，拖动拉开滑杆可看清每层形状。'
+                    : '真实扫描模型（尚未摆正，按当前导入方向）居中叠加各层 EPE 内衬；合拢时可检查包覆与间隙，拉开滑杆可逐层查看。'
+                "
+                :mesh="buildScanOverallMesh(slotProps.previewMesh, slotProps.activeModel)"
+                :bbox-mm="layerPlan?.model_bbox_mm ?? slotProps.bboxMm"
+                :layers="scanOverallLayers"
+                :has-data="Boolean(layerPlan && layerPlan.layers.length > 0 && slotProps.previewMesh)"
+                :loading="Boolean(layerPlan && layerPlan.layers.length > 0 && slotProps.loadingPreview)"
+                loading-text="正在加载摆正后的真实扫描模型预览…"
+                empty-title="生成分层后即可查看三维总体预览"
+                :empty-description="
+                  slotProps.activeModel
+                    ? '点击上方「生成分层」后，将在此叠加展示摆正后的真实扫描模型与各层 EPE 内衬，支持旋转缩放、按层隔离与爆炸拉开查看。'
+                    : '请先完成第 1 步导入扫描模型并生成分层，随后可在此查看模型与各层 EPE 内衬的三维装配关系。'
+                "
+                v-model:isolate-layer-index="scanOverallIsolateLayerIndex"
+                :selected-layer-index="selectedLayerIndex"
+                @select-layer="(idx) => (selectedLayerIndex = idx)"
+              />
+
+              <div
+                v-if="captureMode === 'scan' && layerPlan && layerPlan.layers.length > 0"
+                class="capture-panel scan-preview-panel"
+              >
                 <ScanLayerPreview
                   :plan="layerPlan"
                   :active-layer-index="selectedLayerIndex"
-                  @select="(idx) => (selectedLayerIndex = idx)"
+                  @select="
+                    (idx) => {
+                      selectedLayerIndex = idx;
+                      scanOverallIsolateLayerIndex = idx;
+                    }
+                  "
                 />
               </div>
             </div>
@@ -6987,6 +7081,11 @@ onBeforeUnmount(() => {
 }
 
 /* Scan Mode Lightweight Next-Steps Banner & Slice Preview */
+.scan-layers-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
 .scan-layers-outcome {
   display: flex;
   flex-direction: column;

@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import * as THREE from "three";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { computed, ref, watch } from "vue";
 import ActionButton from "./ActionButton.vue";
+import Overall3DPreview, {
+  OVERALL_LAYER_PALETTE,
+  type OverallPreviewLayer,
+  type OverallPreviewMeshData,
+} from "./Overall3DPreview.vue";
 import ResizableRightPane from "./ResizableRightPane.vue";
 import { runAsyncTask } from "../lib/asyncTask";
 import {
@@ -17,17 +20,6 @@ import {
   type VisualHullLayerValidationItem,
   type VisualHullStlExportResult,
 } from "../lib/tauri";
-
-const LAYER_PALETTE = [
-  "#2563eb", // L1 blue
-  "#0d9488", // L2 teal
-  "#d97706", // L3 amber
-  "#7c3aed", // L4 violet
-  "#db2777", // L5 rose
-  "#059669", // L6 emerald
-  "#ea580c", // L7 orange
-  "#0284c7", // L8 sky
-];
 
 const RESOLUTION_PRESETS_MM = [
   { label: "1.0 mm 精细", value: 1.0 },
@@ -68,6 +60,12 @@ interface ViewReadiness {
   dimsText: string | null;
 }
 
+const isDemoDataset = computed<boolean>(() => {
+  const code = (props.taskCode || "").trim().toUpperCase();
+  const name = (props.projectName || "").trim();
+  return code.startsWith("DEMO-") || name.includes("【演示】");
+});
+
 const viewReadinessList = computed<ViewReadiness[]>(() => {
   const buildItem = (
     key: ThreeViewKind,
@@ -85,7 +83,7 @@ const viewReadinessList = computed<ViewReadiness[]>(() => {
     if (!hasPhoto && !hasContour) {
       statusText = "缺少照片";
     } else if (!calibrated) {
-      statusText = "标定缺失";
+      statusText = "未标定";
     } else if (!hasContour) {
       statusText = "未提取轮廓";
     }
@@ -95,9 +93,9 @@ const viewReadinessList = computed<ViewReadiness[]>(() => {
   };
 
   return [
-    buildItem("top", "俯视图", "限定 XY", props.topHasPhoto, props.topPxPerMm, props.topContour),
-    buildItem("front", "正面图", "限定 XZ", props.frontHasPhoto, props.frontPxPerMm, props.frontContour),
-    buildItem("side", "侧面图", "限定 YZ", props.sideHasPhoto, props.sidePxPerMm, props.sideContour),
+    buildItem("top", "俯视图", "长宽 XY", props.topHasPhoto, props.topPxPerMm, props.topContour),
+    buildItem("front", "正面图", "长高 XZ", props.frontHasPhoto, props.frontPxPerMm, props.frontContour),
+    buildItem("side", "侧面图", "宽高 YZ", props.sideHasPhoto, props.sidePxPerMm, props.sideContour),
   ];
 });
 
@@ -110,7 +108,7 @@ const allThreeViewsReady = computed<boolean>(() => missingViews.value.length ===
 const missingPromptText = computed<string | null>(() => {
   if (allThreeViewsReady.value) return null;
   const parts = missingViews.value.map((v) => `${v.label}（${v.statusText}）`);
-  return `缺少必要视图或标定：${parts.join("、")}。请补齐全部三视图的标定与闭合轮廓后再生成近似三维模型。`;
+  return `缺少必要视图或标定：${parts.join("、")}。请补齐三视图标定与轮廓后再生成近似三维预览。`;
 });
 
 // Generation & export state
@@ -124,15 +122,10 @@ const resultSignature = ref<string | null>(null);
 const exportingStl = ref<boolean>(false);
 const lastStlExport = ref<VisualHullStlExportResult | null>(null);
 
-// 3D display controls
-const hostEl = ref<HTMLDivElement | null>(null);
-const webglError = ref<string | null>(null);
-const shellOpacityPct = ref<number>(48);
-const showCutPlanes = ref<boolean>(true);
-const showDesignContours3D = ref<boolean>(true);
-const showBbox3D = ref<boolean>(true);
+// Shared preview interaction state
 const isolateLayerIndex = ref<number | null>(null);
 const selectedValidationLayerIndex = ref<number | null>(null);
+const deviationDetailsExpanded = ref<boolean>(false);
 
 const inputSignature = computed<string>(() => {
   const topLen = props.topContour?.base_contour.polyline_mm.length ?? 0;
@@ -166,10 +159,127 @@ const activeValidationLayer = computed<VisualHullLayerValidationItem | null>(() 
 });
 
 function layerColorHex(layerIndex: number): string {
-  return LAYER_PALETTE[(Math.max(1, layerIndex) - 1) % LAYER_PALETTE.length];
+  return OVERALL_LAYER_PALETTE[(Math.max(1, layerIndex) - 1) % OVERALL_LAYER_PALETTE.length];
 }
 
-// Reset preview cleanly when switching projects
+// Map visual hull result into shared Overall3DPreview props
+const photoOverallMesh = computed<OverallPreviewMeshData | null>(() => {
+  const res = hullResult.value;
+  if (!res) return null;
+  return {
+    verticesF32B64: res.mesh.vertices_f32_b64,
+    indicesU32B64: res.mesh.indices_u32_b64,
+    originalTriangleCount: res.mesh.triangle_count,
+    previewTriangleCount: res.mesh.triangle_count,
+    isDecimated: false,
+    metaNote: `估算精度 ${res.voxel_size_mm} mm · 约 ${res.approx_volume_cm3.toFixed(1)} cm³`,
+  };
+});
+
+const photoOverallLayers = computed<OverallPreviewLayer[]>(() =>
+  validationLayers.value.map((ly) => ({
+    layerIndex: ly.layer_index,
+    layerCode: ly.layer_code,
+    zStartMm: ly.z_start_mm,
+    zEndMm: ly.z_end_mm,
+    thicknessMm: Math.max(1, ly.z_end_mm - ly.z_start_mm),
+    offsetMm: ly.offset_mm,
+    contourCenteredMm: ly.design_centered_mm,
+    sectionCenteredMm: ly.hull_section_centered_mm,
+    contourWidthMm: ly.design_width_mm,
+    contourDepthMm: ly.design_depth_mm,
+    sectionWidthMm: ly.hull_width_mm,
+    sectionDepthMm: ly.hull_depth_mm,
+    maxDeviationMm: ly.max_deviation_mm,
+    exceedsThreshold: ly.exceeds_threshold,
+    warningMessage: ly.warning_message,
+  }))
+);
+
+// Converged 1-line deviation conclusion + clear demo-data vs calibration distinction
+const crossViewDiffs = computed(() => {
+  const res = hullResult.value;
+  if (!res) return { hasMismatch: false, maxDiffMm: 0 };
+  const mv = res.measured_views_mm;
+  const dx = Math.abs(mv.top_width_x_mm - mv.front_width_x_mm);
+  const dy = Math.abs(mv.top_depth_y_mm - mv.side_width_y_mm);
+  const dz = Math.abs(mv.front_height_z_mm - mv.side_height_z_mm);
+  const maxDiffMm = Math.max(dx, dy, dz);
+  return {
+    hasMismatch: maxDiffMm > res.bbox_deviation_mm.threshold_mm,
+    maxDiffMm,
+  };
+});
+
+const deviationSummary = computed(() => {
+  const res = hullResult.value;
+  if (!res) return null;
+
+  const threshold = res.bbox_deviation_mm.threshold_mm;
+  const bboxMax = res.bbox_deviation_mm.max_abs_deviation_mm;
+  const bboxOk = res.bbox_deviation_mm.within_threshold;
+  const warnLayers = res.layer_validation.warning_count;
+  const totalLayers = res.layer_validation.layer_count;
+  const crossMismatch = crossViewDiffs.value.hasMismatch;
+
+  const isOk = bboxOk && warnLayers === 0 && !crossMismatch && res.warnings.length === 0;
+
+  let conclusion = "";
+  if (isOk) {
+    conclusion =
+      totalLayers > 0
+        ? `尺寸核对通过：整体包围盒与全部 ${totalLayers} 层内衬偏差均在 ${threshold} mm 以内。`
+        : `尺寸核对通过：整体包围盒与三视图实测偏差均在 ${threshold} mm 以内。`;
+  } else {
+    const bits: string[] = [];
+    if (!bboxOk) {
+      bits.push(`整体尺寸最大偏差 ${bboxMax.toFixed(1)} mm`);
+    }
+    if (crossMismatch) {
+      bits.push(
+        isDemoDataset.value
+          ? `三视图存在尺寸差异（演示数据固有差异，最大 ${crossViewDiffs.value.maxDiffMm.toFixed(1)} mm）`
+          : `三视图实测尺寸不一致（最大相差 ${crossViewDiffs.value.maxDiffMm.toFixed(1)} mm，请复核标定）`
+      );
+    }
+    if (warnLayers > 0) {
+      bits.push(`${warnLayers}/${totalLayers} 层内衬偏差超 ${threshold} mm`);
+    }
+    if (bits.length === 0) {
+      bits.push(`共 ${res.warnings.length} 条核对提示`);
+    }
+    conclusion = `尺寸核对提示：${bits.join("；")}。`;
+  }
+
+  let causeNote: string | null = null;
+  if (crossMismatch && isDemoDataset.value) {
+    causeNote =
+      "原因判定（演示数据问题，非标定故障）：当前为系统内置演示样件，三视图由示意图形合成，各视角之间存在固有尺寸差异；真实文物拍摄若出现同类提醒，请优先复核三视图标定尺与相机垂直度。";
+  } else if (crossMismatch) {
+    causeNote =
+      "原因判定（标定或拍摄角度问题）：俯视、正面、侧面实测尺寸相差超过 5 mm，通常是某视角标定比例不准、拍摄倾斜或器物摆放方向不一致所致，请返回对应视图复核标定与轮廓。";
+  } else if (warnLayers > 0) {
+    causeNote =
+      "原因判定（分层缩放或标定偏差）：部分高度层的估算轮廓与分层内衬偏差超过 5 mm，建议在右侧核对对应层的轮廓尺寸或复核侧面/正面标定。";
+  }
+
+  const detailItems: string[] = [...res.warnings];
+  if (detailItems.length === 0) {
+    detailItems.push(
+      `三视图参考尺寸：长 ${res.measured_views_mm.reference_x_mm.toFixed(1)} × 宽 ${res.measured_views_mm.reference_y_mm.toFixed(1)} × 高 ${res.measured_views_mm.reference_z_mm.toFixed(1)} mm。`
+    );
+  }
+
+  return {
+    isOk,
+    conclusion,
+    causeNote,
+    detailItems,
+    warningCount: res.warnings.length,
+  };
+});
+
+// Reset cleanly when switching projects
 watch(
   () => props.projectId,
   () => {
@@ -179,562 +289,10 @@ watch(
     lastStlExport.value = null;
     isolateLayerIndex.value = null;
     selectedValidationLayerIndex.value = null;
-    clearSceneContent();
+    deviationDetailsExpanded.value = false;
   }
 );
 
-// Decode base64 little-endian typed arrays from sidecar
-function decodeFloat32Base64(b64: string): Float32Array {
-  const binary = window.atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Float32Array(bytes.buffer);
-}
-
-function decodeUint32Base64(b64: string): Uint32Array {
-  const binary = window.atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Uint32Array(bytes.buffer);
-}
-
-// =========================================================================
-// Three.js scene lifecycle (non-reactive handles for smooth 60fps orbit)
-// =========================================================================
-let renderer: THREE.WebGLRenderer | null = null;
-let scene: THREE.Scene | null = null;
-let camera: THREE.PerspectiveCamera | null = null;
-let controls: OrbitControls | null = null;
-let contentGroup: THREE.Group | null = null;
-let resizeObserver: ResizeObserver | null = null;
-let rafId: number | null = null;
-let cachedVerts: Float32Array | null = null;
-let cachedIndices: Uint32Array | null = null;
-
-function detectWebGLAvailability(): { ok: boolean; reason: string } {
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return { ok: false, reason: "当前运行环境不支持浏览器画布" };
-  }
-  try {
-    const testCanvas = document.createElement("canvas");
-    const gl =
-      testCanvas.getContext("webgl2", { failIfMajorPerformanceCaveat: false }) ||
-      testCanvas.getContext("webgl", { failIfMajorPerformanceCaveat: false }) ||
-      testCanvas.getContext("experimental-webgl");
-    if (!gl) {
-      return { ok: false, reason: "当前设备暂不支持三维画面渲染（右侧尺寸偏差与逐层截面校验仍可正常查看）" };
-    }
-    return { ok: true, reason: "" };
-  } catch (err) {
-    return {
-      ok: false,
-      reason: err instanceof Error ? err.message : "检测三维渲染环境失败",
-    };
-  }
-}
-
-function disposeObject3D(root: THREE.Object3D): void {
-  root.traverse((obj) => {
-    const mesh = obj as THREE.Mesh;
-    if (mesh.geometry) {
-      mesh.geometry.dispose();
-    }
-    const mat = (mesh as { material?: THREE.Material | THREE.Material[] }).material;
-    if (Array.isArray(mat)) {
-      for (const m of mat) {
-        disposeMaterial(m);
-      }
-    } else if (mat) {
-      disposeMaterial(mat);
-    }
-  });
-}
-
-function disposeMaterial(material: THREE.Material): void {
-  const matRecord = material as unknown as Record<string, unknown>;
-  if (matRecord.map instanceof THREE.Texture) {
-    matRecord.map.dispose();
-  }
-  material.dispose();
-}
-
-function clearSceneContent(): void {
-  if (!contentGroup) return;
-  while (contentGroup.children.length > 0) {
-    const child = contentGroup.children[0];
-    contentGroup.remove(child);
-    disposeObject3D(child);
-  }
-}
-
-function createTextSprite(
-  text: string,
-  opts: { bgColor: string; borderColor: string; textColor: string; scaleWorldWidth: number }
-): THREE.Sprite {
-  const canvas = document.createElement("canvas");
-  const ctx = canvas.getContext("2d");
-  const fontSize = 28;
-  const padX = 18;
-  const padY = 10;
-  if (ctx) {
-    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`;
-    const w = Math.max(96, Math.ceil(ctx.measureText(text).width) + padX * 2);
-    const h = fontSize + padY * 2;
-    canvas.width = Math.min(768, w);
-    canvas.height = h;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    const r = 10;
-    ctx.beginPath();
-    ctx.roundRect(0, 0, canvas.width, canvas.height, r);
-    ctx.fillStyle = opts.bgColor;
-    ctx.fill();
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = opts.borderColor;
-    ctx.stroke();
-
-    ctx.fillStyle = opts.textColor;
-    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
-  }
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.minFilter = THREE.LinearFilter;
-  texture.needsUpdate = true;
-
-  const mat = new THREE.SpriteMaterial({
-    map: texture,
-    transparent: true,
-    depthTest: false,
-    depthWrite: false,
-  });
-  const sprite = new THREE.Sprite(mat);
-  const aspect = canvas.height > 0 ? canvas.width / canvas.height : 2.5;
-  sprite.scale.set(opts.scaleWorldWidth, opts.scaleWorldWidth / aspect, 1);
-  sprite.renderOrder = 25;
-  return sprite;
-}
-
-function buildPolygonLineLoop(
-  ptsCenteredMm: [number, number][],
-  zHeightMm: number,
-  colorHex: string,
-  dashed = false
-): THREE.Line | null {
-  if (ptsCenteredMm.length < 3) return null;
-  // Coordinate mapping: PackStudio (X, Y, Z_up) -> Three.js (X, Z_up, Y)
-  const pts3d: THREE.Vector3[] = ptsCenteredMm.map(
-    ([x, y]) => new THREE.Vector3(x, zHeightMm, y)
-  );
-  pts3d.push(pts3d[0].clone());
-  const geo = new THREE.BufferGeometry().setFromPoints(pts3d);
-  if (dashed) {
-    const mat = new THREE.LineDashedMaterial({
-      color: new THREE.Color(colorHex),
-      dashSize: 4,
-      gapSize: 2.5,
-      transparent: true,
-      opacity: 0.95,
-    });
-    const line = new THREE.Line(geo, mat);
-    line.computeLineDistances();
-    line.renderOrder = 14;
-    return line;
-  }
-  const mat = new THREE.LineBasicMaterial({
-    color: new THREE.Color(colorHex),
-    transparent: true,
-    opacity: 0.95,
-  });
-  const line = new THREE.Line(geo, mat);
-  line.renderOrder = 14;
-  return line;
-}
-
-function rebuildSceneContent(): void {
-  if (!scene || !contentGroup || !hullResult.value || !cachedVerts || !cachedIndices) return;
-  clearSceneContent();
-
-  const res = hullResult.value;
-  const bb = res.model_bbox_mm;
-  const L = Math.max(20, bb.length_x_mm);
-  const W = Math.max(20, bb.width_y_mm);
-  const H = Math.max(20, bb.height_z_mm);
-  const maxDim = Math.max(L, W, H);
-  const shellOpacity = Math.max(0.12, Math.min(0.9, shellOpacityPct.value / 100));
-
-  // Floor reference grid
-  const gridSpan = Math.ceil((Math.max(L, W) * 1.6) / 20) * 20;
-  const gridDivs = Math.max(8, Math.min(30, Math.round(gridSpan / 20)));
-  const grid = new THREE.GridHelper(gridSpan, gridDivs, 0xcbd5e1, 0xe2e8f0);
-  grid.position.set(0, -0.3, 0);
-  contentGroup.add(grid);
-
-  // Split triangles into per-layer buckets by centroid Z (mm) so layers can be colored & isolated
-  const layers = res.layer_validation.layers;
-  const bucketPositions = new Map<number, number[]>(); // layer_index (or 0 for default/unlayered) -> flat xyz in Three.js frame
-
-  const triCount = cachedIndices.length / 3;
-  for (let t = 0; t < triCount; t++) {
-    const i0 = cachedIndices[t * 3] * 3;
-    const i1 = cachedIndices[t * 3 + 1] * 3;
-    const i2 = cachedIndices[t * 3 + 2] * 3;
-
-    const x0 = cachedVerts[i0];
-    const y0 = cachedVerts[i0 + 1];
-    const z0 = cachedVerts[i0 + 2];
-    const x1 = cachedVerts[i1];
-    const y1 = cachedVerts[i1 + 1];
-    const z1 = cachedVerts[i1 + 2];
-    const x2 = cachedVerts[i2];
-    const y2 = cachedVerts[i2 + 1];
-    const z2 = cachedVerts[i2 + 2];
-
-    const zCent = (z0 + z1 + z2) / 3.0;
-    let assignedLayer = 0;
-    if (layers.length > 0) {
-      for (const ly of layers) {
-        if (zCent >= ly.z_start_mm - 1e-4 && zCent <= ly.z_end_mm + 1e-4) {
-          assignedLayer = ly.layer_index;
-          break;
-        }
-      }
-      if (assignedLayer === 0) {
-        assignedLayer = zCent < layers[0].z_start_mm ? layers[0].layer_index : layers[layers.length - 1].layer_index;
-      }
-    }
-
-    let arr = bucketPositions.get(assignedLayer);
-    if (!arr) {
-      arr = [];
-      bucketPositions.set(assignedLayer, arr);
-    }
-    // Map PackStudio right-handed (X, Y, Z_up) -> Three.js (X, Z_up, Y)
-    // Swapping Y and Z flips handedness, so reverse winding (v0, v2, v1) to keep outward normals!
-    arr.push(x0, z0, y0, x2, z2, y2, x1, z1, y1);
-  }
-
-  for (const [layerIdx, coords] of bucketPositions.entries()) {
-    if (coords.length === 0) continue;
-    const isIsolatedTarget = isolateLayerIndex.value !== null && isolateLayerIndex.value === layerIdx;
-    const isDimmed = isolateLayerIndex.value !== null && isolateLayerIndex.value !== layerIdx;
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(coords, 3));
-    geo.computeVertexNormals();
-
-    const colorHex = layerIdx > 0 ? layerColorHex(layerIdx) : "#3b82f6";
-    const mat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(colorHex),
-      transparent: true,
-      opacity: isDimmed ? 0.08 : isIsolatedTarget ? Math.min(0.76, shellOpacity + 0.22) : shellOpacity,
-      roughness: 0.42,
-      metalness: 0.05,
-      side: THREE.DoubleSide,
-      depthWrite: isIsolatedTarget,
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.renderOrder = isIsolatedTarget ? 8 : isDimmed ? 2 : 5;
-    contentGroup.add(mesh);
-  }
-
-  // Layer cutting planes & design contour overlays
-  const planeSpanX = Math.max(L, ...layers.map((l) => l.design_width_mm || 0)) * 1.18;
-  const planeSpanY = Math.max(W, ...layers.map((l) => l.design_depth_mm || 0)) * 1.18;
-
-  for (const ly of layers) {
-    const isIsolated = isolateLayerIndex.value === null || isolateLayerIndex.value === ly.layer_index;
-    const isSelected = selectedValidationLayerIndex.value === ly.layer_index;
-    const colorHex = ly.exceeds_threshold ? "#d97706" : layerColorHex(ly.layer_index);
-    const zPlane = Math.min(ly.z_end_mm, H + 2);
-    const zMid = 0.5 * (ly.z_start_mm + ly.z_end_mm);
-
-    if (showCutPlanes.value && isIsolated) {
-      // Translucent horizontal cutting plane at layer top boundary z_end_mm
-      const planeGeo = new THREE.PlaneGeometry(planeSpanX, planeSpanY);
-      const planeMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(colorHex),
-        transparent: true,
-        opacity: isSelected || isolateLayerIndex.value === ly.layer_index ? 0.16 : 0.07,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      const planeMesh = new THREE.Mesh(planeGeo, planeMat);
-      planeMesh.rotation.x = -Math.PI / 2;
-      planeMesh.position.set(0, zPlane, 0);
-      planeMesh.renderOrder = 3;
-      contentGroup.add(planeMesh);
-
-      // Thin border around cutting plane
-      const planeBorderGeo = new THREE.EdgesGeometry(planeGeo);
-      const planeBorderMat = new THREE.LineBasicMaterial({
-        color: new THREE.Color(colorHex),
-        transparent: true,
-        opacity: isSelected ? 0.85 : 0.35,
-      });
-      const planeBorder = new THREE.LineSegments(planeBorderGeo, planeBorderMat);
-      planeBorder.rotation.x = -Math.PI / 2;
-      planeBorder.position.set(0, zPlane, 0);
-      contentGroup.add(planeBorder);
-
-      // Layer label sprite at right side of cut plane
-      const tagText = ly.exceeds_threshold
-        ? `${ly.layer_code} (${ly.z_start_mm}-${ly.z_end_mm}mm · 偏差${ly.max_deviation_mm?.toFixed(1)}mm)`
-        : `${ly.layer_code} (${ly.z_start_mm}-${ly.z_end_mm}mm)`;
-      const sprite = createTextSprite(tagText, {
-        bgColor: ly.exceeds_threshold ? "rgba(254, 243, 199, 0.95)" : "rgba(255, 255, 255, 0.92)",
-        borderColor: colorHex,
-        textColor: ly.exceeds_threshold ? "#92400e" : "#1e293b",
-        scaleWorldWidth: Math.max(42, maxDim * 0.34),
-      });
-      sprite.position.set(planeSpanX * 0.54, zMid, 0);
-      contentGroup.add(sprite);
-    }
-
-    if (showDesignContours3D.value && isIsolated) {
-      // Visual-hull cross-section outline at layer mid-height
-      const hullLoop = buildPolygonLineLoop(
-        ly.hull_section_centered_mm,
-        zMid,
-        layerColorHex(ly.layer_index),
-        false
-      );
-      if (hullLoop) contentGroup.add(hullLoop);
-
-      // Layer design cavity contour at layer mid-height (dashed, highlighted yellow if > 5mm)
-      const designLoop = buildPolygonLineLoop(
-        ly.design_centered_mm,
-        zMid + 0.4,
-        ly.exceeds_threshold ? "#eab308" : "#dc2626",
-        true
-      );
-      if (designLoop) contentGroup.add(designLoop);
-    }
-  }
-
-  // Model bounding box wireframe + mm dimension labels
-  if (showBbox3D.value) {
-    const cx = 0.5 * (bb.min_x_mm + bb.max_x_mm);
-    const cy = 0.5 * (bb.min_y_mm + bb.max_y_mm);
-    const cz = 0.5 * (bb.min_z_mm + bb.max_z_mm);
-    const boxGeo = new THREE.BoxGeometry(L, H, W);
-    const edgeGeo = new THREE.EdgesGeometry(boxGeo);
-    const edgeMat = new THREE.LineBasicMaterial({
-      color: 0x334155,
-      transparent: true,
-      opacity: 0.65,
-    });
-    const wire = new THREE.LineSegments(edgeGeo, edgeMat);
-    wire.position.set(cx, cz, cy);
-    contentGroup.add(wire);
-    boxGeo.dispose();
-
-    const lblW = Math.max(44, maxDim * 0.32);
-    const xLbl = createTextSprite(`X = ${L.toFixed(1)} mm`, {
-      bgColor: "rgba(255, 255, 255, 0.92)",
-      borderColor: "#475569",
-      textColor: "#0f172a",
-      scaleWorldWidth: lblW,
-    });
-    xLbl.position.set(cx, 2, bb.max_y_mm + Math.max(14, maxDim * 0.1));
-    contentGroup.add(xLbl);
-
-    const yLbl = createTextSprite(`Y = ${W.toFixed(1)} mm`, {
-      bgColor: "rgba(255, 255, 255, 0.92)",
-      borderColor: "#475569",
-      textColor: "#0f172a",
-      scaleWorldWidth: lblW,
-    });
-    yLbl.position.set(bb.min_x_mm - Math.max(18, maxDim * 0.13), 2, cy);
-    contentGroup.add(yLbl);
-
-    const zLbl = createTextSprite(`Z = ${H.toFixed(1)} mm`, {
-      bgColor: "rgba(255, 255, 255, 0.92)",
-      borderColor: "#475569",
-      textColor: "#0f172a",
-      scaleWorldWidth: lblW,
-    });
-    zLbl.position.set(bb.min_x_mm - Math.max(18, maxDim * 0.13), cz, bb.min_y_mm);
-    contentGroup.add(zLbl);
-  }
-}
-
-function setCameraPreset(preset: "iso" | "top" | "front" | "side"): void {
-  if (!camera || !controls) return;
-  const bb = hullResult.value?.model_bbox_mm;
-  const L = Math.max(60, bb?.length_x_mm ?? 150);
-  const W = Math.max(60, bb?.width_y_mm ?? 150);
-  const H = Math.max(60, bb?.height_z_mm ?? 120);
-  const maxDim = Math.max(L, W, H);
-  const target = new THREE.Vector3(0, H * 0.48, 0);
-
-  if (preset === "iso") {
-    camera.position.set(maxDim * 1.35, maxDim * 1.05, maxDim * 1.45);
-  } else if (preset === "top") {
-    camera.position.set(0, maxDim * 2.1, 1);
-  } else if (preset === "front") {
-    camera.position.set(0, H * 0.52, maxDim * 1.85);
-  } else if (preset === "side") {
-    camera.position.set(maxDim * 1.85, H * 0.52, 0);
-  }
-
-  controls.target.copy(target);
-  controls.update();
-}
-
-function updateRendererSize(): void {
-  if (!hostEl.value || !renderer || !camera) return;
-  const width = Math.max(280, hostEl.value.clientWidth);
-  const height = Math.max(320, hostEl.value.clientHeight);
-  camera.aspect = width / height;
-  camera.updateProjectionMatrix();
-  renderer.setSize(width, height, false);
-}
-
-function startRenderLoop(): void {
-  const tick = () => {
-    rafId = window.requestAnimationFrame(tick);
-    if (controls) controls.update();
-    if (renderer && scene && camera) {
-      renderer.render(scene, camera);
-    }
-  };
-  tick();
-}
-
-function initThreeScene(): void {
-  const host = hostEl.value;
-  if (!host) return;
-
-  const check = detectWebGLAvailability();
-  if (!check.ok) {
-    webglError.value = check.reason;
-    return;
-  }
-  webglError.value = null;
-
-  try {
-    const width = Math.max(280, host.clientWidth || 640);
-    const height = Math.max(320, host.clientHeight || 420);
-
-    scene = new THREE.Scene();
-    scene.background = new THREE.Color(0xf8fafc);
-
-    camera = new THREE.PerspectiveCamera(42, width / height, 1, 20000);
-    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "default" });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(width, height, false);
-    renderer.domElement.style.width = "100%";
-    renderer.domElement.style.height = "100%";
-    renderer.domElement.style.display = "block";
-    renderer.domElement.setAttribute("data-testid", "vh-3d-canvas");
-
-    host.innerHTML = "";
-    host.appendChild(renderer.domElement);
-
-    renderer.domElement.addEventListener("webglcontextlost", (e) => {
-      e.preventDefault();
-      webglError.value = "三维画面渲染中断，请刷新视图。";
-    });
-
-    const ambient = new THREE.AmbientLight(0xffffff, 0.78);
-    scene.add(ambient);
-    const dir1 = new THREE.DirectionalLight(0xffffff, 0.72);
-    dir1.position.set(400, 650, 420);
-    scene.add(dir1);
-    const dir2 = new THREE.DirectionalLight(0xdbeafe, 0.4);
-    dir2.position.set(-420, 320, -380);
-    scene.add(dir2);
-
-    controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-    controls.enablePan = true;
-    controls.minDistance = 40;
-    controls.maxDistance = 6000;
-
-    contentGroup = new THREE.Group();
-    scene.add(contentGroup);
-
-    if (hullResult.value && cachedVerts && cachedIndices) {
-      rebuildSceneContent();
-      setCameraPreset("iso");
-    } else {
-      setCameraPreset("iso");
-    }
-    startRenderLoop();
-
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(() => updateRendererSize());
-      resizeObserver.observe(host);
-    }
-  } catch (err) {
-    webglError.value = err instanceof Error ? err.message : "初始化 Three.js 渲染器失败";
-    cleanupThreeScene();
-  }
-}
-
-function cleanupThreeScene(): void {
-  if (rafId !== null) {
-    window.cancelAnimationFrame(rafId);
-    rafId = null;
-  }
-  if (resizeObserver) {
-    resizeObserver.disconnect();
-    resizeObserver = null;
-  }
-  if (controls) {
-    controls.dispose();
-    controls = null;
-  }
-  if (contentGroup) {
-    disposeObject3D(contentGroup);
-    contentGroup = null;
-  }
-  if (renderer) {
-    renderer.dispose();
-    if (renderer.domElement.parentElement) {
-      renderer.domElement.parentElement.removeChild(renderer.domElement);
-    }
-    renderer = null;
-  }
-  scene = null;
-  camera = null;
-}
-
-watch(
-  () => [
-    shellOpacityPct.value,
-    showCutPlanes.value,
-    showDesignContours3D.value,
-    showBbox3D.value,
-    isolateLayerIndex.value,
-    selectedValidationLayerIndex.value,
-  ],
-  () => {
-    if (scene && contentGroup && hullResult.value) {
-      rebuildSceneContent();
-    }
-  }
-);
-
-onMounted(() => {
-  initThreeScene();
-});
-
-onBeforeUnmount(() => {
-  cleanupThreeScene();
-});
-
-// =========================================================================
-// Sidecar visual hull generation & STL export actions
-// =========================================================================
 async function handleGenerate(): Promise<void> {
   if (!allThreeViewsReady.value) {
     errorMessage.value = missingPromptText.value;
@@ -742,24 +300,24 @@ async function handleGenerate(): Promise<void> {
   }
   const vs = Number(voxelSizeMm.value);
   if (!Number.isFinite(vs) || vs < 0.5 || vs > 10.0) {
-    errorMessage.value = "体素分辨率必须在 0.5–10.0 mm 之间（默认 2.0 mm）。";
+    errorMessage.value = "估算精度必须在 0.5–10.0 mm 之间（默认 2.0 mm）。";
     return;
   }
 
   generating.value = true;
   errorMessage.value = null;
   progressPercent.value = 5;
-  progressStage.value = "正在提交三视图轮廓给计算服务…";
+  progressStage.value = "正在提交三视图轮廓…";
 
   const cleanupHolder: { unlisten: (() => void) | null } = { unlisten: null };
   try {
     await runAsyncTask(
       {
         key: "capture:visual-hull-3d",
-        label: "正在执行三视图体素雕刻（近似 3D）…",
+        label: "正在生成三视图近似三维预览…",
         delayMs: 300,
         initialProgress: 5,
-        errorTitle: "近似三维模型生成失败",
+        errorTitle: "近似三维预览生成失败",
         onError: (msg) => {
           errorMessage.value = msg;
         },
@@ -785,24 +343,14 @@ async function handleGenerate(): Promise<void> {
           layerPlan: props.layerPlan,
         });
 
-        cachedVerts = decodeFloat32Base64(res.mesh.vertices_f32_b64);
-        cachedIndices = decodeUint32Base64(res.mesh.indices_u32_b64);
         hullResult.value = res;
         resultSignature.value = inputSignature.value;
         lastStlExport.value = null;
         isolateLayerIndex.value = null;
         selectedValidationLayerIndex.value = res.layer_validation.layers[0]?.layer_index ?? null;
+        deviationDetailsExpanded.value = false;
         progressPercent.value = 100;
         progressStage.value = "近似三维预览已生成";
-
-        await nextTick();
-        if (!renderer && hostEl.value && !webglError.value) {
-          initThreeScene();
-        }
-        if (scene && contentGroup) {
-          rebuildSceneContent();
-          setCameraPreset("iso");
-        }
       }
     );
   } finally {
@@ -858,9 +406,7 @@ function selectAndIsolateLayer(layerIndex: number): void {
   }
 }
 
-// =========================================================================
 // 2D Cross-Section Overlay Comparison SVG helpers
-// =========================================================================
 const overlaySvgMetrics = computed(() => {
   const ly = activeValidationLayer.value;
   if (!ly) return null;
@@ -910,228 +456,199 @@ function formatSignedMm(val: number | null): string {
 
 <template>
   <div class="vh-workspace" data-testid="visual-hull-3d-workspace">
-    <!-- Left main 3D preview column -->
-    <section class="vh-main-col">
-      <!-- Mandatory Non-Measurement / Non-Cutting Disclaimer Banner -->
-      <div class="vh-disclaimer-banner" role="alert" data-testid="vh-disclaimer-banner">
-        <strong>近似预览 · 非测量级 · 严禁作为切割依据：</strong>
-        本模型由俯视（XY）∩ 正面（XZ）∩ 侧面（YZ）三视图轮廓体素雕刻生成，仅作形体与分层校验参考；
-        <strong>凹陷、内部空腔与遮挡面无法还原</strong>，贵重或复杂器物仍须走三维扫描路线。
-      </div>
-
-      <!-- Three-View Readiness Strip -->
-      <div class="vh-readiness-bar" data-testid="vh-readiness-bar">
-        <div
-          v-for="item in viewReadinessList"
-          :key="item.key"
-          class="vh-view-chip"
-          :class="{ ready: item.ready, missing: !item.ready }"
-          :data-testid="`vh-view-status-${item.key}`"
-        >
-          <span class="vh-chip-dot" />
-          <span class="vh-chip-label">{{ item.label }}（{{ item.axisHint }}）</span>
-          <span class="vh-chip-state">
-            {{ item.ready ? item.dimsText || "已就绪" : item.statusText }}
-          </span>
-          <button
-            v-if="!item.ready"
-            type="button"
-            class="vh-jump-btn"
-            @click="emit('switch-view', item.key)"
-          >
-            去补齐
-          </button>
-        </div>
-      </div>
-
-      <!-- Explicit missing-view / error alert -->
-      <div v-if="missingPromptText" class="vh-missing-alert" data-testid="vh-missing-view-alert">
-        {{ missingPromptText }}
-      </div>
-      <div v-if="errorMessage && errorMessage !== missingPromptText" class="vh-error-alert" data-testid="vh-error-alert">
-        {{ errorMessage }}
-      </div>
-      <div v-if="isStaleResult" class="vh-stale-alert">
-        三视图轮廓或分层方案已更新，请重新点击「生成近似三维模型」同步校验结果。
-      </div>
-
-      <!-- Action & Resolution Toolbar -->
-      <div class="vh-controls-bar">
-        <div class="vh-controls-group">
-          <label class="vh-res-label">
-            <span>体素分辨率</span>
-            <input
-              v-model.number="voxelSizeMm"
-              type="number"
-              min="0.5"
-              max="10"
-              step="0.5"
-              class="vh-res-input"
-              :disabled="generating"
-              data-testid="vh-voxel-size-input"
-            />
-            <span class="vh-unit">mm</span>
-          </label>
-          <div class="vh-preset-pills">
-            <button
-              v-for="p in RESOLUTION_PRESETS_MM"
-              :key="p.value"
-              type="button"
-              class="vh-mini-btn"
-              :class="{ active: Math.abs(voxelSizeMm - p.value) < 1e-6 }"
-              :disabled="generating"
-              @click="voxelSizeMm = p.value"
+    <!-- Left Main Shared Overall 3D Preview Card -->
+    <div class="vh-main-col">
+      <Overall3DPreview
+        mode="photo"
+        title="总体预览"
+        card-test-id="photo-overall-preview-card"
+        canvas-test-id="vh-3d-canvas"
+        isolate-test-id-prefix="vh"
+        notice-test-id="vh-disclaimer-banner"
+        notice-text="近似预览，非测量级，严禁作为切割依据 — 由三视图轮廓估算外形，凹陷与内部空腔无法还原，贵重或复杂器物请优先使用三维扫描。"
+        :mesh="photoOverallMesh"
+        :bbox-mm="hullResult?.model_bbox_mm ?? null"
+        :layers="photoOverallLayers"
+        :has-data="Boolean(hullResult)"
+        :loading="generating"
+        loading-text="正在根据三视图生成近似三维预览…"
+        empty-title="生成近似三维预览后即可核对整体与分层"
+        empty-description="补齐俯视图、正面图、侧面图并完成标定与轮廓提取后，点击上方「一键生成近似三维模型」即可核对三维外形、各层内衬与偏差。"
+        empty-note="近似预览，非测量级，严禁作为切割依据。"
+        v-model:isolate-layer-index="isolateLayerIndex"
+        :selected-layer-index="selectedValidationLayerIndex"
+        @select-layer="(idx) => (selectedValidationLayerIndex = idx)"
+      >
+        <template #before-controls>
+          <!-- Three-View Readiness Strip -->
+          <div class="vh-readiness-bar" data-testid="vh-readiness-bar">
+            <div
+              v-for="item in viewReadinessList"
+              :key="item.key"
+              :class="['vh-view-chip', item.ready ? 'pill-ok' : 'pill-err']"
+              :data-testid="`vh-view-status-${item.key}`"
             >
-              {{ p.label }}
-            </button>
+              <span class="vh-chip-dot" />
+              <span class="vh-chip-label">{{ item.label }}（{{ item.axisHint }}）</span>
+              <span class="vh-chip-state">
+                {{ item.ready ? item.dimsText || "已就绪" : item.statusText }}
+              </span>
+              <button
+                v-if="!item.ready"
+                type="button"
+                class="vh-jump-btn"
+                @click="emit('switch-view', item.key)"
+              >
+                去补齐
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div class="vh-controls-group">
-          <ActionButton
-            type="button"
-            class="btn btn-primary"
-            :loading="generating"
-            :disabled="!allThreeViewsReady"
-            loading-text="体素雕刻中…"
-            data-testid="vh-generate-btn"
-            @click="handleGenerate"
-          >
-            {{ hullResult ? "重新生成近似三维模型" : "一键生成近似三维模型" }}
-          </ActionButton>
-          <ActionButton
-            type="button"
-            class="btn btn-secondary"
-            :loading="exportingStl"
-            :disabled="!hullResult || generating"
-            loading-text="导出 STL…"
-            data-testid="vh-export-stl-btn"
-            @click="handleExportStl"
-          >
-            导出近似 STL
-          </ActionButton>
-        </div>
-      </div>
-
-      <!-- Non-blocking Live Progress Strip -->
-      <div v-if="generating" class="vh-progress-strip" data-testid="vh-progress-strip">
-        <div class="vh-progress-header">
-          <span>{{ progressStage || "正在体素雕刻…" }}</span>
-          <strong>{{ progressPercent }}%</strong>
-        </div>
-        <div class="vh-progress-track">
-          <div class="vh-progress-fill" :style="{ width: `${progressPercent}%` }" />
-        </div>
-      </div>
-
-      <!-- 3D Viewport Toolbar (Camera + Layer Isolation + Overlays) -->
-      <div v-if="hullResult" class="vh-scene-toolbar">
-        <div class="vh-controls-group">
-          <button type="button" class="vh-mini-btn" @click="setCameraPreset('iso')">等轴测</button>
-          <button type="button" class="vh-mini-btn" @click="setCameraPreset('top')">俯视</button>
-          <button type="button" class="vh-mini-btn" @click="setCameraPreset('front')">正视</button>
-          <button type="button" class="vh-mini-btn" @click="setCameraPreset('side')">侧视</button>
-        </div>
-
-        <div class="vh-controls-group">
-          <label class="vh-toggle-chip" :class="{ active: showCutPlanes }">
-            <input v-model="showCutPlanes" type="checkbox" />
-            <span>分层切割面</span>
-          </label>
-          <label class="vh-toggle-chip" :class="{ active: showDesignContours3D }">
-            <input v-model="showDesignContours3D" type="checkbox" />
-            <span>设计轮廓叠加</span>
-          </label>
-          <label class="vh-toggle-chip" :class="{ active: showBbox3D }">
-            <input v-model="showBbox3D" type="checkbox" />
-            <span>包围盒 (mm)</span>
-          </label>
-          <label class="vh-opacity-ctrl">
-            <span>外壳透明</span>
-            <input v-model.number="shellOpacityPct" type="range" min="15" max="85" step="5" />
-          </label>
-        </div>
-      </div>
-
-      <!-- Layer Isolation Chips -->
-      <div v-if="hullResult && validationLayers.length > 0" class="vh-layer-iso-bar">
-        <span class="vh-iso-caption">按层隔离：</span>
-        <button
-          type="button"
-          class="vh-mini-btn"
-          :class="{ active: isolateLayerIndex === null }"
-          data-testid="vh-isolate-all"
-          @click="isolateLayerIndex = null"
-        >
-          全部 {{ validationLayers.length }} 层
-        </button>
-        <button
-          v-for="ly in validationLayers"
-          :key="ly.layer_index"
-          type="button"
-          class="vh-mini-btn vh-layer-pill"
-          :class="{
-            active: isolateLayerIndex === ly.layer_index,
-            warn: ly.exceeds_threshold,
-          }"
-          :data-testid="`vh-isolate-layer-${ly.layer_index}`"
-          @click="selectAndIsolateLayer(ly.layer_index)"
-        >
-          <span class="vh-swatch" :style="{ background: layerColorHex(ly.layer_index) }" />
-          <span>{{ ly.layer_code }}</span>
-          <span v-if="ly.exceeds_threshold" class="vh-warn-dot" title="截面偏差超 5 mm">!</span>
-        </button>
-      </div>
-
-      <!-- Three.js WebGL Canvas Container -->
-      <div class="vh-viewport-box">
-        <div v-if="webglError" class="vh-webgl-fallback" data-testid="vh-webgl-fallback">
-          <strong>三维画布不可用：</strong>{{ webglError }}
-        </div>
-        <div v-else ref="hostEl" class="vh-canvas-host" />
-
-        <div v-if="!hullResult && !generating && !webglError" class="vh-empty-overlay">
-          <div class="vh-empty-card">
-            <h4>三视图视觉外壳近似 3D 预览</h4>
-            <p>
-              当俯视图、正面图、侧面图均完成标定并提取闭合轮廓后，点击上方
-              <strong>「一键生成近似三维模型」</strong>
-              即可在右侧核对包围盒偏差与逐层切割面轮廓。
-            </p>
-            <p class="vh-empty-note">
-              仅用于直观检视与分层交叉校验（非测量级，不作为切割依据）。
-            </p>
+          <!-- Missing view / error / stale notices -->
+          <div v-if="missingPromptText" class="vh-missing-alert" data-testid="vh-missing-view-alert">
+            {{ missingPromptText }}
           </div>
-        </div>
-      </div>
+          <div
+            v-if="errorMessage && errorMessage !== missingPromptText"
+            class="vh-error-alert"
+            data-testid="vh-error-alert"
+          >
+            {{ errorMessage }}
+          </div>
+          <div v-if="isStaleResult" class="vh-stale-alert">
+            三视图轮廓或分层方案已更新，请重新点击「重新生成近似三维模型」同步核对结果。
+          </div>
 
-      <div class="vh-viewport-footer">
-        <span>操作：左键拖动旋转 · 滚轮缩放 · 右键平移 · 点击层按钮可单独隔离查看</span>
-        <span v-if="hullResult" class="vh-mesh-meta">
-          分辨率 {{ hullResult.voxel_size_mm }} mm ·
-          {{ hullResult.mesh.triangle_count.toLocaleString() }} 三角面 ·
-          近似体积 {{ hullResult.approx_volume_cm3.toFixed(1) }} cm³
-        </span>
-      </div>
-    </section>
+          <!-- Action & Resolution Toolbar (unified capture-flow.css control sizes) -->
+          <div class="vh-controls-bar">
+            <div class="vh-controls-group">
+              <span class="capture-field">估算精度</span>
+              <div class="unit-input vh-res-unit">
+                <input
+                  v-model.number="voxelSizeMm"
+                  type="number"
+                  min="0.5"
+                  max="10"
+                  step="0.5"
+                  :disabled="generating"
+                  data-testid="vh-voxel-size-input"
+                  aria-label="估算精度（毫米）"
+                />
+                <span class="unit-suffix">mm</span>
+              </div>
+              <div class="chip-row vh-preset-chips">
+                <button
+                  v-for="p in RESOLUTION_PRESETS_MM"
+                  :key="p.value"
+                  type="button"
+                  class="chip-btn"
+                  :class="{ active: Math.abs(voxelSizeMm - p.value) < 1e-6 }"
+                  :disabled="generating"
+                  @click="voxelSizeMm = p.value"
+                >
+                  {{ p.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="vh-controls-group">
+              <ActionButton
+                type="button"
+                class="btn btn-primary"
+                :loading="generating"
+                :disabled="!allThreeViewsReady"
+                loading-text="生成中…"
+                data-testid="vh-generate-btn"
+                @click="handleGenerate"
+              >
+                {{ hullResult ? "重新生成近似三维模型" : "一键生成近似三维模型" }}
+              </ActionButton>
+              <ActionButton
+                type="button"
+                class="btn btn-secondary"
+                :loading="exportingStl"
+                :disabled="!hullResult || generating"
+                loading-text="导出中…"
+                data-testid="vh-export-stl-btn"
+                @click="handleExportStl"
+              >
+                导出近似 STL
+              </ActionButton>
+            </div>
+          </div>
+
+          <!-- Live Progress Strip -->
+          <div v-if="generating" class="vh-progress-strip" data-testid="vh-progress-strip">
+            <div class="vh-progress-header">
+              <span>{{ progressStage || "正在生成近似三维预览…" }}</span>
+              <strong>{{ progressPercent }}%</strong>
+            </div>
+            <div class="vh-progress-track">
+              <div class="vh-progress-fill" :style="{ width: `${progressPercent}%` }" />
+            </div>
+          </div>
+
+          <!-- Converged Top 1-Line Deviation Conclusion + Expandable Details (No Wall of Yellow) -->
+          <div
+            v-if="hullResult && deviationSummary"
+            :class="['overall-deviation-bar', deviationSummary.isOk ? 'is-ok' : 'is-warn']"
+            data-testid="vh-deviation-summary"
+          >
+            <div class="overall-deviation-head">
+              <span class="overall-deviation-summary">{{ deviationSummary.conclusion }}</span>
+              <button
+                type="button"
+                class="overall-deviation-toggle"
+                data-testid="vh-deviation-details-toggle"
+                :aria-expanded="deviationDetailsExpanded"
+                @click="deviationDetailsExpanded = !deviationDetailsExpanded"
+              >
+                {{
+                  deviationDetailsExpanded
+                    ? "收起明细 ▴"
+                    : `查看明细（${deviationSummary.detailItems.length}）▾`
+                }}
+              </button>
+            </div>
+            <div
+              v-if="deviationDetailsExpanded"
+              class="overall-deviation-details"
+              data-testid="vh-deviation-details"
+            >
+              <div
+                v-if="deviationSummary.causeNote"
+                class="overall-deviation-cause"
+                data-testid="vh-deviation-cause-note"
+              >
+                {{ deviationSummary.causeNote }}
+              </div>
+              <ul class="overall-deviation-list">
+                <li v-for="(item, idx) in deviationSummary.detailItems" :key="idx">
+                  {{ item }}
+                </li>
+              </ul>
+            </div>
+          </div>
+        </template>
+      </Overall3DPreview>
+    </div>
 
     <!-- Right Resizable Analysis & Layer Validation Pane -->
     <ResizableRightPane
       storage-key="visual-hull-3d-pane-width"
-      :default-width="410"
-      :min-width="330"
-      :max-width="640"
-      title="近似模型校验与导出"
+      :default-width="400"
+      :min-width="320"
+      :max-width="620"
+      title="尺寸核对与导出"
     >
       <div class="vh-side-content">
         <!-- 1. Bounding Box vs Three-View Measured Dimensions -->
-        <section class="vh-card" data-testid="vh-bbox-deviation-card">
-          <div class="vh-card-header">
-            <h4>模型包围盒与三视图实测偏差（mm）</h4>
+        <section class="capture-panel vh-side-card" data-testid="vh-bbox-deviation-card">
+          <div class="capture-panel-head">
+            <h3>整体尺寸核对（mm）</h3>
             <span
               v-if="hullResult"
-              class="vh-badge"
-              :class="hullResult.bbox_deviation_mm.within_threshold ? 'ok' : 'warn'"
+              :class="hullResult.bbox_deviation_mm.within_threshold ? 'pill-ok' : 'pill-warn'"
               data-testid="vh-bbox-status-badge"
             >
               {{
@@ -1142,9 +659,9 @@ function formatSignedMm(val: number | null): string {
             </span>
           </div>
 
-          <div v-if="!hullResult" class="vh-muted-text">
-            生成近似三维模型后，此处显示模型包围盒与俯视/正面/侧面实测尺寸（mm）的逐轴偏差。
-          </div>
+          <p v-if="!hullResult" class="capture-lead">
+            生成近似三维预览后，此处对照三视图实测尺寸与估算模型的长宽高偏差。
+          </p>
 
           <template v-else>
             <table class="vh-table">
@@ -1189,21 +706,16 @@ function formatSignedMm(val: number | null): string {
               <span>正面 {{ hullResult.measured_views_mm.front_width_x_mm.toFixed(1) }}×{{ hullResult.measured_views_mm.front_height_z_mm.toFixed(1) }} mm</span>
               <span>侧面 {{ hullResult.measured_views_mm.side_width_y_mm.toFixed(1) }}×{{ hullResult.measured_views_mm.side_height_z_mm.toFixed(1) }} mm</span>
             </div>
-
-            <ul v-if="hullResult.warnings.length > 0" class="vh-warnings-list">
-              <li v-for="(w, idx) in hullResult.warnings" :key="idx">{{ w }}</li>
-            </ul>
           </template>
         </section>
 
-        <!-- 2. Per-Layer Cross-Section Validation -->
-        <section class="vh-card" data-testid="vh-layer-validation-card">
-          <div class="vh-card-header">
-            <h4>逐层截面与分层设计轮廓校验</h4>
+        <!-- 2. Per-Layer Cross-Section Validation (Clean neutral cards; no full-pane yellow fill) -->
+        <section class="capture-panel vh-side-card" data-testid="vh-layer-validation-card">
+          <div class="capture-panel-head">
+            <h3>逐层截面核对</h3>
             <span
               v-if="hullResult && validationLayers.length > 0"
-              class="vh-badge"
-              :class="hullResult.layer_validation.warning_count === 0 ? 'ok' : 'warn'"
+              :class="hullResult.layer_validation.warning_count === 0 ? 'pill-ok' : 'pill-warn'"
               data-testid="vh-layer-validation-badge"
             >
               {{
@@ -1214,46 +726,32 @@ function formatSignedMm(val: number | null): string {
             </span>
           </div>
 
-          <div v-if="!hullResult" class="vh-muted-text">
-            生成近似三维模型后，将逐层提取视觉外壳截面轮廓并与当前分层方案的设计轮廓叠加比对；单层偏差超过 5.0 mm 将标黄提示检查标定或缩放。
-          </div>
+          <p v-if="!hullResult" class="capture-lead">
+            生成近似三维预览后，可逐层比对估算截面与当前分层内衬轮廓；偏差超 5 mm 时以徽标标示。
+          </p>
 
-          <div v-else-if="validationLayers.length === 0" class="vh-muted-text">
-            当前项目尚未生成分层内衬方案，请先在「俯视图」中生成分层方案后再做逐层截面校验。
-          </div>
+          <p v-else-if="validationLayers.length === 0" class="capture-lead">
+            当前项目尚未生成分层内衬，请先在「俯视图」中生成分层后再做逐层比对。
+          </p>
 
           <template v-else>
-            <div
-              v-if="hullResult.layer_validation.warning_count > 0"
-              class="vh-yellow-banner"
-              data-testid="vh-layer-yellow-warning"
-            >
-              发现 <strong>{{ hullResult.layer_validation.warning_count }}</strong> 层截面与设计轮廓偏差超过 5.0 mm，请检查三视图标定（px/mm）或核对对应层的缩放比例。
-            </div>
-
             <div class="vh-layer-rows">
               <button
                 v-for="ly in validationLayers"
                 :key="ly.layer_index"
                 type="button"
                 class="vh-layer-row"
-                :class="{
-                  selected: activeValidationLayer?.layer_index === ly.layer_index,
-                  warning: ly.exceeds_threshold,
-                }"
+                :class="{ selected: activeValidationLayer?.layer_index === ly.layer_index }"
                 :data-testid="`vh-layer-row-${ly.layer_index}`"
                 @click="selectedValidationLayerIndex = ly.layer_index"
               >
                 <div class="vh-layer-row-top">
                   <span class="vh-layer-title">
-                    <span class="vh-swatch" :style="{ background: layerColorHex(ly.layer_index) }" />
+                    <span class="overall-swatch" :style="{ background: layerColorHex(ly.layer_index) }" />
                     <strong>{{ ly.layer_code }}</strong>
                     <span class="vh-z-range">{{ ly.z_start_mm }}–{{ ly.z_end_mm }} mm</span>
                   </span>
-                  <span
-                    class="vh-dev-pill"
-                    :class="ly.exceeds_threshold ? 'warn' : 'ok'"
-                  >
+                  <span :class="ly.exceeds_threshold ? 'pill-warn' : 'pill-ok'">
                     {{
                       ly.max_deviation_mm !== null
                         ? `偏差 ${ly.max_deviation_mm.toFixed(1)} mm`
@@ -1262,11 +760,8 @@ function formatSignedMm(val: number | null): string {
                   </span>
                 </div>
                 <div class="vh-layer-row-sub">
-                  <span>外壳 {{ ly.hull_width_mm.toFixed(1) }}×{{ ly.hull_depth_mm.toFixed(1) }} mm</span>
-                  <span>设计 {{ ly.design_width_mm.toFixed(1) }}×{{ ly.design_depth_mm.toFixed(1) }} mm（含 +{{ ly.offset_mm }}mm）</span>
-                </div>
-                <div v-if="ly.warning_message" class="vh-layer-row-warn">
-                  {{ ly.warning_message }}
+                  <span>模型 {{ ly.hull_width_mm.toFixed(1) }}×{{ ly.hull_depth_mm.toFixed(1) }} mm</span>
+                  <span>内衬 {{ ly.design_width_mm.toFixed(1) }}×{{ ly.design_depth_mm.toFixed(1) }} mm（+{{ ly.offset_mm }}mm）</span>
                 </div>
               </button>
             </div>
@@ -1274,14 +769,21 @@ function formatSignedMm(val: number | null): string {
             <!-- 2D Cross-Section Overlay Comparison SVG -->
             <div v-if="activeValidationLayer && overlaySvgMetrics" class="vh-overlay-box">
               <div class="vh-overlay-header">
-                <strong>{{ activeValidationLayer.layer_code }} 截面叠加对比（XY 平面 · mm）</strong>
+                <strong>{{ activeValidationLayer.layer_code }} 截面叠加（XY · mm）</strong>
                 <button
                   type="button"
-                  class="vh-mini-btn"
+                  class="overall-iso-btn"
                   @click="selectAndIsolateLayer(activeValidationLayer.layer_index)"
                 >
-                  {{ isolateLayerIndex === activeValidationLayer.layer_index ? "取消三维隔离" : "在三维中隔离此层" }}
+                  {{ isolateLayerIndex === activeValidationLayer.layer_index ? "取消三维隔离" : "三维隔离此层" }}
                 </button>
+              </div>
+
+              <div
+                v-if="activeValidationLayer.warning_message"
+                class="vh-selected-warn-note"
+              >
+                {{ activeValidationLayer.warning_message }}
               </div>
 
               <svg
@@ -1290,7 +792,6 @@ function formatSignedMm(val: number | null): string {
                 preserveAspectRatio="xMidYMid meet"
                 data-testid="vh-layer-overlay-svg"
               >
-                <!-- Visual hull slab cross-section -->
                 <polygon
                   v-if="overlaySvgMetrics.hullPoints"
                   :points="overlaySvgMetrics.hullPoints"
@@ -1298,7 +799,6 @@ function formatSignedMm(val: number | null): string {
                   stroke="#2563eb"
                   :stroke-width="overlaySvgMetrics.strokeWidth"
                 />
-                <!-- Visual hull + layer clearance offset reference -->
                 <polygon
                   v-if="overlaySvgMetrics.hullOffsetPoints"
                   :points="overlaySvgMetrics.hullOffsetPoints"
@@ -1307,25 +807,24 @@ function formatSignedMm(val: number | null): string {
                   :stroke-width="overlaySvgMetrics.strokeWidth * 0.9"
                   :stroke-dasharray="overlaySvgMetrics.dashArray"
                 />
-                <!-- Current layer design contour -->
                 <polygon
                   v-if="overlaySvgMetrics.designPoints"
                   :points="overlaySvgMetrics.designPoints"
                   fill="none"
-                  :stroke="activeValidationLayer.exceeds_threshold ? '#d97706' : '#dc2626'"
+                  :stroke="activeValidationLayer.exceeds_threshold ? '#d97706' : '#c8402a'"
                   :stroke-width="overlaySvgMetrics.strokeWidth * 1.15"
                 />
               </svg>
 
               <div class="vh-overlay-legend">
-                <span><i class="leg-line leg-hull" /> 外壳截面</span>
-                <span><i class="leg-line leg-exp" /> 外壳 + 间隙参考</span>
+                <span><i class="leg-line leg-hull" /> 模型截面</span>
+                <span><i class="leg-line leg-exp" /> 加间隙参考</span>
                 <span>
                   <i
                     class="leg-line"
                     :class="activeValidationLayer.exceeds_threshold ? 'leg-warn' : 'leg-design'"
                   />
-                  分层设计轮廓
+                  内衬轮廓
                 </span>
               </div>
             </div>
@@ -1333,22 +832,20 @@ function formatSignedMm(val: number | null): string {
         </section>
 
         <!-- 3. STL Export Result & Boundary Notice -->
-        <section class="vh-card">
-          <div class="vh-card-header">
-            <h4>近似 STL 导出与使用边界</h4>
+        <section class="capture-panel vh-side-card">
+          <div class="capture-panel-head">
+            <h3>近似模型导出说明</h3>
           </div>
-          <p class="vh-muted-text">
-            导出为二进制 STL（单位：<code>mm</code>），文件名自动标记
-            <strong>「近似模型-三视图生成-非测量级」</strong>。
-            严禁将此近似模型直接导入 CAM / CNC 或作为内衬切割依据。
+          <p class="capture-lead">
+            导出为毫米单位 STL，文件名自动标注<strong>「近似模型-三视图生成-非测量级」</strong>，仅用于留档与沟通参考，严禁作为切割依据。
           </p>
           <div v-if="lastStlExport" class="vh-export-receipt" data-testid="vh-stl-export-receipt">
             <div><strong>已导出：</strong>{{ lastStlExport.filename }}</div>
             <div class="vh-export-path">{{ lastStlExport.output_path }}</div>
             <div>
-              三角面 {{ lastStlExport.triangle_count.toLocaleString() }} ·
+              {{ lastStlExport.triangle_count.toLocaleString() }} 三角面 ·
               {{ (lastStlExport.file_size_bytes / 1024).toFixed(1) }} KB ·
-              包围盒 {{ lastStlExport.bbox_mm.length_x_mm.toFixed(1) }} ×
+              {{ lastStlExport.bbox_mm.length_x_mm.toFixed(1) }} ×
               {{ lastStlExport.bbox_mm.width_y_mm.toFixed(1) }} ×
               {{ lastStlExport.bbox_mm.height_z_mm.toFixed(1) }} mm
             </div>
@@ -1373,19 +870,8 @@ function formatSignedMm(val: number | null): string {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  overflow: hidden;
-}
-
-.vh-disclaimer-banner {
-  background: var(--warn-soft);
-  border: 1px solid var(--warn-border);
-  color: var(--warn-strong);
-  border-radius: var(--radius-md);
-  padding: 8px 12px;
-  font-size: var(--text-xs);
-  line-height: 1.5;
+  padding: 0 var(--space-3) var(--space-3) 0;
+  overflow-y: auto;
 }
 
 .vh-readiness-bar {
@@ -1398,23 +884,10 @@ function formatSignedMm(val: number | null): string {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 10px;
+  padding: 3px 10px;
   border-radius: var(--radius-pill);
   font-size: var(--text-xs);
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-}
-
-.vh-view-chip.ready {
-  border-color: var(--ok-border);
-  background: var(--ok-soft);
-  color: var(--ok-strong);
-}
-
-.vh-view-chip.missing {
-  border-color: var(--err-border);
-  background: var(--err-soft);
-  color: var(--err-strong);
+  border: 1px solid transparent;
 }
 
 .vh-chip-dot {
@@ -1422,6 +895,7 @@ function formatSignedMm(val: number | null): string {
   height: 7px;
   border-radius: 50%;
   background: currentColor;
+  flex-shrink: 0;
 }
 
 .vh-chip-label {
@@ -1455,8 +929,9 @@ function formatSignedMm(val: number | null): string {
   color: var(--err-strong);
   border-radius: var(--radius-md);
   padding: 8px 12px;
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   font-weight: 500;
+  line-height: 1.45;
 }
 
 .vh-stale-alert {
@@ -1468,85 +943,38 @@ function formatSignedMm(val: number | null): string {
   font-size: var(--text-xs);
 }
 
-.vh-controls-bar,
-.vh-scene-toolbar {
+.vh-controls-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .vh-controls-group {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
-.vh-res-label {
+.vh-res-unit {
+  width: 108px !important;
+}
+
+.vh-preset-chips {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.vh-res-input {
-  width: 64px;
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font-size: var(--text-xs);
-  background: var(--bg-input);
-  color: var(--text-primary);
-}
-
-.vh-unit {
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
-.vh-preset-pills {
-  display: inline-flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
-.vh-mini-btn {
-  appearance: none;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  border-radius: var(--radius-sm);
-  min-height: 30px;
-  padding: 4px 10px;
-  font-size: var(--text-xs);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.vh-mini-btn:hover:not(:disabled) {
-  background: var(--bg-subtle);
-}
-
-.vh-mini-btn.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.vh-mini-btn.warn {
-  border-color: var(--warn-border);
-  background: var(--warn-soft);
-  color: var(--warn-strong);
+.vh-preset-chips .chip-btn {
+  flex: 0 0 auto;
+  padding: 0 8px;
 }
 
 .vh-progress-strip {
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 8px 12px;
@@ -1563,9 +991,9 @@ function formatSignedMm(val: number | null): string {
 }
 
 .vh-progress-track {
-  height: 7px;
+  height: 6px;
   border-radius: var(--radius-pill);
-  background: var(--bg-subtle);
+  background: var(--border);
   overflow: hidden;
 }
 
@@ -1575,201 +1003,15 @@ function formatSignedMm(val: number | null): string {
   transition: width 0.16s ease;
 }
 
-.vh-toggle-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 30px;
-  padding: 4px 9px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  font-size: var(--text-xs);
-  cursor: pointer;
-  user-select: none;
-}
-
-.vh-toggle-chip.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.vh-opacity-ctrl {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
-.vh-opacity-ctrl input {
-  width: 72px;
-  accent-color: var(--accent);
-}
-
-.vh-layer-iso-bar {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.vh-iso-caption {
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
-.vh-swatch {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-}
-
-.vh-warn-dot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--warn);
-  color: var(--text-on-accent);
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.vh-viewport-box {
-  position: relative;
-  flex: 1;
-  min-height: 320px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-surface);
-  overflow: hidden;
-}
-
-.vh-canvas-host {
-  width: 100%;
-  height: 100%;
-}
-
-.vh-webgl-fallback {
-  padding: 20px;
-  color: var(--warn-strong);
-  background: var(--warn-soft);
-  font-size: var(--text-sm);
-  line-height: 1.6;
-}
-
-.vh-empty-overlay {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  padding: 16px;
-}
-
-.vh-empty-card {
-  max-width: 440px;
-  background: var(--overlay-light);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 16px 20px;
-  text-align: center;
-  box-shadow: var(--shadow-md);
-}
-
-.vh-empty-card h4 {
-  margin: 0 0 8px;
-  font-size: var(--text-base);
-}
-
-.vh-empty-card p {
-  margin: 0 0 6px;
-  font-size: var(--text-sm);
-  color: var(--text-secondary);
-  line-height: 1.55;
-}
-
-.vh-empty-note {
-  color: var(--warn) !important;
-  font-weight: 600;
-}
-
-.vh-viewport-footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
-.vh-mesh-meta {
-  font-variant-numeric: tabular-nums;
-}
-
 .vh-side-content {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px 12px 18px;
+  gap: var(--space-3);
+  padding: 0 var(--space-3) var(--space-5);
 }
 
-.vh-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 10px 12px;
-  box-shadow: var(--shadow-xs);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.vh-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.vh-card-header h4 {
-  margin: 0;
-  font-size: var(--text-sm);
-  color: var(--text-primary);
-}
-
-.vh-badge {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  white-space: nowrap;
-}
-
-.vh-badge.ok {
-  background: var(--ok-soft);
-  color: var(--ok-strong);
-}
-
-.vh-badge.warn {
-  background: var(--warn-soft);
-  color: var(--warn-strong);
-  border: 1px solid var(--warn-border);
-}
-
-.vh-muted-text {
-  margin: 0;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-  line-height: 1.5;
+.vh-side-card {
+  gap: var(--space-2);
 }
 
 .vh-table {
@@ -1781,7 +1023,7 @@ function formatSignedMm(val: number | null): string {
 
 .vh-table th,
 .vh-table td {
-  padding: 5px 6px;
+  padding: 6px 6px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: right;
 }
@@ -1795,39 +1037,15 @@ function formatSignedMm(val: number | null): string {
 .vh-text-warn {
   color: var(--warn-strong);
   font-weight: 700;
-  background: var(--warn-soft);
 }
 
 .vh-cross-view-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 10px;
+  gap: 4px 10px;
   font-size: var(--text-xs);
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-}
-
-.vh-warnings-list {
-  margin: 0;
-  padding-left: 16px;
-  font-size: var(--text-xs);
-  color: var(--warn-strong);
-  background: var(--warn-soft);
-  border: 1px solid var(--warn-border);
-  border-radius: var(--radius-sm);
-  padding-top: 6px;
-  padding-bottom: 6px;
-  padding-right: 8px;
-}
-
-.vh-yellow-banner {
-  background: var(--warn-soft);
-  border: 1px solid var(--warn-border);
-  color: var(--warn-strong);
-  border-radius: var(--radius-sm);
-  padding: 7px 10px;
-  font-size: var(--text-xs);
-  line-height: 1.45;
 }
 
 .vh-layer-rows {
@@ -1842,21 +1060,21 @@ function formatSignedMm(val: number | null): string {
   border: 1px solid var(--border);
   background: var(--bg-app);
   border-radius: var(--radius-md);
-  padding: 7px 9px;
+  padding: 8px 10px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.vh-layer-row:hover {
+  border-color: var(--border-strong);
 }
 
 .vh-layer-row.selected {
   border-color: var(--accent);
   background: var(--accent-soft);
-}
-
-.vh-layer-row.warning {
-  border-color: var(--warn-border);
-  background: var(--warn-soft);
 }
 
 .vh-layer-row-top {
@@ -1878,24 +1096,6 @@ function formatSignedMm(val: number | null): string {
   color: var(--text-secondary);
 }
 
-.vh-dev-pill {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  font-variant-numeric: tabular-nums;
-}
-
-.vh-dev-pill.ok {
-  background: var(--ok-soft);
-  color: var(--ok-strong);
-}
-
-.vh-dev-pill.warn {
-  background: var(--warn-soft);
-  color: var(--warn-strong);
-}
-
 .vh-layer-row-sub {
   display: flex;
   justify-content: space-between;
@@ -1906,18 +1106,12 @@ function formatSignedMm(val: number | null): string {
   font-variant-numeric: tabular-nums;
 }
 
-.vh-layer-row-warn {
-  font-size: var(--text-xs);
-  color: var(--warn-strong);
-  font-weight: 600;
-}
-
 .vh-overlay-box {
   border-top: 1px solid var(--border-subtle);
-  padding-top: 8px;
+  padding-top: 10px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .vh-overlay-header {
@@ -1926,6 +1120,16 @@ function formatSignedMm(val: number | null): string {
   justify-content: space-between;
   gap: 6px;
   font-size: var(--text-xs);
+}
+
+.vh-selected-warn-note {
+  font-size: var(--text-xs);
+  color: var(--warn-strong);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  line-height: 1.45;
 }
 
 .vh-overlay-svg {
@@ -1954,11 +1158,11 @@ function formatSignedMm(val: number | null): string {
 }
 
 .leg-hull {
-  background: var(--info);
+  background: #2563eb;
 }
 
 .leg-exp {
-  border-top: 2px dashed var(--ok);
+  border-top: 2px dashed #0d9488;
   height: 0;
 }
 

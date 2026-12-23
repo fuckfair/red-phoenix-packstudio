@@ -51,6 +51,8 @@ export interface ScanPreviewMesh {
   preview_vertex_count: number;
   preview_triangle_count: number;
   is_decimated: boolean;
+  decimation_method?: "none" | "voxel_clustering" | "stride_fallback";
+  decimation_warning?: string | null;
   center_offset_mm: [number, number, number];
 }
 

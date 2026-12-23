@@ -264,6 +264,87 @@ class TestMeshRepair(unittest.TestCase):
             self.assertFalse(prev_flip_posed["after"]["is_watertight"])
             self.assertEqual(prev_flip_posed["after"]["boundary_edges"], 48)
 
+    def test_unposed_medium_mouth_open_vessels_never_mistakenly_filled(self) -> None:
+        """Medium-mouth (42%-45% of belly) unposed open vessels must NOT have their mouth sealed."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Case 1: Open-mouth Meiping vase (mouth = 42% of belly) with turntable bottom hole (56% of belly)
+            mv, mf, mmeta = build_bottle_mesh(120.0, 120.0, 240.0, radial_segments=48, num_rings=16)
+            mtags = mmeta["face_tags"]
+            # Remove BOTH top cap (medium open mouth, 42%) AND bottom cap (turntable hole, 56%)
+            open_meiping_f = mf[
+                np.array([reg == "side" for reg, _, _ in mtags], dtype=bool)
+            ]
+
+            for label, angles in (
+                ("upright_unposed", (0.0, 0.0, 0.0)),
+                ("tilted_unposed", (38.0, -22.0, 15.0)),
+                ("upside_down_unposed", (180.0, 0.0, 0.0)),
+            ):
+                rot = rotation_matrix_from_xyz_deg(*angles)
+                path = _write_indexed_stl(root / f"meiping_open_{label}.stl", mv @ rot.T, open_meiping_f)
+                prev = preview_repair_scan_model(
+                    str(path), include_preview=False, has_confirmed_pose=False
+                )
+                self.assertEqual(prev["pose_aware_mode"], "unposed_conservative", label)
+                self.assertEqual(prev["delta"]["open_mouth_skipped_count"], 1, f"{label}: {prev['holes']}")
+                self.assertEqual(prev["delta"]["filled_hole_count"], 1, f"{label}: {prev['holes']}")
+                self.assertFalse(prev["after"]["is_watertight"], label)
+                self.assertEqual(prev["after"]["boundary_edges"], 48, label)
+                skipped_mouths = [h for h in prev["holes"] if h["status"] == "skipped" and h["is_open_mouth"]]
+                self.assertEqual(len(skipped_mouths), 1, label)
+                self.assertIn(UNPOSED_CONSERVATIVE_NOTE, skipped_mouths[0]["reason"])
+
+            # Case 2: Straight-necked medium-mouth ceramic jar (mouth = 45% of belly, closed bottom)
+            n_theta = 48
+            thetas = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+            jar_profile = [
+                (0.00, 0.52),
+                (0.08, 0.62),
+                (0.22, 0.84),
+                (0.42, 0.98),
+                (0.56, 1.00),
+                (0.72, 0.88),
+                (0.84, 0.60),
+                (0.90, 0.45),
+                (0.95, 0.45),
+                (1.00, 0.45),
+            ]
+            jar_rings = [
+                np.column_stack(
+                    [65.0 * rf * np.cos(thetas), 65.0 * rf * np.sin(thetas), np.full(n_theta, zf * 190.0)]
+                )
+                for zf, rf in jar_profile
+            ]
+            jar_v = np.vstack(jar_rings + [np.array([[0.0, 0.0, 0.0]])])
+            bot_c = len(jar_profile) * n_theta
+            jar_faces: list[tuple[int, int, int]] = []
+            for r in range(len(jar_profile) - 1):
+                b0, b1 = r * n_theta, (r + 1) * n_theta
+                for s in range(n_theta):
+                    sn = (s + 1) % n_theta
+                    jar_faces.append((b0 + s, b0 + sn, b1 + sn))
+                    jar_faces.append((b0 + s, b1 + sn, b1 + s))
+            for s in range(n_theta):
+                sn = (s + 1) % n_theta
+                jar_faces.append((bot_c, sn, s))
+            jar_f = np.asarray(jar_faces, dtype=np.int64)
+
+            for label, angles in (
+                ("jar_tilted", (45.0, 30.0, -10.0)),
+                ("jar_upside_down", (180.0, 5.0, 0.0)),
+            ):
+                rot = rotation_matrix_from_xyz_deg(*angles)
+                jpath = _write_indexed_stl(root / f"{label}.stl", jar_v @ rot.T, jar_f)
+                prev_j = preview_repair_scan_model(
+                    str(jpath), include_preview=False, has_confirmed_pose=False
+                )
+                self.assertEqual(prev_j["delta"]["open_mouth_skipped_count"], 1, f"{label}: {prev_j['holes']}")
+                self.assertEqual(prev_j["delta"]["filled_hole_count"], 0, f"{label}: {prev_j['holes']}")
+                self.assertFalse(prev_j["after"]["is_watertight"], label)
+                self.assertEqual(prev_j["after"]["boundary_edges"], n_theta, label)
+
     def test_post_check_rollback_on_non_manifold_and_self_intersection(self) -> None:
         """Medium-risk a): Holes whose DP patch adds non-manifold edges or self-intersections are rolled back."""
         with tempfile.TemporaryDirectory() as td:
