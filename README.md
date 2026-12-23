@@ -77,10 +77,12 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片 / 三�
 
 | 组件 | 锁定版本 | 用途 |
 | --- | --- | --- |
-| `packstudio-sidecar` | `1.2.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合、三视图剖面与近似 3D、三维扫描模型解析/单位校验/非破坏式摆正/Z 轴分层切片、分层、整板/多任务排版、箱体装载、品牌 Logo 与矢量 PDF、作业单/标签 PDF、外协包 ZIP 与 DXF 导出） |
+| `packstudio-sidecar` | `1.2.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合、三视图剖面与近似 3D、三维扫描模型解析/单位校验/网格修复/非破坏式摆正/Z 轴分层切片、分层、整板/多任务排版、箱体装载、品牌 Logo 与矢量 PDF、作业单/标签 PDF、外协包 ZIP 与 DXF 导出） |
 | `ezdxf` | `1.4.5` | R2010 DXF 毫米图纸生成（`CUT` 闭合多段线 / `MARK` 标记 / `DIM` 尺寸标注） |
 | `opencv-python-headless` | `5.1.0.95` | 图像读取、ArUco 标记生成与检测（`cv2.aruco`）、透视校正、阈值分割、轮廓提取与距离变换 |
-| `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合与误差验证 |
+| `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合、边界环补洞与误差验证 |
+| `trimesh` | `5.2.6` | 三维扫描网格拓扑清理、连通分量拆分与绕序修复（MIT 协议，纯 Python 零动态库） |
+| `networkx` | `3.7` | 网格连通分量图分析与绕序一致性支持（BSD-3-Clause 协议，纯 Python 零动态库） |
 | `hatchling`（build-system） | `1.29.0` | Python 包构建后端 |
 
 ## 目录结构
@@ -92,6 +94,7 @@ red-phoenix-packstudio/
 │       └── ci.yml                    # GitHub Actions CI：PR 验证前端/Rust/Python 测试及 Windows+macOS 打包构建；打 v* tag 产出安装包制品并发布 Release
 ├── AGENTS.md                         # Agent / 协作者工作约定（WIP=1、不提交、单位 mm）
 ├── LICENSE                           # PolyForm Noncommercial License 1.0.0（仅限非商业用途）
+├── THIRD_PARTY_LICENSES.md           # 随包第三方依赖许可证声明（含 trimesh MIT、networkx BSD-3-Clause）
 ├── README.md                         # 项目说明、当前版本功能、锁定版本、目录结构、本地启动与打包/CI 验证命令
 ├── docs/
 │   ├── acceptance-v1.md              # 一期全流程验收清单（可勾选、可记实测值）
@@ -179,7 +182,8 @@ red-phoenix-packstudio/
 │   │   ├── 0016_scan_models.sql      # 扫描模型版本与监听配置
 │   │   ├── 0017_scan_equipment.sql   # 三维扫描仪设备档案预置（POP 4 等 5 款）
 │   │   ├── 0018_scan_model_pose.sql  # 扫描模型非破坏式摆正姿态（XYZ 旋转角与摆正后尺寸 mm）
-│   │   └── 0019_capture_mode.sql     # 任务取型模式持久化（photo / scan）
+│   │   ├── 0019_capture_mode.sql     # 任务取型模式持久化（photo / scan）
+│   │   └── 0020_scan_model_repair.sql # 扫描模型非破坏式网格修复元数据与版本血缘
 │   └── src/
 │       ├── main.rs                   # 桌面可执行文件入口
 │       ├── lib.rs                    # Tauri 初始化、应用信息/会话/备份/恢复/任务/取型/材料/设备/DXF 命令注册与集成/崩溃恢复测试
@@ -207,6 +211,7 @@ red-phoenix-packstudio/
     │   ├── profile.py                # 三视图高度剖面提取与逐层缩放分配
     │   ├── visual_hull.py            # 三视图视觉外壳体素雕刻、近似 3D 网格与 STL 导出、层截面偏差校验
     │   ├── scan_model.py             # STL/OBJ/PLY 解析、单位异常检测、包围盒核对与演示瓶体 STL 生成
+    │   ├── mesh_repair.py            # 扫描模型拓扑体检与非破坏式保守网格修复（重复/退化面清理、浮空碎片过滤与分体保护、法线统一、闭合洞补洞）
     │   ├── mesh_pose.py              # 扫描模型非破坏式摆正（PCA 自动建议、三点定底面与共享旋转变换）
     │   ├── mesh_slice.py             # 摆正后扫描模型 Z 轴分层切片与最大外轮廓并集生成（mm）
     │   ├── brand_logo.py             # 矢量品牌 Logo 路径与 PDF 绘制
@@ -301,7 +306,7 @@ npm run tauri dev
 
 ## 本地打包安装包（macOS `.dmg` / Windows `.msi` + `.exe`）
 
-PackStudio 打包时会自动通过 `npm run bundle:sidecar` 将 `uv` 托管的可重定位 Python `3.13.17` 独立运行时、锁定依赖（OpenCV / NumPy / ezdxf / fontTools）及 `packstudio_sidecar` 打包进 Tauri 资源目录 `sidecar-runtime/`，安装后双击图标即可直接使用，**不依赖目标机器本机 Python 或 Node.js 环境**。
+PackStudio 打包时会自动通过 `npm run bundle:sidecar` 将 `uv` 托管的可重定位 Python `3.13.17` 独立运行时、锁定依赖（OpenCV / NumPy / ezdxf / fontTools / trimesh / networkx）及 `packstudio_sidecar` 打包进 Tauri 资源目录 `sidecar-runtime/`，安装后双击图标即可直接使用，**不依赖目标机器本机 Python 或 Node.js 环境**。
 
 ```bash
 # macOS 产出 .dmg 与 .app（位于 src-tauri/target/release/bundle/dmg/）
@@ -368,4 +373,4 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ## 许可协议
 
-本项目采用 [PolyForm Noncommercial License 1.0.0](./LICENSE) 协议发布：**仅限非商业用途使用，禁止任何形式的商业使用；如需用于商业用途，请另行联系作者获取商业授权。** 完整条款详见根目录 [LICENSE](./LICENSE) 文件。
+本项目采用 [PolyForm Noncommercial License 1.0.0](./LICENSE) 协议发布：**仅限非商业用途使用，禁止任何形式的商业使用；如需用于商业用途，请另行联系作者获取商业授权。** 完整条款详见根目录 [LICENSE](./LICENSE) 文件；随包分发的第三方开源组件许可证声明见 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)。

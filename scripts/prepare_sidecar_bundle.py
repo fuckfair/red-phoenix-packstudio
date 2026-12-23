@@ -2,9 +2,9 @@
 """Prepare a self-contained Python sidecar runtime bundle for Tauri packaging.
 
 Copies the relocatable uv-managed standalone Python 3.13 runtime, locked
-site-packages (OpenCV, NumPy, ezdxf, fontTools), and ``packstudio_sidecar``
-into ``src-tauri/resources/sidecar-runtime/`` so installed Windows/macOS apps
-run with zero system Python or Node.js dependency.
+site-packages (OpenCV, NumPy, ezdxf, fontTools, trimesh, networkx), and
+``packstudio_sidecar`` into ``src-tauri/resources/sidecar-runtime/`` so
+installed Windows/macOS apps run with zero system Python or Node.js dependency.
 """
 
 from __future__ import annotations
@@ -280,6 +280,7 @@ def _smoke_test_bundle(py_bin: Path, launcher: Path) -> dict:
     clean_env: dict[str, str] = {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
     }
     # Preserve minimal OS vars required by Windows/macOS dynamic loaders
     for key in (
@@ -316,7 +317,7 @@ def _smoke_test_bundle(py_bin: Path, launcher: Path) -> dict:
     ) + "\n"
 
     proc = subprocess.run(
-        [str(py_bin), "-I", "-u", str(launcher)],
+        [str(py_bin), "-I", "-B", "-u", str(launcher)],
         input=requests,
         text=True,
         encoding="utf-8",
@@ -347,18 +348,19 @@ def _smoke_test_bundle(py_bin: Path, launcher: Path) -> dict:
     if abs(px_per_mm - 5.0) > 1e-6:
         raise RuntimeError(f"Unexpected calibrate_scale result: {px_per_mm}")
 
-    # Verify bundled OpenCV ArUco, ezdxf, numpy, fontTools all import cleanly in isolated mode
+    # Verify bundled OpenCV ArUco, ezdxf, numpy, fontTools, trimesh, networkx all import cleanly in isolated mode
     import_check = subprocess.run(
         [
             str(py_bin),
             "-I",
+            "-B",
             "-c",
             (
                 "import sys; "
                 f"sys.path.insert(0, {str(launcher.parent / 'site-packages')!r}); "
-                "import cv2, numpy, ezdxf, fontTools; "
+                "import cv2, numpy, ezdxf, fontTools, trimesh, networkx; "
                 "assert hasattr(cv2, 'aruco'), 'cv2.aruco missing'; "
-                "print('IMPORTS_OK', cv2.__version__, numpy.__version__, ezdxf.__version__)"
+                "print('IMPORTS_OK', cv2.__version__, numpy.__version__, ezdxf.__version__, trimesh.__version__, networkx.__version__)"
             ),
         ],
         text=True,
@@ -382,6 +384,54 @@ def _dir_size_mb(root: Path) -> float:
         if p.is_file() and not p.is_symlink():
             total += p.stat().st_size
     return total / (1024.0 * 1024.0)
+
+
+def _collect_bundled_packages(site_packages_dir: Path) -> list[dict[str, str]]:
+    """Inspect bundled dist-info metadata for package inventory & license manifest."""
+    packages: list[dict[str, str]] = []
+    for dist_info in sorted(site_packages_dir.glob("*.dist-info")):
+        meta_file = dist_info / "METADATA"
+        if not meta_file.is_file():
+            continue
+        name = ""
+        version = ""
+        license_expr = ""
+        license_line = ""
+        for raw_line in meta_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not raw_line.strip():
+                break
+            if raw_line.startswith("Name: "):
+                name = raw_line[6:].strip()
+            elif raw_line.startswith("Version: "):
+                version = raw_line[9:].strip()
+            elif raw_line.startswith("License-Expression: "):
+                license_expr = raw_line[20:].strip()
+            elif raw_line.startswith("License: "):
+                license_line = raw_line[9:].strip()
+        if name:
+            packages.append(
+                {
+                    "name": name,
+                    "version": version,
+                    "license": license_expr or license_line or "See dist-info",
+                }
+            )
+    return packages
+
+
+def _verify_pure_python_packages(site_packages_dir: Path, package_dirs: tuple[str, ...]) -> None:
+    """Assert that newly added pure-Python mesh repair packages ship zero native shared libraries."""
+    native_exts = (".so", ".dylib", ".dll", ".pyd")
+    found: list[str] = []
+    for pkg in package_dirs:
+        pkg_dir = site_packages_dir / pkg
+        if not pkg_dir.is_dir():
+            raise RuntimeError(f"Expected bundled package directory missing: {pkg_dir}")
+        for f in pkg_dir.rglob("*"):
+            if f.is_file() and f.suffix.lower() in native_exts:
+                found.append(str(f.relative_to(site_packages_dir)))
+    if found:
+        raise RuntimeError(f"Unexpected native shared libraries in pure-Python packages: {found}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -418,7 +468,12 @@ def main(argv: list[str] | None = None) -> int:
     _clean_directory(output_dir, keep_gitkeep=True)
     py_bin = _copy_python_runtime(base_prefix, output_dir / "python")
     _copy_site_packages(site_packages, output_dir / "site-packages")
+    _verify_pure_python_packages(output_dir / "site-packages", ("trimesh", "networkx"))
     _copy_sidecar_app(sidecar_dir, output_dir / "app")
+
+    licenses_doc = repo_root / "THIRD_PARTY_LICENSES.md"
+    if licenses_doc.is_file():
+        shutil.copy2(licenses_doc, output_dir / "THIRD_PARTY_LICENSES.md")
 
     launcher = output_dir / "run_sidecar.py"
     launcher.write_text(RUN_SIDECAR_TEMPLATE, encoding="utf-8")
@@ -426,6 +481,8 @@ def main(argv: list[str] | None = None) -> int:
     # Read canonical version from packstudio_sidecar
     sys.path.insert(0, str(sidecar_dir))
     from packstudio_sidecar import PROTOCOL_VERSION, SERVICE_NAME, __version__
+
+    bundled_packages = _collect_bundled_packages(output_dir / "site-packages")
 
     manifest = {
         "service": SERVICE_NAME,
@@ -436,6 +493,8 @@ def main(argv: list[str] | None = None) -> int:
         "arch": platform.machine(),
         "python_relpath": str(py_bin.relative_to(output_dir)).replace("\\", "/"),
         "entrypoint": "run_sidecar.py",
+        "bundled_packages": bundled_packages,
+        "license_notice_file": "THIRD_PARTY_LICENSES.md" if licenses_doc.is_file() else "",
     }
     (output_dir / "bundle_manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",

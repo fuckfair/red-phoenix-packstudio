@@ -3,8 +3,14 @@ use serde_json::{json, Value};
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const DEFAULT_SIDECAR_RPC_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_MESH_REPAIR_TIMEOUT_SECS: u64 = 60;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -69,7 +75,7 @@ struct SidecarResponse {
 struct RunningSidecar {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: Receiver<Result<String, String>>,
     next_id: u64,
 }
 
@@ -131,10 +137,31 @@ impl RunningSidecar {
             .take()
             .ok_or_else(|| "failed to acquire sidecar stdout".to_string())?;
 
+        // Dedicated reader thread enables cross-platform recv_timeout without blocking forever.
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(format!("failed to read from sidecar stdout: {err}")));
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout_rx: rx,
             next_id: 1,
         })
     }
@@ -143,20 +170,26 @@ impl RunningSidecar {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn call(&mut self, method: &str, params: Option<Value>) -> Result<Value, String> {
-        self.call_internal(method, params, false, &mut |_, _| {})
+    fn call(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.call_internal(method, params, false, timeout, &mut |_, _| {})
     }
 
     fn call_with_progress<F>(
         &mut self,
         method: &str,
         params: Option<Value>,
+        timeout: Duration,
         mut on_progress: F,
     ) -> Result<Value, String>
     where
         F: FnMut(u32, &str),
     {
-        self.call_internal(method, params, true, &mut on_progress)
+        self.call_internal(method, params, true, timeout, &mut on_progress)
     }
 
     fn call_internal(
@@ -164,6 +197,7 @@ impl RunningSidecar {
         method: &str,
         params: Option<Value>,
         stream_progress: bool,
+        timeout: Duration,
         on_progress: &mut dyn FnMut(u32, &str),
     ) -> Result<Value, String> {
         let req_id = self.next_id;
@@ -195,16 +229,29 @@ impl RunningSidecar {
             .and_then(|_| self.stdin.flush())
             .map_err(|err| format!("failed to write to sidecar stdin: {err}"))?;
 
+        let deadline = Instant::now() + timeout;
         loop {
-            let mut response_line = String::new();
-            let bytes = self
-                .stdout
-                .read_line(&mut response_line)
-                .map_err(|err| format!("failed to read from sidecar stdout: {err}"))?;
-
-            if bytes == 0 {
-                return Err("Python sidecar closed stdout unexpectedly".to_string());
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "SIDECAR_TIMEOUT: 几何计算超时（超过 {} 秒），模型面数可能过大或拓扑异常，请先适当抽稀后重试。",
+                    timeout.as_secs().max(1)
+                ));
             }
+
+            let response_line = match self.stdout_rx.recv_timeout(remaining) {
+                Ok(Ok(ln)) => ln,
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "SIDECAR_TIMEOUT: 几何计算超时（超过 {} 秒），模型面数可能过大或拓扑异常，请先适当抽稀后重试。",
+                        timeout.as_secs().max(1)
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("Python sidecar closed stdout unexpectedly".to_string());
+                }
+            };
 
             let trimmed = response_line.trim();
             if trimmed.is_empty() {
@@ -254,12 +301,16 @@ impl RunningSidecar {
         }
     }
 
-    fn shutdown(&mut self) {
-        let _ = self.call("shutdown", None);
+    fn force_kill(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.call("shutdown", None, Duration::from_secs(3));
+        self.force_kill();
     }
 }
 
@@ -321,6 +372,15 @@ impl SidecarManager {
     }
 
     pub fn call(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        self.call_with_timeout(method, params, Duration::from_secs(DEFAULT_SIDECAR_RPC_TIMEOUT_SECS))
+    }
+
+    pub fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let mut guard = self
             .inner
             .process
@@ -336,11 +396,22 @@ impl SidecarManager {
             *guard = Some(RunningSidecar::spawn(&self.inner.launch_config)?);
         }
 
-        let proc = guard
-            .as_mut()
-            .ok_or_else(|| "sidecar process unavailable".to_string())?;
+        let res = {
+            let proc = guard
+                .as_mut()
+                .ok_or_else(|| "sidecar process unavailable".to_string())?;
+            proc.call(method, params, timeout)
+        };
 
-        proc.call(method, params)
+        // If the RPC timed out, kill and drop the wedged sidecar so the next call respawns cleanly.
+        if let Err(ref err) = res {
+            if err.starts_with("SIDECAR_TIMEOUT:") {
+                if let Some(mut stale) = guard.take() {
+                    stale.force_kill();
+                }
+            }
+        }
+        res
     }
 
     pub fn call_with_progress<F>(
@@ -367,11 +438,21 @@ impl SidecarManager {
             *guard = Some(RunningSidecar::spawn(&self.inner.launch_config)?);
         }
 
-        let proc = guard
-            .as_mut()
-            .ok_or_else(|| "sidecar process unavailable".to_string())?;
-
-        proc.call_with_progress(method, params, on_progress)
+        let timeout = Duration::from_secs(DEFAULT_SIDECAR_RPC_TIMEOUT_SECS);
+        let res = {
+            let proc = guard
+                .as_mut()
+                .ok_or_else(|| "sidecar process unavailable".to_string())?;
+            proc.call_with_progress(method, params, timeout, on_progress)
+        };
+        if let Err(ref err) = res {
+            if err.starts_with("SIDECAR_TIMEOUT:") {
+                if let Some(mut stale) = guard.take() {
+                    stale.force_kill();
+                }
+            }
+        }
+        res
     }
 
     pub fn get_version(&self) -> Result<SidecarVersionInfo, String> {
@@ -1086,6 +1167,39 @@ impl SidecarManager {
         self.call("generate_scan_model_layer_plan", Some(params))
     }
 
+    fn mesh_repair_timeout() -> Duration {
+        let secs = env::var("PACKSTUDIO_REPAIR_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MESH_REPAIR_TIMEOUT_SECS);
+        Duration::from_secs(secs)
+    }
+
+    pub fn inspect_scan_mesh_health(&self, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(
+            "inspect_scan_mesh_health",
+            Some(params),
+            Self::mesh_repair_timeout(),
+        )
+    }
+
+    pub fn preview_repair_scan_model(&self, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(
+            "preview_repair_scan_model",
+            Some(params),
+            Self::mesh_repair_timeout(),
+        )
+    }
+
+    pub fn repair_scan_mesh_to_file(&self, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(
+            "repair_scan_mesh_to_file",
+            Some(params),
+            Self::mesh_repair_timeout(),
+        )
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {
@@ -1687,6 +1801,34 @@ mod tests {
                 .contains("近似模型-三视图生成-非测量级")
         );
         let _ = std::fs::remove_file(&actual_stl_path);
+
+        manager.shutdown();
+    }
+
+    #[test]
+    fn sidecar_timeout_returns_chinese_error_and_recovers_cleanly() {
+        let sidecar_dir = resolve_sidecar_dir();
+        let manager = SidecarManager::new(sidecar_dir);
+
+        // Warm up once
+        let first = manager.get_version().expect("initial version ok");
+        assert!(first.pid > 0);
+
+        // Force an immediate zero-duration timeout to verify Chinese timeout error & auto-kill
+        let err = manager
+            .call_with_timeout("version", None, Duration::from_nanos(1))
+            .expect_err("1ns timeout should trigger SIDECAR_TIMEOUT");
+        assert!(
+            err.starts_with("SIDECAR_TIMEOUT:") && err.contains("几何计算超时"),
+            "unexpected timeout error: {err}"
+        );
+
+        // Subsequent call must cleanly respawn a healthy sidecar process
+        let recovered = manager
+            .get_version()
+            .expect("sidecar should respawn cleanly after timeout");
+        assert!(recovered.pid > 0);
+        assert_ne!(recovered.pid, first.pid);
 
         manager.shutdown();
     }
