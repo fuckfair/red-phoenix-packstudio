@@ -4,6 +4,7 @@ import ActionButton from "./ActionButton.vue";
 import ScanModel3DViewer from "./ScanModel3DViewer.vue";
 import { runAsyncTask } from "../lib/asyncTask";
 import {
+  applyRepairScanModel,
   applyScanModelThreePointPose,
   computeDimensionComparison,
   computePoseDeltaMatrix,
@@ -18,18 +19,24 @@ import {
   importDemoBottleScanModel,
   importTaskScanModel,
   inspectScanModelFile,
+  inspectScanModelHealth,
   listTaskScanModels,
   loadScanModelPreview,
   pickScanModelFile,
+  previewRepairScanModel,
   resetScanModelPose,
+  revertScanModelRepair,
   saveScanModelPose,
   SCAN_DIM_DEVIATION_WARN_MM,
   setActiveTaskScanModel,
   suggestScanModelPose,
+  type PreviewRepairScanModelResponse,
+  type ScanMeshHealthReport,
   type ScanModelBboxMm,
   type ScanModelInspectPayload,
   type ScanModelInspectResponse,
   type ScanModelPoseSuggestion,
+  type ScanRepairOptions,
   type GenerateScanModelLayerPlanResponse,
   type ScanPreviewMesh,
   type TaskScanModel,
@@ -68,6 +75,7 @@ const isWorkbench = computed<boolean>(() => props.layout === "workbench");
 const emit = defineEmits<{
   (e: "db-updated"): void;
   (e: "model-updated", model?: TaskScanModel): void;
+  (e: "layers-invalidated"): void;
   (
     e: "layer-plan-generated",
     payload: { response: GenerateScanModelLayerPlanResponse; model: TaskScanModel }
@@ -176,6 +184,10 @@ async function loadSliceMaterials(): Promise<void> {
 
 async function handleGenerateScanLayerPlan(): Promise<void> {
   if (!activeModel.value || props.isLocked || generatingSliceLayers.value) return;
+  if (hasUnconfirmedRepairPreview.value) {
+    errorMessage.value = "当前修复预览尚未确认，不能直接生成分层；请先在第 1 步确认应用或放弃预览。";
+    return;
+  }
   const thickness = Number(sliceThicknessMm.value);
   const gap = Number(sliceGapMm.value);
   if (!Number.isFinite(thickness) || thickness <= 0) {
@@ -239,6 +251,285 @@ async function loadScannerProfiles(): Promise<void> {
   const profiles = await listScannerEquipment();
   scannerProfiles.value = profiles;
   scannerModelInput.value = pickDefaultScannerModel(profiles, scannerModelInput.value);
+}
+
+// Non-destructive two-stage mesh repair state (never rewrites original file)
+const meshHealth = ref<ScanMeshHealthReport | null>(null);
+const inspectingHealth = ref<boolean>(false);
+const repairPreviewResp = ref<PreviewRepairScanModelResponse | null>(null);
+const repairPreviewMode = ref<"before" | "after">("after");
+const previewingRepair = ref<boolean>(false);
+const applyingRepair = ref<boolean>(false);
+const revertingRepair = ref<boolean>(false);
+const repairOptions = ref<ScanRepairOptions>({
+  remove_duplicates_and_degenerates: true,
+  remove_floating_fragments: true,
+  fix_normals: true,
+  fill_holes: true,
+  fill_open_mouth: false,
+  max_hole_edges: 256,
+});
+
+const hasUnconfirmedRepairPreview = computed<boolean>(() => Boolean(repairPreviewResp.value));
+
+const activeModelRepairSummary = computed<{
+  filled_hole_count: number;
+  removed_fragment_count: number;
+  filled_hole_area_mm2: number;
+  is_watertight: boolean;
+} | null>(() => {
+  const raw = activeModel.value?.repair_summary_json;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      delta?: {
+        filled_hole_count?: number;
+        removed_fragment_count?: number;
+        filled_hole_area_mm2?: number;
+      };
+      after?: { is_watertight?: boolean };
+    };
+    return {
+      filled_hole_count: Number(parsed?.delta?.filled_hole_count ?? 0),
+      removed_fragment_count: Number(parsed?.delta?.removed_fragment_count ?? 0),
+      filled_hole_area_mm2: Number(parsed?.delta?.filled_hole_area_mm2 ?? 0),
+      is_watertight: Boolean(parsed?.after?.is_watertight),
+    };
+  } catch {
+    return null;
+  }
+});
+
+const repairStatusPill = computed<{ cls: string; text: string }>(() => {
+  if (repairPreviewResp.value) {
+    return { cls: "pill-warn", text: "预览待确认" };
+  }
+  if (activeModel.value?.is_repaired) {
+    return { cls: "pill-ok", text: "已修复" };
+  }
+  if (inspectingHealth.value) {
+    return { cls: "pill-neutral", text: "检查中…" };
+  }
+  if (meshHealth.value?.needs_repair) {
+    return { cls: "pill-warn", text: "发现待修复问题" };
+  }
+  if (meshHealth.value) {
+    return { cls: "pill-ok", text: "模型完整" };
+  }
+  return { cls: "pill-neutral", text: "待检查" };
+});
+
+const repairViewerMesh = computed<ScanPreviewMesh | null>(() => {
+  const prev = repairPreviewResp.value?.preview;
+  if (!prev) return null;
+  return repairPreviewMode.value === "before" ? prev.before_preview_mesh : prev.preview_mesh;
+});
+
+const repairViewerBbox = computed<ScanModelBboxMm | null>(() => {
+  const prev = repairPreviewResp.value?.preview;
+  if (!prev) return null;
+  return repairPreviewMode.value === "before" ? prev.before.bbox_mm : prev.after.bbox_mm;
+});
+
+const repairViewerFilledHoles = computed<ScanPreviewMesh | null>(() => {
+  const prev = repairPreviewResp.value?.preview;
+  if (!prev || repairPreviewMode.value !== "after") return null;
+  return prev.highlight_overlays?.filled_holes_mesh ?? null;
+});
+
+const repairViewerRemovedFragments = computed<ScanPreviewMesh | null>(() => {
+  const prev = repairPreviewResp.value?.preview;
+  if (!prev) return null;
+  return repairPreviewMode.value === "before"
+    ? (prev.highlight_overlays?.before_removed_fragments_mesh ??
+        prev.highlight_overlays?.removed_fragments_mesh ??
+        null)
+    : (prev.highlight_overlays?.removed_fragments_mesh ?? null);
+});
+
+const repairNeedsDownstreamWarning = computed<boolean>(() => {
+  if (!repairPreviewResp.value) return false;
+  return Boolean(
+    repairPreviewResp.value.downstream_warning?.requires_redo ||
+      hasSavedPose.value ||
+      props.hasLayerPlan
+  );
+});
+
+const repairDownstreamWarningText = computed<string>(() => {
+  if (repairPreviewResp.value?.downstream_warning?.message) {
+    return repairPreviewResp.value.downstream_warning.message;
+  }
+  if (hasSavedPose.value && props.hasLayerPlan) {
+    return "当前任务已有摆正姿态和分层设计，确认应用修复后二者将失效，需要重新摆正并生成分层。";
+  }
+  if (hasSavedPose.value) {
+    return "当前任务已有摆正姿态，确认应用修复后原有摆正将失效，需要重新摆正。";
+  }
+  if (props.hasLayerPlan) {
+    return "当前任务已有分层设计，确认应用修复后原有分层将失效，需要重新生成分层。";
+  }
+  return "";
+});
+
+async function loadMeshHealthForModel(modelId: number): Promise<void> {
+  inspectingHealth.value = true;
+  meshHealth.value = null;
+  try {
+    const report = await inspectScanModelHealth(modelId);
+    if (activeModel.value?.id === modelId) {
+      meshHealth.value = report;
+    }
+  } catch {
+    meshHealth.value = null;
+  } finally {
+    inspectingHealth.value = false;
+  }
+}
+
+async function handlePreviewMeshRepair(): Promise<void> {
+  if (!activeModel.value || props.isLocked || previewingRepair.value || applyingRepair.value) return;
+  const modelId = activeModel.value.id;
+  previewingRepair.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const clampedMaxEdges = Math.max(
+      8,
+      Math.min(512, Math.round(Number(repairOptions.value.max_hole_edges) || 256))
+    );
+    repairOptions.value.max_hole_edges = clampedMaxEdges;
+    const res = await runAsyncTask(
+      {
+        key: "scan:repair-preview",
+        label: "正在生成网格修复预览（不改动原始文件）…",
+        errorTitle: "生成修复预览失败",
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () =>
+        previewRepairScanModel({
+          model_id: modelId,
+          options: { ...repairOptions.value },
+        })
+    );
+    if (!res) return;
+    repairPreviewResp.value = res;
+    repairPreviewMode.value = "after";
+    noticeMessage.value = "已生成修复预览（尚未保存），请核对修复前后尺寸、补洞与碎片清单后再确认应用。";
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    previewingRepair.value = false;
+  }
+}
+
+function handleDiscardRepairPreview(): void {
+  if (applyingRepair.value) return;
+  repairPreviewResp.value = null;
+  repairPreviewMode.value = "after";
+  errorMessage.value = null;
+  noticeMessage.value = "已放弃修复预览，当前仍使用原模型。";
+}
+
+async function handleApplyMeshRepair(): Promise<void> {
+  if (!activeModel.value || !repairPreviewResp.value || props.isLocked || applyingRepair.value) {
+    return;
+  }
+  const modelId = activeModel.value.id;
+  applyingRepair.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await runAsyncTask(
+      {
+        key: "scan:repair-apply",
+        label: "正在保存修复版模型（原始扫描文件保持不变）…",
+        errorTitle: "应用修复版模型失败",
+        successToast: (r) => `已应用修复版模型（v${r.model.version_no}）`,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () =>
+        applyRepairScanModel({
+          model_id: modelId,
+          options: { ...repairOptions.value },
+        })
+    );
+    if (!res) return;
+    repairPreviewResp.value = null;
+    activeModel.value = res.model;
+    activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
+    models.value = await listTaskScanModels(props.taskId);
+    void loadMeshHealthForModel(res.model.id);
+    if (res.downstream_invalidated?.had_layer_plan) {
+      emit("layers-invalidated");
+    }
+    const delta = res.repair_report?.delta;
+    const summaryBits: string[] = [];
+    if (delta && delta.removed_fragment_count > 0) {
+      summaryBits.push(`清理碎片 ${delta.removed_fragment_count} 处`);
+    }
+    if (delta && delta.filled_hole_count > 0) {
+      summaryBits.push(
+        `修补破洞 ${delta.filled_hole_count} 处（${delta.filled_hole_area_mm2.toFixed(1)} mm²）`
+      );
+    }
+    const baseMsg = `已应用修复版模型（v${res.model.version_no}${summaryBits.length ? `：${summaryBits.join("、")}` : ""}），原始文件已完整保留。`;
+    noticeMessage.value = res.downstream_invalidated?.requires_redo
+      ? `${baseMsg} ${res.downstream_invalidated.message}`
+      : baseMsg;
+    emit("db-updated");
+    emit("model-updated", res.model);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    applyingRepair.value = false;
+  }
+}
+
+async function handleRevertMeshRepair(): Promise<void> {
+  if (!activeModel.value || !activeModel.value.is_repaired || props.isLocked || revertingRepair.value) {
+    return;
+  }
+  const modelId = activeModel.value.id;
+  revertingRepair.value = true;
+  errorMessage.value = null;
+  noticeMessage.value = null;
+  try {
+    const res = await runAsyncTask(
+      {
+        key: "scan:repair-revert",
+        label: "正在撤销修复并恢复原始扫描模型…",
+        errorTitle: "撤销修复失败",
+        successToast: (r) => `已恢复原始扫描模型（v${r.model.version_no}）`,
+        onError: (msg) => {
+          errorMessage.value = msg;
+        },
+      },
+      () => revertScanModelRepair(modelId)
+    );
+    if (!res) return;
+    repairPreviewResp.value = null;
+    activeModel.value = res.model;
+    activeInspect.value = res.inspect;
+    syncPoseStateFromModel(res.model);
+    models.value = await listTaskScanModels(props.taskId);
+    void loadMeshHealthForModel(res.model.id);
+    if (res.downstream_invalidated?.had_layer_plan) {
+      emit("layers-invalidated");
+    }
+    noticeMessage.value = `已撤销修复，恢复为原始模型 ${res.model.source_filename}（v${res.model.version_no}）。`;
+    emit("db-updated");
+    emit("model-updated", res.model);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    revertingRepair.value = false;
+  }
 }
 
 // Non-destructive pose state
@@ -371,6 +662,10 @@ const scanWorkflowSteps = computed<ScanWorkflowStepItem[]>(() => [
 ]);
 
 function selectScanStep(step: ScanStepKey): void {
+  if (step !== "import" && hasUnconfirmedRepairPreview.value) {
+    errorMessage.value = "当前修复预览尚未确认，不会进入摆正与分层；请先「确认应用修复」或「放弃预览」。";
+    return;
+  }
   userPickedStep.value = true;
   activeScanStep.value = step;
 }
@@ -551,12 +846,14 @@ async function loadModelsAndActivePreview(): Promise<void> {
 async function loadPreviewForModel(modelId: number): Promise<void> {
   loadingPreview.value = true;
   errorMessage.value = null;
+  repairPreviewResp.value = null;
   try {
     const res = await loadScanModelPreview(modelId);
     if (res && res.model) {
       activeModel.value = res.model;
       activeInspect.value = res.inspect;
       syncPoseStateFromModel(res.model);
+      void loadMeshHealthForModel(res.model.id);
     }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : String(err);
@@ -662,10 +959,12 @@ async function handleConfirmImport(): Promise<void> {
     if (!res) return;
     pendingInspect.value = null;
     unitChoiceConfirmed.value = false;
+    repairPreviewResp.value = null;
     activeModel.value = res.model;
     activeInspect.value = res.inspect;
     syncPoseStateFromModel(res.model);
     models.value = await listTaskScanModels(props.taskId);
+    void loadMeshHealthForModel(res.model.id);
     noticeMessage.value = `已存入任务：${res.model.source_filename}（v${res.model.version_no} · ${res.model.scanner_model} · ${res.model.length_x_mm.toFixed(1)} × ${res.model.width_y_mm.toFixed(1)} × ${res.model.height_z_mm.toFixed(1)} mm）。`;
     if (isWorkbench.value) {
       activeScanStep.value = "pose";
@@ -701,8 +1000,10 @@ async function handleImportDemoBottle(): Promise<void> {
     if (!res) return;
     activeModel.value = res.model;
     activeInspect.value = res.inspect;
+    repairPreviewResp.value = null;
     syncPoseStateFromModel(res.model);
     models.value = await listTaskScanModels(props.taskId);
+    void loadMeshHealthForModel(res.model.id);
     noticeMessage.value = `已一键导入合成瓶体演示模型：${res.model.source_filename}（预置 120.0 × 120.0 × 240.0 mm，实测包围盒 ${res.model.length_x_mm.toFixed(1)} × ${res.model.width_y_mm.toFixed(1)} × ${res.model.height_z_mm.toFixed(1)} mm，扫描仪 ${res.model.scanner_model}）。`;
     if (isWorkbench.value) {
       activeScanStep.value = "pose";
@@ -1150,6 +1451,8 @@ watch(
   () => {
     pendingInspect.value = null;
     suggestionPreview.value = null;
+    repairPreviewResp.value = null;
+    meshHealth.value = null;
     errorMessage.value = null;
     noticeMessage.value = null;
     userPickedStep.value = false;
@@ -1463,6 +1766,7 @@ onMounted(() => {
                     type="button"
                     class="btn btn-primary ml-auto"
                     data-testid="scan-next-to-pose-btn"
+                    :disabled="hasUnconfirmedRepairPreview"
                     @click="selectScanStep('pose')"
                   >
                     下一步：摆正模型 →
@@ -1493,6 +1797,343 @@ onMounted(() => {
                   一键导入演示瓶体 STL (120×120×240 mm)
                 </ActionButton>
               </div>
+
+              <!-- Mesh Repair Sub-Section inside Step 1 Import Card (non-destructive two-stage) -->
+              <section
+                v-if="activeModel"
+                class="repair-section"
+                data-testid="scan-repair-section"
+              >
+                <div class="capture-panel-head">
+                  <div>
+                    <h4 class="repair-title">网格修复</h4>
+                    <p class="capture-lead">
+                      清理破洞、浮空碎片与表面朝向问题；原始扫描文件永不改写，先看预览再确认应用。
+                    </p>
+                  </div>
+                  <span :class="repairStatusPill.cls" data-testid="scan-repair-status-pill">
+                    {{ repairStatusPill.text }}
+                  </span>
+                </div>
+
+                <!-- Health summary badges -->
+                <div v-if="meshHealth" class="repair-health-row" data-testid="scan-repair-health">
+                  <span
+                    v-for="(item, idx) in meshHealth.summary_items"
+                    :key="idx"
+                    :class="meshHealth.needs_repair ? 'pill-warn' : 'pill-ok'"
+                  >
+                    {{ item }}
+                  </span>
+                </div>
+
+                <!-- Applied repair summary bar + undo -->
+                <div
+                  v-if="activeModel.is_repaired && !repairPreviewResp"
+                  class="repair-applied-bar"
+                  data-testid="scan-repair-applied-bar"
+                >
+                  <div class="repair-applied-text">
+                    <strong>当前为已修复版本（v{{ activeModel.version_no }}）</strong>
+                    <span v-if="activeModelRepairSummary">
+                      · 清理碎片 {{ activeModelRepairSummary.removed_fragment_count }} 处 ·
+                      修补破洞 {{ activeModelRepairSummary.filled_hole_count }} 处（{{ activeModelRepairSummary.filled_hole_area_mm2.toFixed(1) }} mm²）·
+                      {{ activeModelRepairSummary.is_watertight ? "表面已封闭" : "仍有未封闭口" }}
+                    </span>
+                  </div>
+                  <ActionButton
+                    type="button"
+                    class="btn btn-subtle"
+                    data-testid="scan-repair-revert-btn"
+                    :loading="revertingRepair"
+                    loading-text="恢复中…"
+                    :disabled="isLocked || previewingRepair || applyingRepair"
+                    @click="handleRevertMeshRepair"
+                  >
+                    撤销修复，恢复原始版
+                  </ActionButton>
+                </div>
+
+                <!-- Repair options -->
+                <div class="repair-options-grid" data-testid="scan-repair-options">
+                  <label class="repair-check">
+                    <input
+                      v-model="repairOptions.remove_duplicates_and_degenerates"
+                      type="checkbox"
+                      :disabled="isLocked || previewingRepair || applyingRepair"
+                    />
+                    <span>清理重叠与无效面</span>
+                  </label>
+                  <label class="repair-check">
+                    <input
+                      v-model="repairOptions.remove_floating_fragments"
+                      type="checkbox"
+                      :disabled="isLocked || previewingRepair || applyingRepair"
+                    />
+                    <span>清理浮空碎片（保护分体部件）</span>
+                  </label>
+                  <label class="repair-check">
+                    <input
+                      v-model="repairOptions.fix_normals"
+                      type="checkbox"
+                      :disabled="isLocked || previewingRepair || applyingRepair"
+                    />
+                    <span>统一表面朝向</span>
+                  </label>
+                  <label class="repair-check">
+                    <input
+                      v-model="repairOptions.fill_holes"
+                      type="checkbox"
+                      :disabled="isLocked || previewingRepair || applyingRepair"
+                    />
+                    <span>自动修补破洞</span>
+                  </label>
+                  <label class="repair-check">
+                    <input
+                      v-model="repairOptions.fill_open_mouth"
+                      type="checkbox"
+                      data-testid="scan-repair-fill-mouth-checkbox"
+                      :disabled="isLocked || previewingRepair || applyingRepair || !repairOptions.fill_holes"
+                    />
+                    <span>封闭开放器口（如碗口/瓶口，默认不封）</span>
+                  </label>
+                  <label class="repair-limit-field">
+                    <span class="capture-field">破洞边数上限</span>
+                    <div class="unit-input">
+                      <input
+                        v-model.number="repairOptions.max_hole_edges"
+                        type="number"
+                        min="8"
+                        max="512"
+                        step="8"
+                        data-testid="scan-repair-max-edges-input"
+                        :disabled="isLocked || previewingRepair || applyingRepair || !repairOptions.fill_holes"
+                      />
+                      <span class="unit-suffix">边</span>
+                    </div>
+                  </label>
+                </div>
+
+                <div class="btn-row">
+                  <ActionButton
+                    type="button"
+                    class="btn btn-secondary"
+                    data-testid="scan-repair-preview-btn"
+                    :loading="previewingRepair"
+                    loading-text="生成预览中…"
+                    :disabled="isLocked || applyingRepair || revertingRepair || inspectingFile || importingFile"
+                    @click="handlePreviewMeshRepair"
+                  >
+                    {{ repairPreviewResp ? "重新生成修复预览" : "生成修复预览" }}
+                  </ActionButton>
+                </div>
+
+                <!-- Stage A Preview Comparison Panel -->
+                <div
+                  v-if="repairPreviewResp"
+                  class="repair-preview-panel"
+                  data-testid="scan-repair-preview"
+                >
+                  <div class="repair-preview-head">
+                    <strong>修复效果对比预览（未确认不生效）</strong>
+                    <div class="segmented segmented-2 repair-view-toggle">
+                      <button
+                        type="button"
+                        :class="['seg-btn', { active: repairPreviewMode === 'before' }]"
+                        data-testid="scan-repair-view-before"
+                        @click="repairPreviewMode = 'before'"
+                      >
+                        修复前
+                      </button>
+                      <button
+                        type="button"
+                        :class="['seg-btn', { active: repairPreviewMode === 'after' }]"
+                        data-testid="scan-repair-view-after"
+                        @click="repairPreviewMode = 'after'"
+                      >
+                        修复后（高亮改动）
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- 3D Before / After Viewer with Highlight Overlays -->
+                  <div class="repair-3d-stage" data-testid="scan-repair-3d-viewer">
+                    <ScanModel3DViewer
+                      :preview-mesh="repairViewerMesh"
+                      :bbox-mm="repairViewerBbox"
+                      :model-label="repairPreviewMode === 'before' ? '修复前（原始）' : '修复后预览'"
+                      :filled-holes-mesh="repairViewerFilledHoles"
+                      :removed-fragments-mesh="repairViewerRemovedFragments"
+                    />
+                  </div>
+
+                  <!-- Before vs After Quantified Comparison Table (mm) -->
+                  <table class="compare-table repair-compare-table" data-testid="scan-repair-compare-table">
+                    <thead>
+                      <tr>
+                        <th>检查项</th>
+                        <th>修复前</th>
+                        <th>修复后</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>顶点数 / 三角面数</td>
+                        <td class="num-cell">
+                          {{ repairPreviewResp.preview.before.vertex_count.toLocaleString() }} /
+                          {{ repairPreviewResp.preview.before.face_count.toLocaleString() }}
+                        </td>
+                        <td class="num-cell">
+                          {{ repairPreviewResp.preview.after.vertex_count.toLocaleString() }} /
+                          {{ repairPreviewResp.preview.after.face_count.toLocaleString() }}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>外轮廓尺寸（mm）</td>
+                        <td class="num-cell">
+                          {{ repairPreviewResp.preview.before.bbox_mm.length_x_mm.toFixed(1) }} ×
+                          {{ repairPreviewResp.preview.before.bbox_mm.width_y_mm.toFixed(1) }} ×
+                          {{ repairPreviewResp.preview.before.bbox_mm.height_z_mm.toFixed(1) }}
+                        </td>
+                        <td class="num-cell">
+                          {{ repairPreviewResp.preview.after.bbox_mm.length_x_mm.toFixed(1) }} ×
+                          {{ repairPreviewResp.preview.after.bbox_mm.width_y_mm.toFixed(1) }} ×
+                          {{ repairPreviewResp.preview.after.bbox_mm.height_z_mm.toFixed(1) }}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>模型封闭状态（水密性）</td>
+                        <td class="num-cell">
+                          <span :class="repairPreviewResp.preview.before.is_watertight ? 'pill-ok' : 'pill-warn'">
+                            {{ repairPreviewResp.preview.before.is_watertight ? "已封闭" : "未封闭" }}
+                          </span>
+                        </td>
+                        <td class="num-cell">
+                          <span :class="repairPreviewResp.preview.after.is_watertight ? 'pill-ok' : 'pill-warn'">
+                            {{ repairPreviewResp.preview.after.is_watertight ? "已封闭" : "未封闭" }}
+                          </span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>清理浮空碎片</td>
+                        <td class="num-cell">—</td>
+                        <td class="num-cell" data-testid="scan-repair-removed-frags">
+                          {{ repairPreviewResp.preview.delta.removed_fragment_count }} 处（{{ repairPreviewResp.preview.delta.removed_fragment_faces }} 面）
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>修补破洞数与面积</td>
+                        <td class="num-cell">—</td>
+                        <td class="num-cell" data-testid="scan-repair-filled-holes">
+                          {{ repairPreviewResp.preview.delta.filled_hole_count }} 处 ·
+                          {{ repairPreviewResp.preview.delta.filled_hole_area_mm2.toFixed(1) }} mm²
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  <!-- Kept / Removed Component Report -->
+                  <div
+                    v-if="repairPreviewResp.preview.components.length > 1"
+                    class="repair-detail-block"
+                    data-testid="scan-repair-components"
+                  >
+                    <div class="repair-detail-title">
+                      部件保留与清理清单（共 {{ repairPreviewResp.preview.components.length }} 块）
+                    </div>
+                    <ul class="repair-detail-list">
+                      <li v-for="comp in repairPreviewResp.preview.components" :key="comp.index">
+                        <span
+                          :class="
+                            comp.action === 'removed'
+                              ? 'pill-err'
+                              : comp.role === 'preserved_part'
+                                ? 'pill-ok'
+                                : 'pill-neutral'
+                          "
+                        >
+                          {{
+                            comp.action === "removed"
+                              ? "已清理"
+                              : comp.role === "preserved_part"
+                                ? "已保护保留"
+                                : "主体"
+                          }}
+                        </span>
+                        <span class="detail-text">
+                          部件 {{ comp.index }}（{{ comp.face_count }} 面，最大边 {{ comp.bbox_max_dim_mm.toFixed(1) }} mm）：{{ comp.reason }}
+                        </span>
+                      </li>
+                    </ul>
+                  </div>
+
+                  <!-- Holes Filled / Skipped Report -->
+                  <div
+                    v-if="repairPreviewResp.preview.holes.length > 0"
+                    class="repair-detail-block"
+                    data-testid="scan-repair-holes"
+                  >
+                    <div class="repair-detail-title">
+                      破洞处理清单（已修补 {{ repairPreviewResp.preview.delta.filled_hole_count }} 处 / 跳过 {{ repairPreviewResp.preview.delta.skipped_hole_count }} 处）
+                    </div>
+                    <ul class="repair-detail-list">
+                      <li v-for="(hole, hIdx) in repairPreviewResp.preview.holes" :key="hole.index ?? hIdx">
+                        <span :class="hole.status === 'filled' ? 'pill-ok' : 'pill-warn'">
+                          {{ hole.status === "filled" ? "已修补" : "已跳过" }}
+                        </span>
+                        <span class="detail-text">
+                          {{ hole.reason }}
+                        </span>
+                      </li>
+                    </ul>
+                  </div>
+
+                  <!-- Warnings -->
+                  <div
+                    v-if="repairPreviewResp.preview.warnings.length > 0"
+                    class="repair-warn-box"
+                    data-testid="scan-repair-warnings"
+                  >
+                    <p v-for="(w, wIdx) in repairPreviewResp.preview.warnings" :key="wIdx">{{ w }}</p>
+                  </div>
+
+                  <!-- Downstream Invalidation Warning -->
+                  <div
+                    v-if="repairNeedsDownstreamWarning"
+                    class="repair-downstream-warn"
+                    data-testid="scan-repair-downstream-warn"
+                  >
+                    <strong>下游重做提醒：</strong>{{ repairDownstreamWarningText }}
+                  </div>
+
+                  <p class="repair-unconfirmed-hint" data-testid="scan-repair-unconfirmed-hint">
+                    提示：当前预览未确认前不会进入摆正与分层；确认后将保存为新的修复版记录，可随时撤销恢复原始版。
+                  </p>
+
+                  <div class="btn-row">
+                    <ActionButton
+                      type="button"
+                      class="btn btn-primary"
+                      data-testid="scan-repair-apply-btn"
+                      :loading="applyingRepair"
+                      loading-text="应用保存中…"
+                      :disabled="isLocked || previewingRepair"
+                      @click="handleApplyMeshRepair"
+                    >
+                      确认应用修复
+                    </ActionButton>
+                    <button
+                      type="button"
+                      class="btn btn-subtle"
+                      data-testid="scan-repair-discard-btn"
+                      :disabled="applyingRepair"
+                      @click="handleDiscardRepairPreview"
+                    >
+                      放弃预览
+                    </button>
+                  </div>
+                </div>
+              </section>
             </template>
           </div>
 
@@ -2211,7 +2852,7 @@ onMounted(() => {
                 data-testid="scan-generate-layer-plan-btn"
                 :loading="generatingSliceLayers"
                 loading-text="切片生成中…"
-                :disabled="isLocked || !activeModel || generatingSliceLayers || Boolean(suggestionPreview) || threePointMode"
+                :disabled="isLocked || !activeModel || generatingSliceLayers || Boolean(suggestionPreview) || threePointMode || hasUnconfirmedRepairPreview"
                 @click="handleGenerateScanLayerPlan"
               >
                 {{ stepLayersDone ? "重新生成分层" : "生成分层" }}
@@ -3642,8 +4283,176 @@ onMounted(() => {
   font-variant-numeric: tabular-nums;
 }
 
+/* Step 1 Mesh Repair Section (reuses capture-flow.css controls & tokens) */
+.repair-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.repair-title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.repair-health-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.repair-applied-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--ok-soft);
+  border: 1px solid var(--border);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.repair-applied-text {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.repair-options-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-app);
+}
+
+.repair-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.repair-limit-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.repair-preview-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-app);
+}
+
+.repair-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.repair-view-toggle {
+  max-width: 260px;
+}
+
+.repair-3d-stage {
+  height: 320px;
+  min-height: 280px;
+}
+
+.repair-compare-table {
+  background: var(--bg-surface);
+  border-radius: var(--radius-sm);
+}
+
+.repair-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.repair-detail-title {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.repair-detail-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.repair-detail-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.detail-text {
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.repair-warn-box,
+.repair-downstream-warn {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.repair-warn-box p {
+  margin: 0;
+}
+
+.repair-warn-box p + p {
+  margin-top: 4px;
+}
+
+.repair-unconfirmed-hint {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
 @media (max-width: 720px) {
-  .slice-form-grid {
+  .slice-form-grid,
+  .repair-options-grid {
     grid-template-columns: 1fr;
   }
 }

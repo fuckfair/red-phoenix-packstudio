@@ -5,8 +5,10 @@ description = "PackStudio Python geometry computation sidecar"
 requires-python = "==3.13.17"
 dependencies = [
     "ezdxf==1.4.5",
+    "networkx==3.7",
     "numpy==2.5.5",
     "opencv-python-headless==5.1.0.95",
+    "trimesh==5.2.6",
 ]
 
 [build-system]

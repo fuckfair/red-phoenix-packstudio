@@ -1086,6 +1086,18 @@ impl SidecarManager {
         self.call("generate_scan_model_layer_plan", Some(params))
     }
 
+    pub fn inspect_scan_mesh_health(&self, params: Value) -> Result<Value, String> {
+        self.call("inspect_scan_mesh_health", Some(params))
+    }
+
+    pub fn preview_repair_scan_model(&self, params: Value) -> Result<Value, String> {
+        self.call("preview_repair_scan_model", Some(params))
+    }
+
+    pub fn repair_scan_mesh_to_file(&self, params: Value) -> Result<Value, String> {
+        self.call("repair_scan_mesh_to_file", Some(params))
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.process.lock() {
             if let Some(mut proc) = guard.take() {

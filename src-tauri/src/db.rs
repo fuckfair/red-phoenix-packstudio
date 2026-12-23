@@ -107,6 +107,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0019_capture_mode",
         sql: include_str!("../migrations/0019_capture_mode.sql"),
     },
+    Migration {
+        version: 20,
+        name: "0020_scan_model_repair",
+        sql: include_str!("../migrations/0020_scan_model_repair.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -2754,14 +2759,14 @@ mod tests {
     fn migrations_apply_cleanly_and_idempotently() {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite should open");
         let v1 = run_migrations(&mut conn).expect("first migration run should succeed");
-        assert_eq!(v1, 19);
+        assert_eq!(v1, 20);
 
         let v2 = run_migrations(&mut conn).expect("second migration run should be idempotent");
-        assert_eq!(v2, 19);
+        assert_eq!(v2, 20);
 
         let status = query_status(&conn, Path::new(":memory:")).expect("status query should work");
-        assert_eq!(status.schema_version, 19);
-        assert_eq!(status.applied_migrations, 19);
+        assert_eq!(status.schema_version, 20);
+        assert_eq!(status.applied_migrations, 20);
         let capture_mode_cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('packaging_tasks') WHERE name = 'capture_mode'",
@@ -3173,7 +3178,7 @@ mod tests {
         .unwrap();
 
         let ver = run_migrations(&mut conn).expect("upgrade to latest schema should succeed");
-        assert_eq!(ver, 19);
+        assert_eq!(ver, 20);
 
         let projects = list_capture_projects_conn(&conn).expect("list should succeed");
         let manual_proj = projects

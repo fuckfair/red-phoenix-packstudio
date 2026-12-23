@@ -52,6 +52,11 @@ pub struct TaskScanModel {
     pub upright_width_mm: Option<f64>,
     pub upright_height_mm: Option<f64>,
     pub pose_confirmed_at: Option<String>,
+    // Non-destructive mesh repair metadata (migration 0020)
+    pub is_repaired: bool,
+    pub parent_model_id: Option<i64>,
+    pub repair_summary_json: Option<String>,
+    pub repaired_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +129,8 @@ const SCAN_MODEL_COLUMNS: &str = "id, task_id, version_no, is_active, source_fil
     length_x_mm, width_y_mm, height_z_mm, bbox_min_x_mm, bbox_min_y_mm, bbox_min_z_mm, \
     bbox_max_x_mm, bbox_max_y_mm, bbox_max_z_mm, is_demo, imported_at, updated_at, \
     pose_rotation_x_deg, pose_rotation_y_deg, pose_rotation_z_deg, pose_source, \
-    upright_length_mm, upright_width_mm, upright_height_mm, pose_confirmed_at";
+    upright_length_mm, upright_width_mm, upright_height_mm, pose_confirmed_at, \
+    is_repaired, parent_model_id, repair_summary_json, repaired_at";
 
 fn row_to_scan_model(row: &Row<'_>) -> rusqlite::Result<TaskScanModel> {
     Ok(TaskScanModel {
@@ -165,6 +171,10 @@ fn row_to_scan_model(row: &Row<'_>) -> rusqlite::Result<TaskScanModel> {
         upright_width_mm: row.get(34)?,
         upright_height_mm: row.get(35)?,
         pose_confirmed_at: row.get(36)?,
+        is_repaired: row.get::<_, i64>(37)? != 0,
+        parent_model_id: row.get(38)?,
+        repair_summary_json: row.get(39)?,
+        repaired_at: row.get(40)?,
     })
 }
 
@@ -888,4 +898,268 @@ pub fn backfill_task_dims_conn(
         Some(&details),
     )?;
     crate::tasks_db::get_task_detail_conn(conn, task_id)
+}
+
+/// Check whether the packaging task currently has a scan-derived layer design saved
+/// (never matches photo-mode layer designs).
+pub fn task_has_scan_layer_plan_conn(conn: &Connection, task_id: i64) -> Result<bool, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT p.layer_design_json
+             FROM packaging_tasks t
+             JOIN capture_projects p ON p.id = t.capture_project_id
+             WHERE t.id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| format!("查询任务扫描分层状态失败：{err}"))?
+        .flatten();
+    let Some(json_str) = raw else {
+        return Ok(false);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+        return Ok(false);
+    };
+    Ok(val
+        .get("plan")
+        .and_then(|p| p.get("slice_source"))
+        .and_then(|s| s.as_str())
+        == Some("scan_slice"))
+}
+
+/// Clear stale scan-derived layer & nesting designs when a repaired model is applied or reverted.
+/// Strictly touches ONLY scan_slice designs; photo-mode designs are never altered.
+pub fn clear_scan_layer_design_if_scan_slice_conn(
+    conn: &Connection,
+    task_id: i64,
+) -> Result<bool, String> {
+    if !task_has_scan_layer_plan_conn(conn, task_id)? {
+        return Ok(false);
+    }
+    let project_id: Option<i64> = conn
+        .query_row(
+            "SELECT capture_project_id FROM packaging_tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| format!("查询任务关联取型项目失败：{err}"))?
+        .flatten();
+    if let Some(pid) = project_id {
+        conn.execute(
+            "UPDATE capture_projects
+             SET layer_design_json = NULL,
+                 nesting_design_json = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?1",
+            params![pid],
+        )
+        .map_err(|err| format!("清理失效的扫描分层设计失败：{err}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Clone)]
+pub struct NewRepairedScanModelRecord {
+    pub parent_model_id: i64,
+    pub task_id: i64,
+    pub source_filename: String,
+    pub source_path: String,
+    pub stored_path: String,
+    pub file_size_bytes: i64,
+    pub scanner_model: String,
+    pub vertex_count: i64,
+    pub face_count: i64,
+    pub length_x_mm: f64,
+    pub width_y_mm: f64,
+    pub height_z_mm: f64,
+    pub bbox_min_x_mm: f64,
+    pub bbox_min_y_mm: f64,
+    pub bbox_min_z_mm: f64,
+    pub bbox_max_x_mm: f64,
+    pub bbox_max_y_mm: f64,
+    pub bbox_max_z_mm: f64,
+    pub is_demo: bool,
+    pub repair_summary_json: String,
+    pub audit_summary_text: String,
+}
+
+/// Persist a confirmed repaired scan model as a new active version linked to its untouched parent.
+/// Invalidates any existing scan_slice layer plan and returns (saved_model, invalidated_layer_plan).
+pub fn save_repaired_scan_model_conn(
+    conn: &mut Connection,
+    record: &NewRepairedScanModelRecord,
+) -> Result<(TaskScanModel, bool), String> {
+    let (_, _, _, is_locked) = get_task_dims_mm_conn(conn, record.task_id)?;
+    if is_locked {
+        return Err("当前任务已定稿锁定，不能应用网格修复；请先「新建版本」后再修复。".to_string());
+    }
+
+    let parent = get_scan_model_conn(conn, record.parent_model_id)?;
+    if parent.task_id != record.task_id {
+        return Err("原始扫描模型不属于当前任务，无法保存修复版本。".to_string());
+    }
+
+    let actor = parent.assignee_or_empty(conn)?;
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("开启修复模型事务失败：{err}"))?;
+
+    let next_ver: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(version_no), 0) + 1 FROM task_scan_models WHERE task_id = ?1",
+            params![record.task_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("计算修复模型版本号失败：{err}"))?;
+
+    tx.execute(
+        "UPDATE task_scan_models SET is_active = 0 WHERE task_id = ?1",
+        params![record.task_id],
+    )
+    .map_err(|err| format!("重置激活模型标记失败：{err}"))?;
+
+    tx.execute(
+        "INSERT INTO task_scan_models (
+            task_id, version_no, is_active, source_filename, source_path, stored_path,
+            file_format, file_size_bytes, scanner_model, vertex_count, face_count,
+            unit_scale_factor, unit_note, raw_length_x_mm, raw_width_y_mm, raw_height_z_mm,
+            length_x_mm, width_y_mm, height_z_mm, bbox_min_x_mm, bbox_min_y_mm, bbox_min_z_mm,
+            bbox_max_x_mm, bbox_max_y_mm, bbox_max_z_mm, is_demo,
+            pose_rotation_x_deg, pose_rotation_y_deg, pose_rotation_z_deg, pose_source,
+            upright_length_mm, upright_width_mm, upright_height_mm, pose_confirmed_at,
+            is_repaired, parent_model_id, repair_summary_json, repaired_at
+         ) VALUES (
+            ?1, ?2, 1, ?3, ?4, ?5,
+            'stl', ?6, ?7, ?8, ?9,
+            1.0, 'mm (修复版)', ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22,
+            0.0, 0.0, 0.0, 'none',
+            NULL, NULL, NULL, NULL,
+            1, ?23, ?24, datetime('now')
+         )",
+        params![
+            record.task_id,
+            next_ver,
+            record.source_filename,
+            record.source_path,
+            record.stored_path,
+            record.file_size_bytes,
+            record.scanner_model,
+            record.vertex_count,
+            record.face_count,
+            record.length_x_mm,
+            record.width_y_mm,
+            record.height_z_mm,
+            record.length_x_mm,
+            record.width_y_mm,
+            record.height_z_mm,
+            record.bbox_min_x_mm,
+            record.bbox_min_y_mm,
+            record.bbox_min_z_mm,
+            record.bbox_max_x_mm,
+            record.bbox_max_y_mm,
+            record.bbox_max_z_mm,
+            if record.is_demo { 1 } else { 0 },
+            record.parent_model_id,
+            record.repair_summary_json,
+        ],
+    )
+    .map_err(|err| format!("保存修复版三维模型失败：{err}"))?;
+
+    let saved_id = tx.last_insert_rowid();
+    let invalidated_layer_plan = clear_scan_layer_design_if_scan_slice_conn(&tx, record.task_id)?;
+
+    insert_audit_log_conn(
+        &tx,
+        record.task_id,
+        "scan_model_repaired",
+        &actor,
+        "",
+        "",
+        &record.audit_summary_text,
+        Some(&record.repair_summary_json),
+    )?;
+
+    tx.commit()
+        .map_err(|err| format!("提交修复模型事务失败：{err}"))?;
+
+    let saved = get_scan_model_conn(conn, saved_id)?;
+    Ok((saved, invalidated_layer_plan))
+}
+
+/// Revert an active repaired model back to its untouched original parent model record.
+/// Returns (restored_original_model, invalidated_layer_plan).
+pub fn revert_scan_model_repair_conn(
+    conn: &mut Connection,
+    repaired_model_id: i64,
+) -> Result<(TaskScanModel, bool), String> {
+    let repaired = get_scan_model_conn(conn, repaired_model_id)?;
+    if !repaired.is_repaired {
+        return Err("当前模型已经是原始版本，无需撤销修复。".to_string());
+    }
+    let parent_id = repaired
+        .parent_model_id
+        .ok_or_else(|| "未找到该修复版对应的原始模型记录，无法撤销恢复。".to_string())?;
+    let (_, _, _, is_locked) = get_task_dims_mm_conn(conn, repaired.task_id)?;
+    if is_locked {
+        return Err("当前任务已定稿锁定，不能撤销网格修复；请先「新建版本」。".to_string());
+    }
+
+    let parent = get_scan_model_conn(conn, parent_id)?;
+    if parent.task_id != repaired.task_id {
+        return Err("原始模型不属于当前任务，无法恢复。".to_string());
+    }
+
+    let actor = repaired.assignee_or_empty(conn)?;
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("开启撤销修复事务失败：{err}"))?;
+
+    tx.execute(
+        "UPDATE task_scan_models SET is_active = 0 WHERE task_id = ?1",
+        params![repaired.task_id],
+    )
+    .map_err(|err| format!("重置激活模型标记失败：{err}"))?;
+
+    tx.execute(
+        "UPDATE task_scan_models SET is_active = 1, updated_at = datetime('now') WHERE id = ?1",
+        params![parent_id],
+    )
+    .map_err(|err| format!("恢复原始模型激活状态失败：{err}"))?;
+
+    let invalidated_layer_plan =
+        clear_scan_layer_design_if_scan_slice_conn(&tx, repaired.task_id)?;
+
+    let details = json!({
+        "reverted_from_model_id": repaired.id,
+        "reverted_from_version_no": repaired.version_no,
+        "restored_model_id": parent.id,
+        "restored_version_no": parent.version_no,
+        "invalidated_layer_plan": invalidated_layer_plan,
+    })
+    .to_string();
+
+    insert_audit_log_conn(
+        &tx,
+        repaired.task_id,
+        "scan_model_repair_reverted",
+        &actor,
+        "",
+        "",
+        &format!(
+            "撤销修复版 {} (v{})，恢复原始模型 {} (v{})",
+            repaired.source_filename, repaired.version_no, parent.source_filename, parent.version_no
+        ),
+        Some(&details),
+    )?;
+
+    tx.commit()
+        .map_err(|err| format!("提交撤销修复事务失败：{err}"))?;
+
+    let restored = get_scan_model_conn(conn, parent_id)?;
+    Ok((restored, invalidated_layer_plan))
 }

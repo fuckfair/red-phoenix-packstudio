@@ -147,6 +147,166 @@ export interface TaskScanModel {
   upright_width_mm: number | null;
   upright_height_mm: number | null;
   pose_confirmed_at: string | null;
+  is_repaired?: boolean;
+  parent_model_id?: number | null;
+  repair_summary_json?: string | null;
+  repaired_at?: string | null;
+}
+
+export interface ScanRepairOptions {
+  remove_duplicates_and_degenerates: boolean;
+  remove_floating_fragments: boolean;
+  fix_normals: boolean;
+  fill_holes: boolean;
+  fill_open_mouth: boolean;
+  max_hole_edges: number;
+}
+
+export interface ScanMeshMetrics {
+  vertex_count: number;
+  welded_vertex_count?: number;
+  face_count: number;
+  bbox_mm: ScanModelBboxMm;
+  is_watertight: boolean;
+  boundary_edges: number;
+  non_manifold_edges: number;
+  is_edge_manifold?: boolean;
+  connected_components: number;
+  duplicate_faces: number;
+  degenerate_faces: number;
+  inconsistent_half_edges?: number;
+  winding_consistent: boolean;
+  outward_normals_ok: boolean;
+  signed_volume_mm3: number;
+  surface_area_mm2: number;
+}
+
+export interface ScanRepairComponentItem {
+  index: number;
+  role: "main" | "preserved_part" | "removed_fragment";
+  action: "kept" | "removed";
+  reason_code: string;
+  reason: string;
+  distance_to_main_mm: number;
+  face_ratio: number;
+  surface_area_ratio: number;
+  vertex_count: number;
+  face_count: number;
+  bbox_mm: ScanModelBboxMm;
+  bbox_max_dim_mm: number;
+  bbox_volume_mm3: number;
+  surface_area_mm2: number;
+  volume_mm3: number;
+}
+
+export interface ScanRepairHoleItem {
+  index?: number;
+  component_index: number;
+  is_simple: boolean;
+  edge_count: number;
+  diameter_mm: number;
+  perimeter_mm?: number;
+  centroid_mm?: [number, number, number];
+  location: "bottom" | "side" | "top";
+  location_label: string;
+  is_open_mouth: boolean;
+  status?: "filled" | "skipped";
+  reason_code?: string;
+  reason?: string;
+  added_face_count?: number;
+  filled_area_mm2?: number;
+}
+
+export interface ScanMeshHealthReport {
+  unit: "mm";
+  file_path: string;
+  filename: string;
+  metrics: ScanMeshMetrics;
+  needs_repair: boolean;
+  status_label: string;
+  summary_items: string[];
+  issues: {
+    total_hole_count: number;
+    fillable_hole_count: number;
+    open_mouth_count: number;
+    non_simple_boundary_count: number;
+    over_threshold_hole_count: number;
+    floating_fragment_count: number;
+    preserved_part_count: number;
+    duplicate_faces: number;
+    degenerate_faces: number;
+    winding_issue: boolean;
+  };
+  components: ScanRepairComponentItem[];
+  holes: ScanRepairHoleItem[];
+}
+
+export interface ScanRepairDelta {
+  vertex_delta: number;
+  face_delta: number;
+  bbox_delta_mm: {
+    length_x_mm: number;
+    width_y_mm: number;
+    height_z_mm: number;
+  };
+  removed_duplicate_faces: number;
+  removed_degenerate_faces: number;
+  removed_fragment_count: number;
+  removed_fragment_faces: number;
+  preserved_part_count: number;
+  filled_hole_count: number;
+  skipped_hole_count: number;
+  open_mouth_skipped_count: number;
+  added_hole_faces: number;
+  filled_hole_area_mm2: number;
+  normals_fixed: boolean;
+}
+
+export interface ScanRepairHighlightOverlays {
+  filled_holes_mesh: ScanPreviewMesh | null;
+  removed_fragments_mesh: ScanPreviewMesh | null;
+  before_removed_fragments_mesh: ScanPreviewMesh | null;
+}
+
+export interface ScanRepairPreviewPayload {
+  unit: "mm";
+  persisted: boolean;
+  file_path: string;
+  filename: string;
+  scale_factor: number;
+  options: ScanRepairOptions;
+  before: ScanMeshMetrics;
+  after: ScanMeshMetrics;
+  delta: ScanRepairDelta;
+  components: ScanRepairComponentItem[];
+  holes: ScanRepairHoleItem[];
+  warnings: string[];
+  preview_mesh: ScanPreviewMesh | null;
+  before_preview_mesh: ScanPreviewMesh | null;
+  highlight_overlays: ScanRepairHighlightOverlays;
+}
+
+export interface DownstreamInvalidationStatus {
+  had_pose: boolean;
+  had_layer_plan: boolean;
+  requires_redo: boolean;
+  message: string;
+}
+
+export interface PreviewRepairScanModelResponse {
+  source_model_id: number;
+  preview: ScanRepairPreviewPayload;
+  downstream_warning: DownstreamInvalidationStatus;
+}
+
+export interface ApplyRepairScanModelResponse extends ScanModelWithPreviewResponse {
+  repair_report: ScanRepairPreviewPayload;
+  downstream_invalidated: DownstreamInvalidationStatus;
+}
+
+export interface RevertRepairScanModelResponse extends ScanModelWithPreviewResponse {
+  reverted_from_model_id: number;
+  downstream_invalidated: DownstreamInvalidationStatus;
 }
 
 export interface MatchingScanModelSummary {
@@ -607,6 +767,31 @@ export async function resetScanModelPose(
     modelId,
     actor: actor ?? null,
   });
+}
+
+export async function inspectScanModelHealth(modelId: number): Promise<ScanMeshHealthReport | null> {
+  const res = await invoke<ScanMeshHealthReport | null>("inspect_scan_model_health", { modelId });
+  return res && typeof res === "object" ? res : null;
+}
+
+export async function previewRepairScanModel(input: {
+  model_id: number;
+  options?: Partial<ScanRepairOptions>;
+}): Promise<PreviewRepairScanModelResponse> {
+  return invoke<PreviewRepairScanModelResponse>("preview_repair_scan_model", { input });
+}
+
+export async function applyRepairScanModel(input: {
+  model_id: number;
+  options?: Partial<ScanRepairOptions>;
+}): Promise<ApplyRepairScanModelResponse> {
+  return invoke<ApplyRepairScanModelResponse>("apply_repair_scan_model", { input });
+}
+
+export async function revertScanModelRepair(
+  modelId: number
+): Promise<RevertRepairScanModelResponse> {
+  return invoke<RevertRepairScanModelResponse>("revert_scan_model_repair", { modelId });
 }
 
 // ---------------------------------------------------------------------------

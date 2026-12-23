@@ -1954,6 +1954,20 @@ async function handleCaptureScanModelUpdated(): Promise<void> {
   }
 }
 
+function handleScanLayersInvalidated(): void {
+  if (captureMode.value !== "scan") return;
+  layerPlan.value = null;
+  nestingResult.value = null;
+  lastLayeredExportResult.value = null;
+  lastNestedDxfResult.value = null;
+  lastJobSheetResult.value = null;
+  lastOutsourceZipResult.value = null;
+  selectedLayerIndex.value = null;
+  if (boundTask.value) {
+    boundTask.value = { ...boundTask.value, has_layer_plan: false, has_nesting: false };
+  }
+}
+
 async function handleScanLayerPlanGenerated(payload: {
   response: GenerateScanModelLayerPlanResponse;
   model: TaskScanModel;
@@ -4762,6 +4776,7 @@ onBeforeUnmount(() => {
           :task-status="boundTask?.status ?? null"
           @db-updated="emit('db-updated')"
           @model-updated="handleCaptureScanModelUpdated"
+          @layers-invalidated="handleScanLayersInvalidated"
           @layer-plan-generated="handleScanLayerPlanGenerated"
           @open-batch-nesting="(ids) => emit('open-batch-nesting', ids)"
           @open-task="(id, subTab) => emit('back-to-task', id, subTab)"

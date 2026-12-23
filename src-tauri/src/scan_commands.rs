@@ -5,9 +5,11 @@ use crate::db::{CaptureProject, DatabaseState};
 use crate::scan_models_db::{
     backfill_task_dims_conn, delete_scan_model_conn, find_scan_models_by_filename_conn,
     get_scan_model_conn, get_task_dims_mm_conn, list_task_scan_models_conn,
-    load_scan_watch_settings_conn, reset_scan_model_pose_conn, save_scan_model_pose_conn,
-    save_scan_watch_settings_conn, save_task_scan_model_conn, set_active_scan_model_conn,
-    MatchingScanModelSummary, NewTaskScanModelRecord, TaskScanModel, DEFAULT_SCANNER_MODEL,
+    load_scan_watch_settings_conn, reset_scan_model_pose_conn, revert_scan_model_repair_conn,
+    save_repaired_scan_model_conn, save_scan_model_pose_conn, save_scan_watch_settings_conn,
+    save_task_scan_model_conn, set_active_scan_model_conn, task_has_scan_layer_plan_conn,
+    MatchingScanModelSummary, NewRepairedScanModelRecord, NewTaskScanModelRecord, TaskScanModel,
+    DEFAULT_SCANNER_MODEL,
 };
 use crate::scan_watcher::{is_supported_scan_filename, ScanWatchConfig, ScanWatcherManager};
 use crate::sidecar::SidecarManager;
@@ -158,6 +160,84 @@ pub struct ResetScanModelPoseResponse {
     pub inspect: Value,
     pub dims_restored: bool,
     pub task_dims_mm: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScanRepairOptionsInput {
+    #[serde(default = "default_true")]
+    pub remove_duplicates_and_degenerates: bool,
+    #[serde(default = "default_true")]
+    pub remove_floating_fragments: bool,
+    #[serde(default = "default_true")]
+    pub fix_normals: bool,
+    #[serde(default = "default_true")]
+    pub fill_holes: bool,
+    #[serde(default)]
+    pub fill_open_mouth: bool,
+    #[serde(default = "default_max_hole_edges")]
+    pub max_hole_edges: i64,
+}
+
+impl Default for ScanRepairOptionsInput {
+    fn default() -> Self {
+        Self {
+            remove_duplicates_and_degenerates: true,
+            remove_floating_fragments: true,
+            fix_normals: true,
+            fill_holes: true,
+            fill_open_mouth: false,
+            max_hole_edges: 256,
+        }
+    }
+}
+
+fn default_max_hole_edges() -> i64 {
+    256
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreviewRepairScanModelInput {
+    pub model_id: i64,
+    #[serde(default)]
+    pub options: ScanRepairOptionsInput,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApplyRepairScanModelInput {
+    pub model_id: i64,
+    #[serde(default)]
+    pub options: ScanRepairOptionsInput,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownstreamInvalidationStatus {
+    pub had_pose: bool,
+    pub had_layer_plan: bool,
+    pub requires_redo: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewRepairScanModelResponse {
+    pub source_model_id: i64,
+    pub preview: Value,
+    pub downstream_warning: DownstreamInvalidationStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyRepairScanModelResponse {
+    pub model: TaskScanModel,
+    pub inspect: Value,
+    pub repair_report: Value,
+    pub downstream_invalidated: DownstreamInvalidationStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RevertRepairScanModelResponse {
+    pub model: TaskScanModel,
+    pub inspect: Value,
+    pub reverted_from_model_id: i64,
+    pub downstream_invalidated: DownstreamInvalidationStatus,
 }
 
 fn default_true() -> bool {
@@ -1005,6 +1085,274 @@ pub async fn generate_scan_model_layer_plan(
     .await
 }
 
+fn repair_options_to_json(opts: &ScanRepairOptionsInput) -> Value {
+    json!({
+        "remove_duplicates_and_degenerates": opts.remove_duplicates_and_degenerates,
+        "remove_floating_fragments": opts.remove_floating_fragments,
+        "fix_normals": opts.fix_normals,
+        "fill_holes": opts.fill_holes,
+        "fill_open_mouth": opts.fill_open_mouth,
+        "max_hole_edges": opts.max_hole_edges,
+    })
+}
+
+fn resolve_original_source_model(
+    database: &DatabaseState,
+    model: &TaskScanModel,
+) -> Result<TaskScanModel, String> {
+    if model.is_repaired {
+        if let Some(pid) = model.parent_model_id {
+            if let Ok(parent) = database.with_conn(|conn| get_scan_model_conn(conn, pid)) {
+                return Ok(parent);
+            }
+        }
+    }
+    Ok(model.clone())
+}
+
+fn build_downstream_status(had_pose: bool, had_layer_plan: bool, applied: bool) -> DownstreamInvalidationStatus {
+    let requires_redo = had_pose || had_layer_plan;
+    let message = if !requires_redo {
+        String::new()
+    } else if applied {
+        match (had_pose, had_layer_plan) {
+            (true, true) => "已应用修复版模型；原有的摆正姿态与分层设计已失效，请重新摆正并生成分层。".to_string(),
+            (true, false) => "已应用修复版模型；原有的摆正姿态已失效，请重新摆正模型。".to_string(),
+            (false, true) => "已应用修复版模型；原有的分层设计已失效，请重新生成分层。".to_string(),
+            (false, false) => String::new(),
+        }
+    } else {
+        match (had_pose, had_layer_plan) {
+            (true, true) => "当前任务已有摆正姿态和分层设计，确认应用修复后二者将失效，需要重新摆正并生成分层。".to_string(),
+            (true, false) => "当前任务已有摆正姿态，确认应用修复后原有摆正将失效，需要重新摆正。".to_string(),
+            (false, true) => "当前任务已有分层设计，确认应用修复后原有分层将失效，需要重新生成分层。".to_string(),
+            (false, false) => String::new(),
+        }
+    };
+    DownstreamInvalidationStatus {
+        had_pose,
+        had_layer_plan,
+        requires_redo,
+        message,
+    }
+}
+
+pub(crate) fn preview_repair_scan_model_core(
+    input: &PreviewRepairScanModelInput,
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+) -> Result<PreviewRepairScanModelResponse, String> {
+    let current_model = database.with_conn(|conn| get_scan_model_conn(conn, input.model_id))?;
+    let source_model = resolve_original_source_model(database, &current_model)?;
+    let had_pose = current_model.pose_source != "none" || source_model.pose_source != "none";
+    let had_layer_plan =
+        database.with_conn(|conn| task_has_scan_layer_plan_conn(conn, current_model.task_id))?;
+
+    let preview = sidecar.preview_repair_scan_model(json!({
+        "file_path": source_model.stored_path,
+        "scale_factor": source_model.unit_scale_factor,
+        "options": repair_options_to_json(&input.options),
+        "include_preview": true,
+    }))?;
+
+    Ok(PreviewRepairScanModelResponse {
+        source_model_id: source_model.id,
+        preview,
+        downstream_warning: build_downstream_status(had_pose, had_layer_plan, false),
+    })
+}
+
+pub(crate) fn apply_repair_scan_model_core(
+    input: &ApplyRepairScanModelInput,
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+    scan_paths: &ScanModelsPaths,
+) -> Result<ApplyRepairScanModelResponse, String> {
+    let current_model = database.with_conn(|conn| get_scan_model_conn(conn, input.model_id))?;
+    let (_, _, _, is_locked) =
+        database.with_conn(|conn| get_task_dims_mm_conn(conn, current_model.task_id))?;
+    if is_locked {
+        return Err("当前任务已定稿锁定，不能应用网格修复；请先「新建版本」后再修复。".to_string());
+    }
+
+    let source_model = resolve_original_source_model(database, &current_model)?;
+    let had_pose = current_model.pose_source != "none" || source_model.pose_source != "none";
+
+    fs::create_dir_all(&scan_paths.scan_models_dir)
+        .map_err(|err| format!("创建修复模型存储目录失败：{err}"))?;
+
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_stem = sanitize_stem(&source_model.source_filename);
+    let dest_path = scan_paths.scan_models_dir.join(format!(
+        "task_{}_{}_{}_repaired.stl",
+        source_model.task_id, epoch_ms, safe_stem
+    ));
+
+    let repair_report = sidecar.repair_scan_mesh_to_file(json!({
+        "file_path": source_model.stored_path,
+        "output_path": dest_path.display().to_string(),
+        "scale_factor": source_model.unit_scale_factor,
+        "options": repair_options_to_json(&input.options),
+        "include_preview": false,
+    }))?;
+
+    let bbox = repair_report
+        .get("bbox_mm")
+        .ok_or_else(|| "侧车未返回修复后包围盒尺寸".to_string())?;
+    let vertex_count = extract_i64(&repair_report, "vertex_count")?;
+    let face_count = extract_i64(&repair_report, "face_count")?;
+    let file_size_bytes = fs::metadata(&dest_path)
+        .map(|m| m.len() as i64)
+        .unwrap_or_else(|_| repair_report["file_size_bytes"].as_i64().unwrap_or(0));
+
+    let base_stem = Path::new(&source_model.source_filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let repaired_display_name = format!("{base_stem}_已修复.stl");
+
+    let summary_obj = json!({
+        "options": repair_report.get("options"),
+        "before": repair_report.get("before"),
+        "after": repair_report.get("after"),
+        "delta": repair_report.get("delta"),
+        "components": repair_report.get("components"),
+        "holes": repair_report.get("holes"),
+        "warnings": repair_report.get("warnings"),
+    });
+    let summary_json = serde_json::to_string(&summary_obj)
+        .map_err(|err| format!("序列化修复报告失败：{err}"))?;
+
+    let filled_holes = repair_report["delta"]["filled_hole_count"].as_i64().unwrap_or(0);
+    let removed_frags = repair_report["delta"]["removed_fragment_count"].as_i64().unwrap_or(0);
+    let filled_area = repair_report["delta"]["filled_hole_area_mm2"].as_f64().unwrap_or(0.0);
+
+    let record = NewRepairedScanModelRecord {
+        parent_model_id: source_model.id,
+        task_id: source_model.task_id,
+        source_filename: repaired_display_name.clone(),
+        source_path: source_model.source_path.clone(),
+        stored_path: dest_path.display().to_string(),
+        file_size_bytes,
+        scanner_model: source_model.scanner_model.clone(),
+        vertex_count,
+        face_count,
+        length_x_mm: extract_f64(bbox, "length_x_mm")?,
+        width_y_mm: extract_f64(bbox, "width_y_mm")?,
+        height_z_mm: extract_f64(bbox, "height_z_mm")?,
+        bbox_min_x_mm: extract_f64(bbox, "min_x_mm")?,
+        bbox_min_y_mm: extract_f64(bbox, "min_y_mm")?,
+        bbox_min_z_mm: extract_f64(bbox, "min_z_mm")?,
+        bbox_max_x_mm: extract_f64(bbox, "max_x_mm")?,
+        bbox_max_y_mm: extract_f64(bbox, "max_y_mm")?,
+        bbox_max_z_mm: extract_f64(bbox, "max_z_mm")?,
+        is_demo: source_model.is_demo,
+        repair_summary_json: summary_json,
+        audit_summary_text: format!(
+            "应用网格修复：{}（清理碎片 {} 处、补洞 {} 处共 {:.1} mm²，修复后 {:.1}×{:.1}×{:.1} mm）",
+            repaired_display_name,
+            removed_frags,
+            filled_holes,
+            filled_area,
+            extract_f64(bbox, "length_x_mm")?,
+            extract_f64(bbox, "width_y_mm")?,
+            extract_f64(bbox, "height_z_mm")?,
+        ),
+    };
+
+    let save_res = database.with_conn(|conn| save_repaired_scan_model_conn(conn, &record));
+    let (saved_model, had_layer_plan) = match save_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_file(&dest_path);
+            return Err(err);
+        }
+    };
+
+    let inspect = build_loaded_inspect(&saved_model, database, sidecar)?;
+    Ok(ApplyRepairScanModelResponse {
+        model: saved_model,
+        inspect,
+        repair_report,
+        downstream_invalidated: build_downstream_status(had_pose, had_layer_plan, true),
+    })
+}
+
+pub(crate) fn revert_scan_model_repair_core(
+    model_id: i64,
+    database: &DatabaseState,
+    sidecar: &SidecarManager,
+) -> Result<RevertRepairScanModelResponse, String> {
+    let repaired_before = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
+    let had_pose = repaired_before.pose_source != "none";
+    let (restored, had_layer_plan) =
+        database.with_conn(|conn| revert_scan_model_repair_conn(conn, model_id))?;
+    let inspect = build_loaded_inspect(&restored, database, sidecar)?;
+    Ok(RevertRepairScanModelResponse {
+        model: restored,
+        inspect,
+        reverted_from_model_id: model_id,
+        downstream_invalidated: build_downstream_status(had_pose, had_layer_plan, true),
+    })
+}
+
+#[tauri::command]
+pub async fn inspect_scan_model_health(
+    model_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<Value, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || {
+        let model = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
+        sidecar.inspect_scan_mesh_health(json!({
+            "file_path": model.stored_path,
+            "scale_factor": model.unit_scale_factor,
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn preview_repair_scan_model(
+    input: PreviewRepairScanModelInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<PreviewRepairScanModelResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || preview_repair_scan_model_core(&input, &database, &sidecar)).await
+}
+
+#[tauri::command]
+pub async fn apply_repair_scan_model(
+    input: ApplyRepairScanModelInput,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+    scan_paths: tauri::State<'_, ScanModelsPaths>,
+) -> Result<ApplyRepairScanModelResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    let scan_paths = scan_paths.inner().clone();
+    run_blocking(move || apply_repair_scan_model_core(&input, &database, &sidecar, &scan_paths))
+        .await
+}
+
+#[tauri::command]
+pub async fn revert_scan_model_repair(
+    model_id: i64,
+    database: tauri::State<'_, DatabaseState>,
+    sidecar: tauri::State<'_, SidecarManager>,
+) -> Result<RevertRepairScanModelResponse, String> {
+    let database = database.inner().clone();
+    let sidecar = sidecar.inner().clone();
+    run_blocking(move || revert_scan_model_repair_core(model_id, &database, &sidecar)).await
+}
+
 #[tauri::command]
 pub fn set_active_task_scan_model(
     task_id: i64,
@@ -1451,6 +1799,204 @@ mod tests {
             build_loaded_inspect(&reset_model, &database, &sidecar).expect("reset inspect");
         assert_eq!(reset_inspect["pose_applied"].as_bool(), Some(false));
         assert!((reset_inspect["bbox_mm"]["length_x_mm"].as_f64().unwrap() - 120.0).abs() < 0.2);
+
+        sidecar.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_model_mesh_repair_two_stage_non_destructive_downstream_and_revert() {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "packstudio_mesh_repair_{}_{}",
+            std::process::id(),
+            epoch_ms
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let db_path = root.join("packstudio.db");
+        let database = DatabaseState::open_and_migrate(db_path).expect("open db");
+        let sidecar = SidecarManager::new(resolve_sidecar_dir());
+        let scan_paths = ScanModelsPaths {
+            scan_models_dir: root.join("scan_models"),
+        };
+
+        let created = database
+            .create_task(&TaskInput {
+                artifact_name: "梅瓶-破损修复测试".to_string(),
+                task_code: "RP-REPAIR-001".to_string(),
+                artifact_type: "陶瓷器".to_string(),
+                length_mm: Some(120.0),
+                width_mm: Some(120.0),
+                height_mm: Some(240.0),
+                weight_g: Some(1500.0),
+                packaging_level: "grade_1".to_string(),
+                status: "draft".to_string(),
+                assignee: "张工".to_string(),
+                notes: String::new(),
+                orientation_notes: String::new(),
+                orientation_decided_by: String::new(),
+                material_id: None,
+                equipment_id: None,
+            })
+            .expect("create task");
+
+        // Build synthetic broken bottle STL via the spike generator script using the sidecar Python
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let spike_dir = root.join("spike_meshes");
+        let py_bin = if cfg!(target_os = "windows") {
+            repo_root.join("sidecar/.venv/Scripts/python.exe")
+        } else {
+            repo_root.join("sidecar/.venv/bin/python")
+        };
+        let gen_status = std::process::Command::new(&py_bin)
+            .arg(repo_root.join("docs/spike/generate_defective_meshes.py"))
+            .arg("--out-dir")
+            .arg(&spike_dir)
+            .status()
+            .expect("run generate_defective_meshes.py");
+        assert!(gen_status.success(), "generate_defective_meshes.py failed");
+
+        let broken_stl = spike_dir.join("bottle_std_broken.stl");
+        assert!(broken_stl.is_file());
+
+        // 1. Import broken STL into task
+        let imported = import_scan_model_core(
+            &ImportScanModelInput {
+                task_id: created.task.id,
+                file_path: broken_stl.display().to_string(),
+                scale_factor: 1.0,
+                unit_note: String::new(),
+                scanner_model: "POP 4".to_string(),
+                conflict_mode: "new_version".to_string(),
+                is_demo: false,
+            },
+            &database,
+            &sidecar,
+            &scan_paths,
+            None,
+        )
+        .expect("import broken stl");
+        let orig_model = imported.model;
+        assert!(!orig_model.is_repaired);
+        assert!(orig_model.length_x_mm > 160.0); // inflated by floating fragments
+        let orig_bytes = fs::read(&orig_model.stored_path).expect("read original stored bytes");
+
+        // Save a pose & scan layer plan on the original model so we can test downstream invalidation!
+        let _ = database
+            .with_conn(|conn| {
+                save_scan_model_pose_conn(
+                    conn,
+                    orig_model.id,
+                    0.0,
+                    0.0,
+                    15.0,
+                    "manual",
+                    orig_model.length_x_mm,
+                    orig_model.width_y_mm,
+                    orig_model.height_z_mm,
+                    "张工",
+                )
+            })
+            .expect("save initial pose");
+        let fake_scan_layer_json = json!({
+            "artifact_height_mm": orig_model.height_z_mm,
+            "sheet_thickness_mm": 30.0,
+            "plan": { "slice_source": "scan_slice", "layer_count": 9, "layers": [] }
+        })
+        .to_string();
+        database
+            .save_scan_layer_design(created.project.id, &fake_scan_layer_json, Some(5.0))
+            .expect("save initial scan layer design");
+
+        // 2. Stage A: Preview repair -> MUST NOT modify DB active model or original file!
+        let preview_resp = preview_repair_scan_model_core(
+            &PreviewRepairScanModelInput {
+                model_id: orig_model.id,
+                options: ScanRepairOptionsInput::default(),
+            },
+            &database,
+            &sidecar,
+        )
+        .expect("preview repair");
+        assert_eq!(preview_resp.source_model_id, orig_model.id);
+        assert_eq!(preview_resp.preview["persisted"].as_bool(), Some(false));
+        assert_eq!(preview_resp.preview["after"]["is_watertight"].as_bool(), Some(true));
+        assert!(preview_resp.downstream_warning.had_pose);
+        assert!(preview_resp.downstream_warning.had_layer_plan);
+        assert!(preview_resp.downstream_warning.requires_redo);
+
+        // Unconfirmed preview did NOT replace active model or alter original file
+        let models_after_preview = database
+            .with_conn(|conn| list_task_scan_models_conn(conn, created.task.id))
+            .unwrap();
+        assert_eq!(models_after_preview.len(), 1);
+        assert_eq!(models_after_preview[0].id, orig_model.id);
+        assert!(!models_after_preview[0].is_repaired);
+        assert_eq!(fs::read(&orig_model.stored_path).unwrap(), orig_bytes);
+
+        // 3. Stage B: Confirm apply repair -> new repaired record, original untouched, downstream invalidated!
+        let applied = apply_repair_scan_model_core(
+            &ApplyRepairScanModelInput {
+                model_id: orig_model.id,
+                options: ScanRepairOptionsInput::default(),
+            },
+            &database,
+            &sidecar,
+            &scan_paths,
+        )
+        .expect("apply repair");
+        assert!(applied.model.is_repaired);
+        assert_eq!(applied.model.parent_model_id, Some(orig_model.id));
+        assert_eq!(applied.model.pose_source, "none");
+        assert!(applied.model.repair_summary_json.is_some());
+        assert!((applied.model.length_x_mm - 120.0).abs() < 0.05);
+        assert!((applied.model.width_y_mm - 120.0).abs() < 0.05);
+        assert!((applied.model.height_z_mm - 240.0).abs() < 0.05);
+        assert!(applied.downstream_invalidated.had_pose);
+        assert!(applied.downstream_invalidated.had_layer_plan);
+        assert!(applied.downstream_invalidated.requires_redo);
+        // Original file bytes completely unchanged!
+        assert_eq!(fs::read(&orig_model.stored_path).unwrap(), orig_bytes);
+        // Stale scan layer plan was cleared!
+        let has_layers_after_apply = database
+            .with_conn(|conn| task_has_scan_layer_plan_conn(conn, created.task.id))
+            .unwrap();
+        assert!(!has_layers_after_apply);
+
+        // 4. Downstream on confirmed repaired model: pose -> slice
+        let plan = sidecar
+            .generate_scan_model_layer_plan(json!({
+                "file_path": applied.model.stored_path,
+                "scale_factor": applied.model.unit_scale_factor,
+                "pose_rotation_deg": [0.0, 0.0, 0.0],
+                "sheet_thickness_mm": 30.0,
+                "default_offset_mm": 5.0,
+                "tolerance_mm": 0.5,
+            }))
+            .expect("slice repaired model");
+        assert_eq!(plan["layer_count"].as_i64(), Some(8));
+        let max_layer_w = plan["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["bbox_mm"]["width_mm"].as_f64().unwrap())
+            .fold(0.0_f64, f64::max);
+        assert!((max_layer_w - 130.0).abs() < 2.5, "max_layer_w={max_layer_w}");
+
+        // 5. Undo / revert repair -> restores untouched original model as active
+        let reverted = revert_scan_model_repair_core(applied.model.id, &database, &sidecar)
+            .expect("revert repair");
+        assert_eq!(reverted.model.id, orig_model.id);
+        assert!(!reverted.model.is_repaired);
+        assert!(reverted.model.is_active);
+        assert_eq!(fs::read(&reverted.model.stored_path).unwrap(), orig_bytes);
 
         sidecar.shutdown();
         let _ = fs::remove_dir_all(&root);

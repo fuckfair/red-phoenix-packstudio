@@ -23,6 +23,9 @@ const props = defineProps<{
   pickPoints?: [number, number, number][];
   /** Camera move requested by the picking flow. */
   viewPreset?: "iso" | "top" | "bottom" | "front" | "side" | null;
+  /** Optional repair preview highlight overlays (in the same coordinate frame as previewMesh). */
+  filledHolesMesh?: ScanPreviewMesh | null;
+  removedFragmentsMesh?: ScanPreviewMesh | null;
 }>();
 
 const emit = defineEmits<{
@@ -335,6 +338,57 @@ function rebuildSceneContent(reframeCamera = false): void {
     if (!solidMesh) pickTargets.push(wireMesh);
   }
   if (solidMesh) pickTargets.push(solidMesh);
+
+  // Repair preview highlight: newly filled hole patches (bright emerald)
+  if (props.filledHolesMesh && props.filledHolesMesh.preview_triangle_count > 0) {
+    const holeGeo = buildGeometryFromPreview(props.filledHolesMesh);
+    const holeMat = new THREE.MeshStandardMaterial({
+      color: 0x10b981,
+      emissive: 0x047857,
+      emissiveIntensity: 0.35,
+      roughness: 0.35,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const holeMesh = new THREE.Mesh(holeGeo, holeMat);
+    holeMesh.renderOrder = 8;
+    contentGroup.add(holeMesh);
+  }
+
+  // Repair preview highlight: removed floating fragments (vivid translucent red + wireframe)
+  if (props.removedFragmentsMesh && props.removedFragmentsMesh.preview_triangle_count > 0) {
+    const fragGeo = buildGeometryFromPreview(props.removedFragmentsMesh);
+    const fragMat = new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0x991b1b,
+      emissiveIntensity: 0.3,
+      roughness: 0.45,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const fragMesh = new THREE.Mesh(fragGeo, fragMat);
+    fragMesh.renderOrder = 9;
+    contentGroup.add(fragMesh);
+
+    const fragWireGeo = fragGeo.clone();
+    const fragWireMat = new THREE.MeshBasicMaterial({
+      color: 0x991b1b,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.55,
+    });
+    const fragWireMesh = new THREE.Mesh(fragWireGeo, fragWireMat);
+    fragWireMesh.renderOrder = 10;
+    contentGroup.add(fragWireMesh);
+  }
 
   // Bounding box wireframe + L/W/H mm labels (placed cleanly outside edges)
   if (showBbox.value) {
@@ -720,6 +774,8 @@ watch(
     props.savedRotationDeg,
     props.pickMode,
     props.pickPoints,
+    props.filledHolesMesh,
+    props.removedFragmentsMesh,
   ],
   () => {
     if (!scene || !contentGroup) return;
@@ -841,6 +897,18 @@ onBeforeUnmount(() => {
         <span class="hud-dims">
           {{ bboxMm.length_x_mm.toFixed(1) }} × {{ bboxMm.width_y_mm.toFixed(1) }} ×
           {{ bboxMm.height_z_mm.toFixed(1) }} mm
+        </span>
+        <span
+          v-if="filledHolesMesh || removedFragmentsMesh"
+          class="hud-legend"
+          data-testid="scan-3d-repair-legend"
+        >
+          <span v-if="filledHolesMesh" class="legend-item">
+            <i class="legend-swatch swatch-hole"></i>补洞面片
+          </span>
+          <span v-if="removedFragmentsMesh" class="legend-item">
+            <i class="legend-swatch swatch-frag"></i>待删碎片
+          </span>
         </span>
         <span v-if="!pickMode" class="hud-tip" data-testid="scan-pick-hint">
           左键拖动旋转视角，滚轮缩放。
@@ -1061,5 +1129,33 @@ onBeforeUnmount(() => {
 
 .hud-tip {
   color: var(--text-secondary);
+}
+
+.hud-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 500;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.swatch-hole {
+  background: #10b981;
+}
+
+.swatch-frag {
+  background: #ef4444;
 }
 </style>
