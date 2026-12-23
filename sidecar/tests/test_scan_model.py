@@ -255,6 +255,49 @@ class ScanModelTests(unittest.TestCase):
             self.assertTrue(resp["ok"])
             self.assertAlmostEqual(resp["result"]["bbox_mm"]["height_z_mm"], 240.0, places=2)
 
+    def test_large_mesh_voxel_lod_decimation_preserves_original_counts_and_bbox(self) -> None:
+        """Dense mesh > max_preview_triangles is voxel-decimated smoothly without touching source data."""
+        from packstudio_sidecar.scan_model import _build_preview_mesh
+
+        # Build a dense 120x120x240 mm cylindrical shell (~200k triangles)
+        n_theta = 320
+        n_rings = 320
+        thetas = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False)
+        zs = np.linspace(0.0, 240.0, n_rings)
+        cos_t, sin_t = np.cos(thetas), np.sin(thetas)
+        verts = np.empty((n_rings * n_theta, 3), dtype=np.float32)
+        for r, z in enumerate(zs):
+            rad = 45.0 + 15.0 * np.sin(np.pi * z / 240.0)
+            b = r * n_theta
+            verts[b : b + n_theta, 0] = rad * cos_t
+            verts[b : b + n_theta, 1] = rad * sin_t
+            verts[b : b + n_theta, 2] = z
+
+        r_idx = np.arange(n_rings - 1, dtype=np.uint32)[:, None]
+        s_idx = np.arange(n_theta, dtype=np.uint32)[None, :]
+        sn_idx = (s_idx + 1) % n_theta
+        a = r_idx * n_theta + s_idx
+        b = r_idx * n_theta + sn_idx
+        c = (r_idx + 1) * n_theta + sn_idx
+        d = (r_idx + 1) * n_theta + s_idx
+        f1 = np.stack([a, b, c], axis=-1).reshape(-1, 3)
+        f2 = np.stack([a, c, d], axis=-1).reshape(-1, 3)
+        faces = np.vstack([f1, f2])
+        self.assertGreater(faces.shape[0], 200_000)
+
+        preview = _build_preview_mesh(verts, faces, max_preview_triangles=40_000)
+        self.assertTrue(preview["is_decimated"])
+        self.assertGreater(preview["preview_triangle_count"], 5_000)
+        self.assertLessEqual(preview["preview_triangle_count"], 40_000)
+
+        v_bytes = base64.b64decode(preview["vertices_f32_b64"])
+        pv = np.frombuffer(v_bytes, dtype="<f4").reshape(-1, 3)
+        self.assertEqual(pv.shape[0], preview["preview_vertex_count"])
+        span = np.max(pv, axis=0) - np.min(pv, axis=0)
+        self.assertAlmostEqual(float(span[0]), 120.0, delta=3.0)
+        self.assertAlmostEqual(float(span[1]), 120.0, delta=3.0)
+        self.assertAlmostEqual(float(span[2]), 240.0, delta=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

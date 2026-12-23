@@ -66,10 +66,14 @@ DEFAULT_MIN_FRAGMENT_DISTANCE_MM = 5.0
 OPEN_MOUTH_TOP_Z_BAND_RATIO = 0.12
 OPEN_MOUTH_MIN_NORMAL_Z = 0.72
 OPEN_MOUTH_MIN_XY_DIAMETER_RATIO = 0.30
-# Rotation-invariant conservative suspected-mouth heuristic when unposed
+# Rotation-invariant conservative suspected-mouth heuristic when unposed:
+# Diameter threshold is aligned with posed mode (30%) so medium-mouth open vessels
+# (e.g. meiping vases ~42%, collared jars ~45%, cups ~55%) are protected even before posing,
+# while rim/neck flare vs body flare distinguishes open mouths from widening base turntable holes.
 UNPOSED_MOUTH_END_RATIO_MAX = 0.15
-UNPOSED_MOUTH_PERP_DIAM_RATIO_MIN = 0.68
+UNPOSED_MOUTH_PERP_DIAM_RATIO_MIN = OPEN_MOUTH_MIN_XY_DIAMETER_RATIO
 UNPOSED_MOUTH_RADIAL_FLARE_MIN = 0.90
+UNPOSED_MOUTH_RIM_FLARE_MIN = 0.97
 UNPOSED_CONSERVATIVE_NOTE = "未摆正，器口保护按保守口径"
 
 AREA_EPS_MM2 = 1e-6
@@ -1020,16 +1024,35 @@ def _analyze_boundary_loops(
             perp_max = max(float(su.max() - su.min()), float(sv.max() - sv.min()), 1e-6)
             perp_diam_ratio = diameter_mm / perp_max
 
-            # Radial flare check: compare loop radius to near-end shell radius (8%..35% inward)
+            # Radial flare check:
+            # 1) Immediate rim/neck band (1.5%..12% inward): catches medium-mouth vessels with a
+            #    straight or flared neck/lip (e.g. meiping 42%, collared jar 45%) where the wide
+            #    shoulder sits deeper down, while rejecting widening bottom bases (flare < 0.95).
+            # 2) Upper-body band (8%..35% inward): catches wide flaring bowls/basins.
             lu = loop_pts @ u_axis
             lv = loop_pts @ v_axis
-            loop_r = float(np.mean(np.hypot(lu - float(lu.mean()), lv - float(lv.mean()))))
-            near_mask = (proj < float(proj.max()) - 0.08 * ax_span) & (
-                proj > float(proj.max()) - 0.35 * ax_span
+            lu_mean = float(lu.mean())
+            lv_mean = float(lv.mean())
+            loop_r = float(np.mean(np.hypot(lu - lu_mean, lv - lv_mean)))
+            proj_max = float(proj.max())
+
+            rim_mask = (proj < proj_max - 0.015 * ax_span) & (
+                proj > proj_max - 0.12 * ax_span
+            )
+            if np.any(rim_mask):
+                rim_near_r = float(
+                    np.mean(np.hypot(su[rim_mask] - lu_mean, sv[rim_mask] - lv_mean))
+                )
+            else:
+                rim_near_r = loop_r
+            rim_flare = loop_r / max(rim_near_r, 1e-6)
+
+            near_mask = (proj < proj_max - 0.08 * ax_span) & (
+                proj > proj_max - 0.35 * ax_span
             )
             if np.any(near_mask):
                 near_r = float(
-                    np.mean(np.hypot(su[near_mask] - float(lu.mean()), sv[near_mask] - float(lv.mean())))
+                    np.mean(np.hypot(su[near_mask] - lu_mean, sv[near_mask] - lv_mean))
                 )
             else:
                 near_r = loop_r
@@ -1038,7 +1061,10 @@ def _analyze_boundary_loops(
             is_open_mouth = bool(
                 end_ratio <= UNPOSED_MOUTH_END_RATIO_MAX
                 and perp_diam_ratio >= UNPOSED_MOUTH_PERP_DIAM_RATIO_MIN
-                and radial_flare >= UNPOSED_MOUTH_RADIAL_FLARE_MIN
+                and (
+                    radial_flare >= UNPOSED_MOUTH_RADIAL_FLARE_MIN
+                    or rim_flare >= UNPOSED_MOUTH_RIM_FLARE_MIN
+                )
             )
 
         results.append(
