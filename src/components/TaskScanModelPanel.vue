@@ -257,6 +257,8 @@ async function loadScannerProfiles(): Promise<void> {
 const meshHealth = ref<ScanMeshHealthReport | null>(null);
 const inspectingHealth = ref<boolean>(false);
 const repairPreviewResp = ref<PreviewRepairScanModelResponse | null>(null);
+const repairPreviewOptionsSnapshot = ref<ScanRepairOptions | null>(null);
+const repairPreviewInvalidatedHint = ref<string | null>(null);
 const repairPreviewMode = ref<"before" | "after">("after");
 const previewingRepair = ref<boolean>(false);
 const applyingRepair = ref<boolean>(false);
@@ -269,6 +271,40 @@ const repairOptions = ref<ScanRepairOptions>({
   fill_open_mouth: false,
   max_hole_edges: 256,
 });
+
+function repairOptionsEqual(a: ScanRepairOptions | null, b: ScanRepairOptions | null): boolean {
+  if (!a || !b) return false;
+  return (
+    a.remove_duplicates_and_degenerates === b.remove_duplicates_and_degenerates &&
+    a.remove_floating_fragments === b.remove_floating_fragments &&
+    a.fix_normals === b.fix_normals &&
+    a.fill_holes === b.fill_holes &&
+    a.fill_open_mouth === b.fill_open_mouth &&
+    Number(a.max_hole_edges) === Number(b.max_hole_edges)
+  );
+}
+
+watch(
+  repairOptions,
+  (next) => {
+    if (
+      repairPreviewResp.value &&
+      repairPreviewOptionsSnapshot.value &&
+      !repairOptionsEqual(next, repairPreviewOptionsSnapshot.value)
+    ) {
+      repairPreviewResp.value = null;
+      repairPreviewOptionsSnapshot.value = null;
+      repairPreviewInvalidatedHint.value =
+        "修复选项已变更，原预览已作废，请重新点击「生成修复预览」确认后再应用。";
+      noticeMessage.value = null;
+    }
+  },
+  { deep: true }
+);
+
+function hasRepairedChildren(model: TaskScanModel): boolean {
+  return models.value.some((m) => Boolean(m.is_repaired) && m.parent_model_id === model.id);
+}
 
 const hasUnconfirmedRepairPreview = computed<boolean>(() => Boolean(repairPreviewResp.value));
 
@@ -393,12 +429,14 @@ async function handlePreviewMeshRepair(): Promise<void> {
   previewingRepair.value = true;
   errorMessage.value = null;
   noticeMessage.value = null;
+  repairPreviewInvalidatedHint.value = null;
   try {
     const clampedMaxEdges = Math.max(
       8,
       Math.min(512, Math.round(Number(repairOptions.value.max_hole_edges) || 256))
     );
     repairOptions.value.max_hole_edges = clampedMaxEdges;
+    const submittedOptions: ScanRepairOptions = { ...repairOptions.value };
     const res = await runAsyncTask(
       {
         key: "scan:repair-preview",
@@ -411,11 +449,13 @@ async function handlePreviewMeshRepair(): Promise<void> {
       () =>
         previewRepairScanModel({
           model_id: modelId,
-          options: { ...repairOptions.value },
+          options: submittedOptions,
         })
     );
     if (!res) return;
     repairPreviewResp.value = res;
+    repairPreviewOptionsSnapshot.value = { ...submittedOptions };
+    repairPreviewInvalidatedHint.value = null;
     repairPreviewMode.value = "after";
     noticeMessage.value = "已生成修复预览（尚未保存），请核对修复前后尺寸、补洞与碎片清单后再确认应用。";
   } catch (err) {
@@ -428,16 +468,32 @@ async function handlePreviewMeshRepair(): Promise<void> {
 function handleDiscardRepairPreview(): void {
   if (applyingRepair.value) return;
   repairPreviewResp.value = null;
+  repairPreviewOptionsSnapshot.value = null;
+  repairPreviewInvalidatedHint.value = null;
   repairPreviewMode.value = "after";
   errorMessage.value = null;
   noticeMessage.value = "已放弃修复预览，当前仍使用原模型。";
 }
 
 async function handleApplyMeshRepair(): Promise<void> {
-  if (!activeModel.value || !repairPreviewResp.value || props.isLocked || applyingRepair.value) {
+  if (
+    !activeModel.value ||
+    !repairPreviewResp.value ||
+    !repairPreviewOptionsSnapshot.value ||
+    props.isLocked ||
+    applyingRepair.value
+  ) {
+    return;
+  }
+  if (!repairOptionsEqual(repairOptions.value, repairPreviewOptionsSnapshot.value)) {
+    repairPreviewResp.value = null;
+    repairPreviewOptionsSnapshot.value = null;
+    repairPreviewInvalidatedHint.value =
+      "修复选项已变更，原预览已作废，请重新点击「生成修复预览」确认后再应用。";
     return;
   }
   const modelId = activeModel.value.id;
+  const lockedOptions: ScanRepairOptions = { ...repairPreviewOptionsSnapshot.value };
   applyingRepair.value = true;
   errorMessage.value = null;
   noticeMessage.value = null;
@@ -455,11 +511,13 @@ async function handleApplyMeshRepair(): Promise<void> {
       () =>
         applyRepairScanModel({
           model_id: modelId,
-          options: { ...repairOptions.value },
+          options: lockedOptions,
         })
     );
     if (!res) return;
     repairPreviewResp.value = null;
+    repairPreviewOptionsSnapshot.value = null;
+    repairPreviewInvalidatedHint.value = null;
     activeModel.value = res.model;
     activeInspect.value = res.inspect;
     syncPoseStateFromModel(res.model);
@@ -514,6 +572,8 @@ async function handleRevertMeshRepair(): Promise<void> {
     );
     if (!res) return;
     repairPreviewResp.value = null;
+    repairPreviewOptionsSnapshot.value = null;
+    repairPreviewInvalidatedHint.value = null;
     activeModel.value = res.model;
     activeInspect.value = res.inspect;
     syncPoseStateFromModel(res.model);
@@ -522,7 +582,11 @@ async function handleRevertMeshRepair(): Promise<void> {
     if (res.downstream_invalidated?.had_layer_plan) {
       emit("layers-invalidated");
     }
-    noticeMessage.value = `已撤销修复，恢复为原始模型 ${res.model.source_filename}（v${res.model.version_no}）。`;
+    const baseRevert = `已撤销修复，恢复为原始模型 ${res.model.source_filename}（v${res.model.version_no}）。`;
+    noticeMessage.value =
+      res.downstream_invalidated?.requires_redo && res.downstream_invalidated.message
+        ? `${baseRevert} ${res.downstream_invalidated.message}`
+        : baseRevert;
     emit("db-updated");
     emit("model-updated", res.model);
   } catch (err) {
@@ -1431,6 +1495,11 @@ async function handleSwitchVersion(model: TaskScanModel): Promise<void> {
 
 async function handleDeleteModel(model: TaskScanModel): Promise<void> {
   if (props.isLocked || deletingId.value !== null) return;
+  if (hasRepairedChildren(model)) {
+    errorMessage.value =
+      "该原始模型存在已修复子版本，为保证可撤销恢复原始版，禁止删除原始模型；请先撤销或删除对应的修复版后再试。";
+    return;
+  }
   deletingId.value = model.id;
   errorMessage.value = null;
   try {
@@ -1928,6 +1997,15 @@ onMounted(() => {
                   </ActionButton>
                 </div>
 
+                <!-- Explicit hint when option change invalidated previous preview -->
+                <div
+                  v-if="repairPreviewInvalidatedHint && !repairPreviewResp"
+                  class="repair-warn-box"
+                  data-testid="scan-repair-invalidated-hint"
+                >
+                  {{ repairPreviewInvalidatedHint }}
+                </div>
+
                 <!-- Stage A Preview Comparison Panel -->
                 <div
                   v-if="repairPreviewResp"
@@ -2179,11 +2257,16 @@ onMounted(() => {
                     v-if="!isLocked"
                     type="button"
                     class="ver-del-btn"
-                    :disabled="deletingId === item.id"
-                    title="删除此版本"
+                    :data-testid="`scan-version-del-${item.id}`"
+                    :disabled="deletingId === item.id || hasRepairedChildren(item)"
+                    :title="
+                      hasRepairedChildren(item)
+                        ? '存在修复版子版本，禁止删除原始模型（请先删除修复版）'
+                        : '删除此版本'
+                    "
                     @click="handleDeleteModel(item)"
                   >
-                    删除
+                    {{ hasRepairedChildren(item) ? "原始留底" : "删除" }}
                   </button>
                 </div>
               </div>

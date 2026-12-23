@@ -771,15 +771,21 @@ def handle_request(
 
         if method == "inspect_scan_mesh_health":
             params = _require_params(request)
+            raw_pose = params.get("pose_rotation_deg")
+            pose_rotation = raw_pose if isinstance(raw_pose, list) else None
             result = inspect_scan_mesh_health(
                 file_path=str(params.get("file_path") or params.get("path")),
                 scale_factor=float(params.get("scale_factor", 1.0)),
                 options=params.get("options"),
+                has_confirmed_pose=bool(params.get("has_confirmed_pose", False)),
+                pose_rotation_deg=pose_rotation,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
         if method == "preview_repair_scan_model":
             params = _require_params(request)
+            raw_pose = params.get("pose_rotation_deg")
+            pose_rotation = raw_pose if isinstance(raw_pose, list) else None
             result = preview_repair_scan_model(
                 file_path=str(params.get("file_path") or params.get("path")),
                 scale_factor=float(params.get("scale_factor", 1.0)),
@@ -788,11 +794,15 @@ def handle_request(
                 max_preview_triangles=int(
                     params.get("max_preview_triangles", DEFAULT_MAX_PREVIEW_TRIANGLES)
                 ),
+                has_confirmed_pose=bool(params.get("has_confirmed_pose", False)),
+                pose_rotation_deg=pose_rotation,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
         if method == "repair_scan_mesh_to_file":
             params = _require_params(request)
+            raw_pose = params.get("pose_rotation_deg")
+            pose_rotation = raw_pose if isinstance(raw_pose, list) else None
             result = repair_scan_mesh_to_file(
                 file_path=str(params.get("file_path") or params.get("source_path")),
                 output_path=str(params["output_path"]),
@@ -802,6 +812,8 @@ def handle_request(
                 max_preview_triangles=int(
                     params.get("max_preview_triangles", DEFAULT_MAX_PREVIEW_TRIANGLES)
                 ),
+                has_confirmed_pose=bool(params.get("has_confirmed_pose", False)),
+                pose_rotation_deg=pose_rotation,
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 

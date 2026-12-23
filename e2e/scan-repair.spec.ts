@@ -906,7 +906,7 @@ async function installMeshRepairTauriMock(page: Page): Promise<void> {
                 had_pose: false,
                 had_layer_plan: hadLayer,
                 requires_redo: hadLayer,
-                message: hadLayer ? "已撤销修复，原有分层已失效。" : "",
+                message: hadLayer ? "已撤销修复；原有分层设计已失效，请重新生成分层。" : "",
               },
             };
           }
@@ -1046,12 +1046,24 @@ test("scan mode mesh repair: non-technical copy, preview highlights, guard, down
   await expect(page.getByTestId("scan-error-banner")).toContainText("尚未确认");
   await expect(page.getByTestId("scan-step-card-import")).toBeVisible();
 
-  // Verify over-threshold hole option updates report cleanly
+  // Blocker #1: Changing ANY repair option after preview MUST invalidate preview & hide confirm button!
+  await page.getByTestId("scan-repair-fill-mouth-checkbox").check();
+  await expect(page.getByTestId("scan-repair-preview")).toBeHidden();
+  await expect(page.getByTestId("scan-repair-apply-btn")).toBeHidden();
+  await expect(page.getByTestId("scan-repair-invalidated-hint")).toContainText("原预览已作废");
+  // Uncheck back and verify max-edges change also invalidates an active preview
+  await page.getByTestId("scan-repair-fill-mouth-checkbox").uncheck();
+  await page.getByTestId("scan-repair-preview-btn").click();
+  await expect(page.getByTestId("scan-repair-preview")).toBeVisible();
+
   await page.getByTestId("scan-repair-max-edges-input").fill("32");
+  await expect(page.getByTestId("scan-repair-preview")).toBeHidden();
+  await expect(page.getByTestId("scan-repair-invalidated-hint")).toContainText("重新点击");
   await page.getByTestId("scan-repair-preview-btn").click();
   await expect(page.getByTestId("scan-repair-holes")).toContainText("超过安全上限");
-  // Restore 256 edges and regenerate preview
+  // Restore 256 edges and regenerate preview before applying
   await page.getByTestId("scan-repair-max-edges-input").fill("256");
+  await expect(page.getByTestId("scan-repair-preview")).toBeHidden();
   await page.getByTestId("scan-repair-preview-btn").click();
   await expect(page.getByTestId("scan-repair-filled-holes")).toContainText("3 处");
 
@@ -1061,6 +1073,11 @@ test("scan mode mesh repair: non-technical copy, preview highlights, guard, down
   await expect(page.getByTestId("scan-repair-status-pill")).toHaveText("已修复");
   await expect(page.getByTestId("scan-repair-applied-bar")).toContainText("当前为已修复版本");
   await expect(page.getByTestId("scan-notice-banner")).toContainText("已失效");
+
+  // Medium-risk b): Original model delete button MUST be protected/disabled while repaired child exists
+  const origDelBtn = page.getByTestId("scan-version-del-1");
+  await expect(origDelBtn).toBeDisabled();
+  await expect(origDelBtn).toHaveText("原始留底");
 
   if (shotDir) {
     await page.screenshot({ path: path.join(shotDir, "repair_applied_state.png") });
@@ -1076,10 +1093,13 @@ test("scan mode mesh repair: non-technical copy, preview highlights, guard, down
   );
   expect(slicedModelId).toBe(2);
 
-  // 6. Undo / revert repair -> restores original untouched model (v1)
+  // 6. Undo / revert repair -> restores original untouched model (v1) & accurately reports only layers invalidated
   await page.getByTestId("scan-step-import").locator("button").click();
   await page.getByTestId("scan-repair-revert-btn").click();
   await expect(page.getByTestId("scan-repair-applied-bar")).toBeHidden();
-  await expect(page.getByTestId("scan-notice-banner")).toContainText("恢复为原始模型");
+  const revertBanner = page.getByTestId("scan-notice-banner");
+  await expect(revertBanner).toContainText("恢复为原始模型");
+  await expect(revertBanner).toContainText("分层");
+  await expect(revertBanner).not.toContainText("摆正");
   await expect(page.getByTestId("scan-repair-status-pill")).toHaveText("发现待修复问题");
 });

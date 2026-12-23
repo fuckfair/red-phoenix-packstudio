@@ -18,6 +18,7 @@ from packstudio_sidecar.mesh_pose import (
     suggest_scan_model_pose,
 )
 from packstudio_sidecar.mesh_repair import (
+    UNPOSED_CONSERVATIVE_NOTE,
     inspect_scan_mesh_health,
     preview_repair_scan_model,
     repair_scan_mesh_to_file,
@@ -124,11 +125,20 @@ class TestMeshRepair(unittest.TestCase):
                 clean_ref = info["clean_metrics"]
                 orig_sha = hashlib.sha256(broken_path.read_bytes()).hexdigest()
 
-                health = inspect_scan_mesh_health(str(broken_path))
+                health = inspect_scan_mesh_health(
+                    str(broken_path),
+                    has_confirmed_pose=True,
+                    pose_rotation_deg=(0.0, 0.0, 0.0),
+                )
                 self.assertTrue(health["needs_repair"], case_name)
                 self.assertEqual(health["issues"]["floating_fragment_count"], 3, case_name)
 
-                preview = preview_repair_scan_model(str(broken_path), include_preview=True)
+                preview = preview_repair_scan_model(
+                    str(broken_path),
+                    include_preview=True,
+                    has_confirmed_pose=True,
+                    pose_rotation_deg=(0.0, 0.0, 0.0),
+                )
                 self.assertFalse(preview["persisted"])
                 self.assertFalse(preview["before"]["is_watertight"])
                 self.assertTrue(preview["after"]["is_watertight"], case_name)
@@ -141,7 +151,12 @@ class TestMeshRepair(unittest.TestCase):
                 self.assertIsNotNone(preview["highlight_overlays"]["removed_fragments_mesh"])
 
                 repaired_path = root / f"{case_name}_repaired.stl"
-                saved = repair_scan_mesh_to_file(str(broken_path), str(repaired_path))
+                saved = repair_scan_mesh_to_file(
+                    str(broken_path),
+                    str(repaired_path),
+                    has_confirmed_pose=True,
+                    pose_rotation_deg=(0.0, 0.0, 0.0),
+                )
                 self.assertTrue(saved["persisted"])
                 self.assertTrue(repaired_path.is_file())
 
@@ -173,8 +188,13 @@ class TestMeshRepair(unittest.TestCase):
                 *_build_open_bowl_with_bottom_hole(radius_mm=90.0, height_mm=60.0, n_theta=48),
             )
 
-            # Default: fill_open_mouth=False
-            prev_default = preview_repair_scan_model(str(bowl_path), include_preview=False)
+            # Default: fill_open_mouth=False with confirmed upright pose
+            prev_default = preview_repair_scan_model(
+                str(bowl_path),
+                include_preview=False,
+                has_confirmed_pose=True,
+                pose_rotation_deg=(0.0, 0.0, 0.0),
+            )
             self.assertEqual(prev_default["delta"]["filled_hole_count"], 1)
             self.assertEqual(prev_default["delta"]["open_mouth_skipped_count"], 1)
             self.assertFalse(prev_default["after"]["is_watertight"])
@@ -189,11 +209,291 @@ class TestMeshRepair(unittest.TestCase):
                 str(bowl_path),
                 options={"fill_open_mouth": True},
                 include_preview=False,
+                has_confirmed_pose=True,
+                pose_rotation_deg=(0.0, 0.0, 0.0),
             )
             self.assertEqual(prev_opt_in["delta"]["filled_hole_count"], 2)
             self.assertEqual(prev_opt_in["delta"]["open_mouth_skipped_count"], 0)
             self.assertTrue(prev_opt_in["after"]["is_watertight"])
             self.assertEqual(prev_opt_in["after"]["boundary_edges"], 0)
+
+    def test_tilted_and_upside_down_open_vessels_mouth_never_mistakenly_filled(self) -> None:
+        """Blocker #2: Tilted & upside-down open bowls/cups must NOT have their mouth auto-filled."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bv, bf = _build_open_bowl_with_bottom_hole(radius_mm=90.0, height_mm=60.0, n_theta=48)
+
+            # 1. Tilted 40 deg X, -25 deg Y (unposed)
+            rot_tilt = rotation_matrix_from_xyz_deg(40.0, -25.0, 15.0)
+            tilted_bowl = _write_indexed_stl(root / "bowl_tilted.stl", bv @ rot_tilt.T, bf)
+            prev_tilt = preview_repair_scan_model(
+                str(tilted_bowl), include_preview=False, has_confirmed_pose=False
+            )
+            self.assertEqual(prev_tilt["pose_aware_mode"], "unposed_conservative")
+            self.assertFalse(prev_tilt["after"]["is_watertight"])
+            self.assertEqual(prev_tilt["after"]["boundary_edges"], 48)
+            self.assertEqual(prev_tilt["delta"]["open_mouth_skipped_count"], 1)
+            self.assertTrue(
+                any(UNPOSED_CONSERVATIVE_NOTE in h["reason"] for h in prev_tilt["holes"])
+            )
+
+            # 2. Upside-down 180 deg X (mouth sits at Z=0! Must NOT get bottom exemption!)
+            rot_flip = rotation_matrix_from_xyz_deg(180.0, 0.0, 0.0)
+            upside_bowl = _write_indexed_stl(root / "bowl_upside_down.stl", bv @ rot_flip.T, bf)
+            prev_flip = preview_repair_scan_model(
+                str(upside_bowl), include_preview=False, has_confirmed_pose=False
+            )
+            self.assertFalse(prev_flip["after"]["is_watertight"])
+            self.assertEqual(prev_flip["after"]["boundary_edges"], 48)
+            self.assertEqual(prev_flip["delta"]["open_mouth_skipped_count"], 1)
+            self.assertTrue(
+                any(UNPOSED_CONSERVATIVE_NOTE in h["reason"] for h in prev_flip["holes"])
+            )
+
+            # 3. Upside-down bowl WITH confirmed uprighting pose (-180 deg X) -> posed evaluation
+            #    puts mouth at +Z (protected) and foot at Z=0 (filled)!
+            prev_flip_posed = preview_repair_scan_model(
+                str(upside_bowl),
+                include_preview=False,
+                has_confirmed_pose=True,
+                pose_rotation_deg=(-180.0, 0.0, 0.0),
+            )
+            self.assertEqual(prev_flip_posed["pose_aware_mode"], "confirmed_pose")
+            self.assertEqual(prev_flip_posed["delta"]["filled_hole_count"], 1)
+            self.assertEqual(prev_flip_posed["delta"]["open_mouth_skipped_count"], 1)
+            self.assertFalse(prev_flip_posed["after"]["is_watertight"])
+            self.assertEqual(prev_flip_posed["after"]["boundary_edges"], 48)
+
+    def test_post_check_rollback_on_non_manifold_and_self_intersection(self) -> None:
+        """Medium-risk a): Holes whose DP patch adds non-manifold edges or self-intersections are rolled back."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Case A (non-manifold rollback): 1-component manifold skewed box with open 4-edge top (4,5,6,7).
+            # Diagonal (4,6) is strictly shorter than (5,7) so DP always chooses (4,6),
+            # while a manifold arch connected from the bottom inner triangle (8,9,10) already uses
+            # edge (4,6) with incidence 2 -> adding diagonal (4,6) raises incidence to 3 -> rollback!
+            nm_v = np.array(
+                [
+                    [0.0, 0.0, 0.0],      # 0
+                    [50.0, 0.0, 0.0],     # 1
+                    [30.0, 40.0, 0.0],    # 2
+                    [-20.0, 40.0, 0.0],   # 3
+                    [0.0, 0.0, 40.0],     # 4
+                    [50.0, 0.0, 40.0],    # 5
+                    [30.0, 40.0, 40.0],   # 6
+                    [-20.0, 40.0, 40.0],  # 7
+                    [10.0, 15.0, 0.0],    # 8
+                    [25.0, 15.0, 0.0],    # 9
+                    [18.0, 25.0, 0.0],    # 10
+                    [15.0, 20.0, 65.0],   # 11
+                ],
+                dtype=np.float64,
+            )
+            nm_faces = np.asarray(
+                [
+                    (0, 1, 5), (0, 5, 4),
+                    (1, 2, 6), (1, 6, 5),
+                    (2, 3, 7), (2, 7, 6),
+                    (3, 0, 4), (3, 4, 7),
+                    (0, 8, 1), (1, 8, 9), (1, 9, 2), (2, 9, 10), (2, 10, 3), (3, 10, 8), (3, 8, 0),
+                    (8, 9, 6), (8, 6, 4),
+                    (9, 10, 11), (9, 11, 6),
+                    (10, 8, 4), (10, 4, 11),
+                    (4, 6, 11),
+                ],
+                dtype=np.int64,
+            )
+            nm_path = _write_indexed_stl(root / "nm_rollback.stl", nm_v, nm_faces)
+
+            prev_nm = preview_repair_scan_model(
+                str(nm_path),
+                options={"fill_open_mouth": True, "max_hole_diameter_ratio": 1.5},
+                include_preview=False,
+                has_confirmed_pose=True,
+                pose_rotation_deg=(0.0, 0.0, 0.0),
+            )
+            self.assertEqual(prev_nm["delta"]["filled_hole_count"], 0)
+            self.assertEqual(prev_nm["delta"]["rollback_hole_count"], 1)
+            self.assertEqual(prev_nm["after"]["non_manifold_edges"], 0)
+            self.assertEqual(prev_nm["holes"][0]["status"], "skipped")
+            self.assertEqual(prev_nm["holes"][0]["reason_code"], "POST_CHECK_NON_MANIFOLD_ROLLBACK")
+
+            # Case B (self-intersection rollback): 1-component manifold open cube with a solid
+            # manifold column rising from bottom inner triangle (8,9,10) straight through the z=40
+            # top opening up to z=65 -> DP patch at z=40 pierces the column -> rollback!
+            si_v = np.array(
+                [
+                    [0.0, 0.0, 0.0],     # 0
+                    [40.0, 0.0, 0.0],    # 1
+                    [40.0, 40.0, 0.0],   # 2
+                    [0.0, 40.0, 0.0],    # 3
+                    [0.0, 0.0, 40.0],    # 4
+                    [40.0, 0.0, 40.0],   # 5
+                    [40.0, 40.0, 40.0],  # 6
+                    [0.0, 40.0, 40.0],   # 7
+                    [15.0, 15.0, 0.0],   # 8
+                    [25.0, 15.0, 0.0],   # 9
+                    [20.0, 25.0, 0.0],   # 10
+                    [15.0, 15.0, 65.0],  # 11
+                    [25.0, 15.0, 65.0],  # 12
+                    [20.0, 25.0, 65.0],  # 13
+                ],
+                dtype=np.float64,
+            )
+            si_faces = np.asarray(
+                [
+                    (0, 1, 5), (0, 5, 4),
+                    (1, 2, 6), (1, 6, 5),
+                    (2, 3, 7), (2, 7, 6),
+                    (3, 0, 4), (3, 4, 7),
+                    (0, 8, 1), (1, 8, 9), (1, 9, 2), (2, 9, 10), (2, 10, 3), (3, 10, 8), (3, 8, 0),
+                    (8, 9, 12), (8, 12, 11),
+                    (9, 10, 13), (9, 13, 12),
+                    (10, 8, 11), (10, 11, 13),
+                    (11, 12, 13),
+                ],
+                dtype=np.int64,
+            )
+            si_path = _write_indexed_stl(root / "self_intersect_rollback.stl", si_v, si_faces)
+            prev_si = preview_repair_scan_model(
+                str(si_path),
+                options={"fill_open_mouth": True, "max_hole_diameter_ratio": 1.5},
+                include_preview=False,
+                has_confirmed_pose=True,
+                pose_rotation_deg=(0.0, 0.0, 0.0),
+            )
+            self.assertEqual(prev_si["delta"]["filled_hole_count"], 0)
+            self.assertEqual(prev_si["delta"]["rollback_hole_count"], 1)
+            self.assertEqual(prev_si["delta"]["added_hole_faces"], 0)
+            self.assertEqual(prev_si["holes"][0]["status"], "skipped")
+            self.assertEqual(
+                prev_si["holes"][0]["reason_code"], "POST_CHECK_SELF_INTERSECTION_ROLLBACK"
+            )
+
+    def test_coarse_mesh_near_surface_piece_not_mistakenly_deleted(self) -> None:
+        """Medium-risk e): On a coarse 100mm-edge wall, a piece 1.5mm from face center is protected."""
+        with tempfile.TemporaryDirectory() as td:
+            # Coarse 100 x 100 x 100 mm cube (only 12 triangles; vertices are >= 70 mm from face centers!)
+            cube_v = np.array(
+                [
+                    [-50.0, -50.0, 0.0],
+                    [50.0, -50.0, 0.0],
+                    [50.0, 50.0, 0.0],
+                    [-50.0, 50.0, 0.0],
+                    [-50.0, -50.0, 100.0],
+                    [50.0, -50.0, 100.0],
+                    [50.0, 50.0, 100.0],
+                    [-50.0, 50.0, 100.0],
+                ],
+                dtype=np.float64,
+            )
+            cube_f = np.array(
+                [
+                    [0, 2, 1], [0, 3, 2],
+                    [4, 5, 6], [4, 6, 7],
+                    [0, 1, 5], [0, 5, 4],
+                    [1, 2, 6], [1, 6, 5],
+                    [2, 3, 7], [2, 7, 6],
+                    [3, 0, 4], [3, 4, 7],
+                ],
+                dtype=np.int64,
+            )
+            # Subdivide cube a bit on one side? Wait: face_ratio of 8-face octahedron vs 12-face cube would be
+            # 8/20 = 40% (>2%)! To test the EXACT distance rule on a coarse large wall while keeping fragment
+            # face_ratio < 2%, build a fine body + one giant 100x100 mm flat coarse side wall, OR add a
+            # fine dense base (600 faces) with a giant 120 mm coarse top cap (2 triangles)!
+            # Build a 600-face box whose +X wall is ONLY 2 coarse triangles (100x100 mm), while -X wall has
+            # 600 triangles so the 8-face octahedron has face_ratio < 1.3% (passes is_small check!).
+            body_v, body_f, _ = build_bottle_mesh(120.0, 120.0, 120.0, radial_segments=32, num_rings=10)
+            # Flatten body into a box? Even cleaner: weld a 100x100 coarse plate onto the bottle side, or
+            # create a 20x20 subdivided bottom + 2-triangle coarse top plate of a 120x120x120 cube!
+            # Actually: simply place a coarse 120x120x120 cube whose bottom face is a 20x20 grid (800 tris)
+            # and top face (z=120) is ONLY 2 giant triangles (vertices at ±60, ±60, 120 -> 84.8 mm from center (0,0,120)!)
+            # Connect bottom grid cleanly? Even simpler: subdivide ONLY the 4 side walls? No, we only need
+            # a 1-component mesh where z=120 has 2 giant triangles!
+            # Easy: build a pyramid/prism? Even easier: start from the 12-tri cube and subdivide ONLY bottom
+            # triangles recursively by inserting centroids inside the bottom face (no T-junctions)!
+            verts_list = cube_v.tolist()
+            faces_list = cube_f.tolist()
+            # Subdivide triangle 0 ([0,2,1]) and triangle 1 ([0,3,2]) internally 1->3 repeatedly (pure manifold!)
+            to_sub = [0, 1]
+            remaining_f = faces_list[2:]
+            sub_tris = [faces_list[0], faces_list[1]]
+            for _ in range(5):  # 2 * 3^5 = 486 triangles on bottom face -> total ~500 faces!
+                next_tris = []
+                for a, b, c in sub_tris:
+                    mid = [
+                        (verts_list[a][0] + verts_list[b][0] + verts_list[c][0]) / 3.0,
+                        (verts_list[a][1] + verts_list[b][1] + verts_list[c][1]) / 3.0,
+                        (verts_list[a][2] + verts_list[b][2] + verts_list[c][2]) / 3.0,
+                    ]
+                    m_idx = len(verts_list)
+                    verts_list.append(mid)
+                    next_tris.append([a, b, m_idx])
+                    next_tris.append([b, c, m_idx])
+                    next_tris.append([c, a, m_idx])
+                sub_tris = next_tris
+            main_v = np.asarray(verts_list, dtype=np.float64)
+            main_f = np.asarray(remaining_f + sub_tris, dtype=np.int64)
+
+            # Near piece: 2 mm radius octahedron centered at (0, 0, 103.5) -> lowest vertex at z=101.5,
+            # which is ONLY 1.5 mm from the center of the coarse 100x100 top face (z=100),
+            # while distance to nearest top-face corner vertex (±50, ±50, 100) is 70.7 mm!
+            near_v, near_f = _make_octahedron_fragment(np.array([0.0, 0.0, 103.5]), radius_mm=2.0)
+            # Far piece: 2 mm radius octahedron centered at (0, 0, 120.0) -> 18.0 mm above z=100!
+            far_v, far_f = _make_octahedron_fragment(np.array([0.0, 0.0, 120.0]), radius_mm=2.0)
+
+            off1 = main_v.shape[0]
+            off2 = off1 + near_v.shape[0]
+            all_v = np.vstack([main_v, near_v, far_v])
+            all_f = np.vstack([main_f, near_f + off1, far_f + off2])
+            coarse_path = _write_indexed_stl(Path(td) / "coarse_wall_near_piece.stl", all_v, all_f)
+
+            prev = preview_repair_scan_model(str(coarse_path), include_preview=False)
+            self.assertEqual(prev["delta"]["removed_fragment_count"], 1)
+            self.assertEqual(prev["delta"]["preserved_part_count"], 1)
+            near_comp = [c for c in prev["components"] if c["reason_code"] == "NEAR_BODY_PROTECTED"]
+            self.assertEqual(len(near_comp), 1)
+            self.assertAlmostEqual(near_comp[0]["distance_to_main_mm"], 1.5, delta=0.1)
+
+    def test_large_500k_face_mesh_preview_performance(self) -> None:
+        """Medium-risk f): 500k-face defective mesh preview completes smoothly and produces watertight output."""
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            v, f, meta = build_bottle_mesh(120.0, 120.0, 240.0, radial_segments=512, num_rings=490)
+            tags = meta["face_tags"]
+            keep = np.ones(f.shape[0], dtype=bool)
+            for i, (reg, r, s) in enumerate(tags):
+                if reg == "side" and 200 <= r <= 201 and 50 <= s <= 53:
+                    keep[i] = False
+            f_broken = f[keep].copy()
+            rng = np.random.default_rng(2026)
+            flip_idx = rng.choice(f_broken.shape[0], size=20_000, replace=False)
+            f_broken[flip_idx] = f_broken[flip_idx][:, [0, 2, 1]]
+            fv1, ff1 = _make_octahedron_fragment(np.array([90.0, 0.0, 120.0]), radius_mm=3.5)
+            fv2, ff2 = _make_octahedron_fragment(np.array([-90.0, 80.0, 60.0]), radius_mm=3.5)
+            off1 = v.shape[0]
+            off2 = off1 + fv1.shape[0]
+            all_v = np.vstack([v, fv1, fv2])
+            all_f = np.vstack([f_broken, ff1 + off1, ff2 + off2])
+            self.assertGreaterEqual(all_f.shape[0], 500_000)
+
+            stl_path = _write_indexed_stl(Path(td) / "bottle_500k.stl", all_v, all_f)
+            t0 = time.perf_counter()
+            prev = preview_repair_scan_model(
+                str(stl_path),
+                include_preview=True,
+                has_confirmed_pose=True,
+                pose_rotation_deg=(0.0, 0.0, 0.0),
+            )
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 30.0, f"500k-face repair preview took too long: {elapsed:.2f}s")
+            self.assertTrue(prev["after"]["is_watertight"])
+            self.assertEqual(prev["delta"]["removed_fragment_count"], 2)
+            self.assertEqual(prev["delta"]["filled_hole_count"], 1)
+            self.assertAlmostEqual(prev["after"]["bbox_mm"]["length_x_mm"], 120.0, delta=0.1)
+            self.assertAlmostEqual(prev["after"]["bbox_mm"]["height_z_mm"], 240.0, delta=0.1)
 
     def test_separate_jar_lid_protected_while_floating_fragments_removed(self) -> None:
         """A separate jar lid (分体罐盖) must NOT be deleted; small distant floating fragments ARE removed."""

@@ -296,6 +296,34 @@ fn cleanup_managed_scan_file(scan_models_dir: &Path, stored_path: &str) {
     }
 }
 
+/// RAII guard that automatically removes newly created files on ANY error / early-return
+/// path unless explicitly committed after SQLite persistence succeeds.
+struct OrphanFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl OrphanFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OrphanFileGuard {
+    fn drop(&mut self) {
+        if !self.committed && self.path.is_file() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn format_unit_note(scale_factor: f64, custom_note: &str) -> String {
     let trimmed = custom_note.trim();
     if !trimmed.is_empty() {
@@ -423,6 +451,7 @@ pub(crate) fn import_scan_model_core(
     let dest_path = scan_paths
         .scan_models_dir
         .join(format!("task_{}_{}_{}.{}", input.task_id, epoch_ms, safe_stem, fmt));
+    let mut dest_guard = OrphanFileGuard::new(dest_path.clone());
 
     fs::copy(&src_path, &dest_path)
         .map_err(|err| format!("复制三维模型至应用数据目录失败：{err}"))?;
@@ -470,16 +499,9 @@ pub(crate) fn import_scan_model_core(
         "new_version"
     };
 
-    let save_res = database
-        .with_conn(|conn| save_task_scan_model_conn(conn, &record, conflict_mode));
-
-    let (saved_model, replaced_old_path) = match save_res {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = fs::remove_file(&dest_path);
-            return Err(err);
-        }
-    };
+    let (saved_model, replaced_old_path) =
+        database.with_conn(|conn| save_task_scan_model_conn(conn, &record, conflict_mode))?;
+    dest_guard.commit();
 
     if let Some(old_path) = replaced_old_path {
         cleanup_managed_scan_file(&scan_paths.scan_models_dir, &old_path);
@@ -618,6 +640,7 @@ pub async fn import_demo_bottle_scan_model(
         let temp_stl = scan_paths
             .scan_models_dir
             .join(format!("_tmp_demo_bottle_{epoch_ms}.stl"));
+        let _temp_guard = OrphanFileGuard::new(temp_stl.clone());
 
         let gen = sidecar.generate_demo_bottle_stl(json!({
             "output_path": temp_stl.display().to_string(),
@@ -637,15 +660,13 @@ pub async fn import_demo_bottle_scan_model(
             conflict_mode: mode,
             is_demo: true,
         };
-        let res = import_scan_model_core(
+        import_scan_model_core(
             &input,
             &database,
             &sidecar,
             &scan_paths,
             Some(&preset_name),
-        );
-        let _ = fs::remove_file(&temp_stl);
-        res
+        )
     })
     .await
 }
@@ -1137,6 +1158,32 @@ fn build_downstream_status(had_pose: bool, had_layer_plan: bool, applied: bool) 
     }
 }
 
+fn build_revert_downstream_status(had_pose: bool, had_layer_plan: bool) -> DownstreamInvalidationStatus {
+    let requires_redo = had_pose || had_layer_plan;
+    let message = match (had_pose, had_layer_plan) {
+        (true, true) => "已撤销修复；修复版上的摆正姿态与分层设计已失效，请重新摆正并生成分层。".to_string(),
+        (true, false) => "已撤销修复；修复版上的摆正姿态已失效，请重新确认摆正。".to_string(),
+        (false, true) => "已撤销修复；原有分层设计已失效，请重新生成分层。".to_string(),
+        (false, false) => String::new(),
+    };
+    DownstreamInvalidationStatus {
+        had_pose,
+        had_layer_plan,
+        requires_redo,
+        message,
+    }
+}
+
+fn effective_pose_for_repair(current: &TaskScanModel, source: &TaskScanModel) -> (bool, [f64; 3]) {
+    if current.pose_source != "none" {
+        (true, model_pose_angles(current))
+    } else if source.pose_source != "none" {
+        (true, model_pose_angles(source))
+    } else {
+        (false, [0.0, 0.0, 0.0])
+    }
+}
+
 pub(crate) fn preview_repair_scan_model_core(
     input: &PreviewRepairScanModelInput,
     database: &DatabaseState,
@@ -1144,7 +1191,8 @@ pub(crate) fn preview_repair_scan_model_core(
 ) -> Result<PreviewRepairScanModelResponse, String> {
     let current_model = database.with_conn(|conn| get_scan_model_conn(conn, input.model_id))?;
     let source_model = resolve_original_source_model(database, &current_model)?;
-    let had_pose = current_model.pose_source != "none" || source_model.pose_source != "none";
+    let (has_confirmed_pose, pose_angles) = effective_pose_for_repair(&current_model, &source_model);
+    let had_pose = has_confirmed_pose;
     let had_layer_plan =
         database.with_conn(|conn| task_has_scan_layer_plan_conn(conn, current_model.task_id))?;
 
@@ -1153,6 +1201,8 @@ pub(crate) fn preview_repair_scan_model_core(
         "scale_factor": source_model.unit_scale_factor,
         "options": repair_options_to_json(&input.options),
         "include_preview": true,
+        "has_confirmed_pose": has_confirmed_pose,
+        "pose_rotation_deg": [pose_angles[0], pose_angles[1], pose_angles[2]],
     }))?;
 
     Ok(PreviewRepairScanModelResponse {
@@ -1176,7 +1226,8 @@ pub(crate) fn apply_repair_scan_model_core(
     }
 
     let source_model = resolve_original_source_model(database, &current_model)?;
-    let had_pose = current_model.pose_source != "none" || source_model.pose_source != "none";
+    let (has_confirmed_pose, pose_angles) = effective_pose_for_repair(&current_model, &source_model);
+    let had_pose = has_confirmed_pose;
 
     fs::create_dir_all(&scan_paths.scan_models_dir)
         .map_err(|err| format!("创建修复模型存储目录失败：{err}"))?;
@@ -1190,6 +1241,8 @@ pub(crate) fn apply_repair_scan_model_core(
         "task_{}_{}_{}_repaired.stl",
         source_model.task_id, epoch_ms, safe_stem
     ));
+    // RAII orphan cleanup guard: deletes dest_path on ANY failure before SQLite commit.
+    let mut dest_guard = OrphanFileGuard::new(dest_path.clone());
 
     let repair_report = sidecar.repair_scan_mesh_to_file(json!({
         "file_path": source_model.stored_path,
@@ -1197,6 +1250,8 @@ pub(crate) fn apply_repair_scan_model_core(
         "scale_factor": source_model.unit_scale_factor,
         "options": repair_options_to_json(&input.options),
         "include_preview": false,
+        "has_confirmed_pose": has_confirmed_pose,
+        "pose_rotation_deg": [pose_angles[0], pose_angles[1], pose_angles[2]],
     }))?;
 
     let bbox = repair_report
@@ -1263,14 +1318,9 @@ pub(crate) fn apply_repair_scan_model_core(
         ),
     };
 
-    let save_res = database.with_conn(|conn| save_repaired_scan_model_conn(conn, &record));
-    let (saved_model, had_layer_plan) = match save_res {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = fs::remove_file(&dest_path);
-            return Err(err);
-        }
-    };
+    let (saved_model, had_layer_plan) =
+        database.with_conn(|conn| save_repaired_scan_model_conn(conn, &record))?;
+    dest_guard.commit();
 
     let inspect = build_loaded_inspect(&saved_model, database, sidecar)?;
     Ok(ApplyRepairScanModelResponse {
@@ -1295,7 +1345,7 @@ pub(crate) fn revert_scan_model_repair_core(
         model: restored,
         inspect,
         reverted_from_model_id: model_id,
-        downstream_invalidated: build_downstream_status(had_pose, had_layer_plan, true),
+        downstream_invalidated: build_revert_downstream_status(had_pose, had_layer_plan),
     })
 }
 
@@ -1309,9 +1359,13 @@ pub async fn inspect_scan_model_health(
     let sidecar = sidecar.inner().clone();
     run_blocking(move || {
         let model = database.with_conn(|conn| get_scan_model_conn(conn, model_id))?;
+        let has_confirmed_pose = model.pose_source != "none";
+        let angles = model_pose_angles(&model);
         sidecar.inspect_scan_mesh_health(json!({
             "file_path": model.stored_path,
             "scale_factor": model.unit_scale_factor,
+            "has_confirmed_pose": has_confirmed_pose,
+            "pose_rotation_deg": [angles[0], angles[1], angles[2]],
         }))
     })
     .await
@@ -1970,7 +2024,16 @@ mod tests {
             .unwrap();
         assert!(!has_layers_after_apply);
 
-        // 4. Downstream on confirmed repaired model: pose -> slice
+        // 4. Medium-risk b): Deleting original model while repaired child exists MUST be blocked!
+        let del_err = database
+            .with_conn(|conn| delete_scan_model_conn(conn, orig_model.id))
+            .expect_err("deleting original model with repaired child must be forbidden");
+        assert!(
+            del_err.contains("已修复子版本") && del_err.contains("禁止删除"),
+            "unexpected delete guard error: {del_err}"
+        );
+
+        // 5. Downstream on confirmed repaired model: slice (note: repaired model has NO pose yet!)
         let plan = sidecar
             .generate_scan_model_layer_plan(json!({
                 "file_path": applied.model.stored_path,
@@ -1990,13 +2053,49 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!((max_layer_w - 130.0).abs() < 2.5, "max_layer_w={max_layer_w}");
 
-        // 5. Undo / revert repair -> restores untouched original model as active
+        // Save scan layer plan ONLY (no pose on repaired model) to test accurate revert message (Medium-risk c)
+        let repaired_layer_json = json!({
+            "artifact_height_mm": 240.0,
+            "sheet_thickness_mm": 30.0,
+            "plan": { "slice_source": "scan_slice", "layer_count": 8, "layers": [] }
+        })
+        .to_string();
+        database
+            .save_scan_layer_design(created.project.id, &repaired_layer_json, Some(5.0))
+            .expect("save scan layer design on repaired model");
+
+        // 6. Undo / revert repair -> restores untouched original model & ONLY mentions layer invalidation!
         let reverted = revert_scan_model_repair_core(applied.model.id, &database, &sidecar)
             .expect("revert repair");
         assert_eq!(reverted.model.id, orig_model.id);
         assert!(!reverted.model.is_repaired);
         assert!(reverted.model.is_active);
+        assert!(!reverted.downstream_invalidated.had_pose);
+        assert!(reverted.downstream_invalidated.had_layer_plan);
+        assert!(reverted.downstream_invalidated.message.contains("分层"));
+        assert!(
+            !reverted.downstream_invalidated.message.contains("摆正"),
+            "revert message should only mention layers when pose was not set: {}",
+            reverted.downstream_invalidated.message
+        );
         assert_eq!(fs::read(&reverted.model.stored_path).unwrap(), orig_bytes);
+
+        // 7. Medium-risk b) continued: once repaired child is deleted, original CAN be deleted cleanly
+        let _ = database
+            .with_conn(|conn| delete_scan_model_conn(conn, applied.model.id))
+            .expect("deleting repaired child should succeed");
+        let _ = database
+            .with_conn(|conn| delete_scan_model_conn(conn, orig_model.id))
+            .expect("deleting original after child removal should succeed");
+
+        // 8. Medium-risk d): OrphanFileGuard cleans up files on error/drop unless committed
+        let orphan_file = scan_paths.scan_models_dir.join("orphan_test_repaired.stl");
+        fs::write(&orphan_file, b"partial").unwrap();
+        {
+            let _guard = OrphanFileGuard::new(orphan_file.clone());
+            // dropped without commit()
+        }
+        assert!(!orphan_file.exists(), "uncommitted orphan file must be cleaned up on drop");
 
         sidecar.shutdown();
         let _ = fs::remove_dir_all(&root);

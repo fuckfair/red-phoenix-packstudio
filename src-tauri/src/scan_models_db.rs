@@ -610,6 +610,19 @@ pub fn delete_scan_model_conn(conn: &mut Connection, model_id: i64) -> Result<St
         return Err("当前任务已定稿锁定，不能删除已存档的三维扫描模型。".to_string());
     }
 
+    let repaired_children: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_scan_models WHERE parent_model_id = ?1 AND is_repaired = 1",
+            params![model_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("检查修复版子版本失败：{err}"))?;
+    if repaired_children > 0 {
+        return Err(format!(
+            "该原始模型存在 {repaired_children} 个已修复子版本，为保证可撤销恢复原始版，禁止删除原始模型；请先撤销或删除对应的修复版后再试。"
+        ));
+    }
+
     let tx = conn
         .transaction()
         .map_err(|err| format!("开启删除模型事务失败：{err}"))?;

@@ -207,9 +207,10 @@ export interface ScanRepairHoleItem {
   diameter_mm: number;
   perimeter_mm?: number;
   centroid_mm?: [number, number, number];
-  location: "bottom" | "side" | "top";
+  location: "bottom" | "side" | "top" | "unposed";
   location_label: string;
   is_open_mouth: boolean;
+  pose_aware_mode?: "confirmed_pose" | "unposed_conservative";
   status?: "filled" | "skipped";
   reason_code?: string;
   reason?: string;
@@ -257,6 +258,7 @@ export interface ScanRepairDelta {
   filled_hole_count: number;
   skipped_hole_count: number;
   open_mouth_skipped_count: number;
+  rollback_hole_count?: number;
   added_hole_faces: number;
   filled_hole_area_mm2: number;
   normals_fixed: boolean;
@@ -274,6 +276,8 @@ export interface ScanRepairPreviewPayload {
   file_path: string;
   filename: string;
   scale_factor: number;
+  has_confirmed_pose?: boolean;
+  pose_aware_mode?: "confirmed_pose" | "unposed_conservative";
   options: ScanRepairOptions;
   before: ScanMeshMetrics;
   after: ScanMeshMetrics;
