@@ -2,6 +2,7 @@
 name = "packstudio-sidecar"
 version = "1.3.0"
 description = "PackStudio Python geometry computation sidecar"
+license = "PolyForm-Noncommercial-1.0.0"
 requires-python = "==3.13.17"
 dependencies = [
     "ezdxf==1.4.5",
