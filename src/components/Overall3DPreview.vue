@@ -16,6 +16,8 @@ export interface OverallPreviewLayer {
   sectionDepthMm?: number;
   maxDeviationMm?: number | null;
   exceedsThreshold?: boolean;
+  /** Generalized layer warning flag shared by Photo (deviation) and Scan (empty fallback / convex-hull merge). */
+  hasWarning?: boolean;
   warningMessage?: string | null;
 }
 
@@ -107,6 +109,14 @@ const emit = defineEmits<{
 
 function layerColorHex(layerIndex: number): string {
   return OVERALL_LAYER_PALETTE[(Math.max(1, layerIndex) - 1) % OVERALL_LAYER_PALETTE.length];
+}
+
+function isLayerWarning(ly: OverallPreviewLayer): boolean {
+  return Boolean(
+    ly.exceedsThreshold ||
+      ly.hasWarning ||
+      (ly.warningMessage && ly.warningMessage.trim().length > 0)
+  );
 }
 
 // Local UI state (never triggers heavy geometry rebuilds)
@@ -662,7 +672,7 @@ function rebuildLayers(): void {
 
   props.layers.forEach((ly, orderIndex) => {
     const group = new THREE.Group();
-    const baseColor = ly.exceedsThreshold ? "#d97706" : layerColorHex(ly.layerIndex);
+    const baseColor = isLayerWarning(ly) ? "#d97706" : layerColorHex(ly.layerIndex);
 
     // 1. Translucent EPE Foam Board Slab with cavity cutout
     const slabGeo = buildEpeSlabGeometry(ly.contourCenteredMm, ly.thicknessMm, outerHalfX, outerHalfY);
@@ -766,11 +776,12 @@ function updateActiveCalloutSprite(): void {
     props.mode === "photo" && ly.maxDeviationMm !== null && ly.maxDeviationMm !== undefined
       ? ` · 偏差 ${ly.maxDeviationMm.toFixed(1)}mm`
       : "";
+  const isWarn = isLayerWarning(ly);
   const label = `${ly.layerCode}（${ly.zStartMm.toFixed(0)}–${ly.zEndMm.toFixed(0)} mm${devText}）`;
   const sprite = createTextSprite(label, {
-    bgColor: ly.exceedsThreshold ? "rgba(251, 241, 223, 0.96)" : "rgba(255, 253, 249, 0.96)",
+    bgColor: isWarn ? "rgba(251, 241, 223, 0.96)" : "rgba(255, 253, 249, 0.96)",
     borderColor: entry.baseColor,
-    textColor: ly.exceedsThreshold ? "#7a490f" : "#1c1917",
+    textColor: isWarn ? "#7a490f" : "#1c1917",
     scaleWorldWidth: Math.max(46, maxDim * 0.34),
   });
   sprite.position.set(outerHalfX + Math.max(24, maxDim * 0.16), zMid, 0);
@@ -1391,7 +1402,7 @@ defineExpose({
           'overall-iso-btn',
           {
             active: effectiveIsolateLayer === ly.layerIndex,
-            warn: Boolean(ly.exceedsThreshold),
+            warn: isLayerWarning(ly),
           },
         ]"
         :data-testid="`${isolateTestIdPrefix}-isolate-layer-${ly.layerIndex}`"
@@ -1402,7 +1413,12 @@ defineExpose({
       >
         <span class="overall-swatch" :style="{ background: layerColorHex(ly.layerIndex) }" />
         <span>{{ ly.layerCode }}</span>
-        <span v-if="ly.exceedsThreshold" class="overall-warn-dot" title="截面偏差超 5 mm">!</span>
+        <span
+          v-if="isLayerWarning(ly)"
+          class="overall-warn-dot"
+          :title="ly.warningMessage || (mode === 'photo' ? '截面偏差超 5 mm' : '该层存在切片告警')"
+          :data-testid="`${isolateTestIdPrefix}-warn-dot-${ly.layerIndex}`"
+        >!</span>
       </button>
     </div>
 
@@ -1425,7 +1441,7 @@ defineExpose({
       <!-- Non-overlapping Active Layer HUD (ONLY shown when isolated or hovered) -->
       <div
         v-if="hasData && !webglError && activeCalloutLayer"
-        :class="['overall-hud-top-left', { 'is-warn': Boolean(activeCalloutLayer.exceedsThreshold) }]"
+        :class="['overall-hud-top-left', { 'is-warn': isLayerWarning(activeCalloutLayer) }]"
         data-testid="overall-active-layer-hud"
       >
         <span
@@ -1447,6 +1463,13 @@ defineExpose({
           "
         >
           偏差 {{ activeCalloutLayer.maxDeviationMm.toFixed(1) }} mm
+        </span>
+        <span
+          v-if="mode === 'scan' && activeCalloutLayer.warningMessage"
+          class="overall-hud-warn-text"
+          data-testid="overall-hud-warning"
+        >
+          ⚠ {{ activeCalloutLayer.warningMessage }}
         </span>
         <span class="overall-hud-tag">{{ activeCalloutReason }}</span>
       </div>

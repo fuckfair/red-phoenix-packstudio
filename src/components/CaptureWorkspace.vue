@@ -5,6 +5,11 @@ import CaptureExportCard from "./CaptureExportCard.vue";
 import CaptureLayerPlanCard from "./CaptureLayerPlanCard.vue";
 import CaptureNestingCard from "./CaptureNestingCard.vue";
 import RulesCheckDialog from "./RulesCheckDialog.vue";
+import {
+  buildSlicingWarningsRulePayload,
+  getLayerSlicingAlert,
+  summarizePlanSlicingWarnings,
+} from "../lib/slicingWarnings";
 import Overall3DPreview, {
   type OverallPreviewLayer,
   type OverallPreviewMeshData,
@@ -1959,25 +1964,37 @@ async function handleCaptureScanModelUpdated(): Promise<void> {
 }
 
 const scanOverallIsolateLayerIndex = ref<number | null>(null);
+const scanSlicingDetailsExpanded = ref<boolean>(false);
+
+const scanSlicingSummary = computed(() => summarizePlanSlicingWarnings(layerPlan.value));
+
+function jumpToScanSlicingLayer(layerIndex: number): void {
+  selectedLayerIndex.value = layerIndex;
+  scanOverallIsolateLayerIndex.value = layerIndex;
+}
 
 const scanOverallLayers = computed<OverallPreviewLayer[]>(() => {
   const plan = layerPlan.value;
   if (!plan || !plan.layers.length) return [];
-  return plan.layers.map((ly) => ({
-    layerIndex: ly.layer_index,
-    layerCode: ly.layer_code,
-    zStartMm: ly.z_start_mm,
-    zEndMm: ly.z_end_mm,
-    thicknessMm: ly.thickness_mm,
-    offsetMm: ly.offset_mm,
-    contourCenteredMm: ly.polyline_mm ?? [],
-    sectionCenteredMm: ly.section_polyline_mm ?? [],
-    contourWidthMm: ly.bbox_mm.width_mm,
-    contourDepthMm: ly.bbox_mm.height_mm,
-    sectionWidthMm: ly.section_bbox_mm?.width_mm,
-    sectionDepthMm: ly.section_bbox_mm?.height_mm,
-    warningMessage: ly.warning ?? null,
-  }));
+  return plan.layers.map((ly) => {
+    const alert = getLayerSlicingAlert(ly);
+    return {
+      layerIndex: ly.layer_index,
+      layerCode: ly.layer_code,
+      zStartMm: ly.z_start_mm,
+      zEndMm: ly.z_end_mm,
+      thicknessMm: ly.thickness_mm,
+      offsetMm: ly.offset_mm,
+      contourCenteredMm: ly.polyline_mm ?? [],
+      sectionCenteredMm: ly.section_polyline_mm ?? [],
+      contourWidthMm: ly.bbox_mm.width_mm,
+      contourDepthMm: ly.bbox_mm.height_mm,
+      sectionWidthMm: ly.section_bbox_mm?.width_mm,
+      sectionDepthMm: ly.section_bbox_mm?.height_mm,
+      hasWarning: alert.hasWarning,
+      warningMessage: alert.summaryWarning,
+    };
+  });
 });
 
 function buildScanOverallMesh(
@@ -2017,6 +2034,7 @@ function handleScanLayersInvalidated(): void {
   lastOutsourceZipResult.value = null;
   selectedLayerIndex.value = null;
   scanOverallIsolateLayerIndex.value = null;
+  scanSlicingDetailsExpanded.value = false;
   if (boundTask.value) {
     boundTask.value = { ...boundTask.value, has_layer_plan: false, has_nesting: false };
   }
@@ -2040,6 +2058,8 @@ async function handleScanLayerPlanGenerated(payload: {
   layerPlanBaseSignature.value = null;
   syncLayerDraftValues(plan);
   selectedLayerIndex.value = plan.layers[0]?.layer_index ?? null;
+  scanOverallIsolateLayerIndex.value = null;
+  scanSlicingDetailsExpanded.value = false;
   showLayerPreview.value = true;
   nestingResult.value = null;
   lastLayeredExportResult.value = null;
@@ -2164,6 +2184,7 @@ function buildRulesPayload(): Record<string, unknown> {
         polyline_mm: layer.polyline_mm,
         support_blocks: layer.support_blocks ?? [],
       })),
+    slicing_warnings: buildSlicingWarningsRulePayload(layerPlan.value),
   };
 }
 
@@ -4912,7 +4933,63 @@ onBeforeUnmount(() => {
                 v-model:isolate-layer-index="scanOverallIsolateLayerIndex"
                 :selected-layer-index="selectedLayerIndex"
                 @select-layer="(idx) => (selectedLayerIndex = idx)"
-              />
+              >
+                <template #before-controls>
+                  <!-- Converged 1-Line Scan Slicing Alert Banner + Expandable Details (matches Photo mode anti-spam pattern) -->
+                  <div
+                    v-if="layerPlan && layerPlan.layers.length > 0 && scanSlicingSummary.hasDiagnostics"
+                    :class="[
+                      'overall-deviation-bar',
+                      scanSlicingSummary.hasWarnings ? 'is-warn' : 'is-info',
+                    ]"
+                    :role="scanSlicingSummary.hasWarnings ? 'alert' : 'status'"
+                    data-testid="scan-slicing-warning-banner"
+                  >
+                    <div class="overall-deviation-head">
+                      <span class="overall-deviation-summary">
+                        {{ scanSlicingSummary.headline }}
+                      </span>
+                      <button
+                        type="button"
+                        class="overall-deviation-toggle"
+                        data-testid="scan-slicing-details-toggle"
+                        :aria-expanded="scanSlicingDetailsExpanded"
+                        @click="scanSlicingDetailsExpanded = !scanSlicingDetailsExpanded"
+                      >
+                        {{
+                          scanSlicingDetailsExpanded
+                            ? "收起明细 ▴"
+                            : `查看明细（${scanSlicingSummary.detailItems.length}）▾`
+                        }}
+                      </button>
+                    </div>
+                    <div
+                      v-if="scanSlicingDetailsExpanded"
+                      class="overall-deviation-details"
+                      data-testid="scan-slicing-details"
+                    >
+                      <ul class="overall-deviation-list">
+                        <li
+                          v-for="item in scanSlicingSummary.detailItems"
+                          :key="item.key"
+                          class="overall-slicing-detail-row"
+                        >
+                          <button
+                            v-if="item.layerIndex !== null && item.layerCode"
+                            type="button"
+                            class="overall-slicing-jump-btn"
+                            :data-testid="`scan-slicing-jump-layer-${item.layerIndex}`"
+                            @click="jumpToScanSlicingLayer(item.layerIndex)"
+                          >
+                            定位 {{ item.layerCode }}
+                          </button>
+                          <span>{{ item.text }}</span>
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                </template>
+              </Overall3DPreview>
 
               <div
                 v-if="captureMode === 'scan' && layerPlan && layerPlan.layers.length > 0"

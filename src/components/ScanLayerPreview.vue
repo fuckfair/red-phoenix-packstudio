@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { LayerPlanResult, LayerSliceMm } from "../lib/tauri";
+import {
+  getLayerSlicingAlert,
+  summarizePlanSlicingWarnings,
+  type LayerSlicingAlertInfo,
+} from "../lib/slicingWarnings";
 
 const props = defineProps<{
   plan: LayerPlanResult | null;
@@ -73,15 +78,29 @@ const viewBox = computed<string>(() => {
 });
 
 const hasSection = computed<boolean>(() => (activeLayer.value?.section_polyline_mm?.length ?? 0) >= 3);
-const activeWarnings = computed<string[]>(() => {
-  const layer = activeLayer.value;
-  const out: string[] = [];
-  if (layer?.is_multi_component) {
-    out.push(`${layer.layer_code} 截面存在多个不连通区域，已取并集外包轮廓（凸包外包）。`);
+
+const planSummary = computed(() => summarizePlanSlicingWarnings(props.plan));
+
+const layerAlertsByIndex = computed<Map<number, LayerSlicingAlertInfo>>(() => {
+  const map = new Map<number, LayerSlicingAlertInfo>();
+  for (const lyr of layers.value) {
+    map.set(lyr.layer_index, getLayerSlicingAlert(lyr));
   }
-  if (layer?.warning) out.push(layer.warning);
-  return out;
+  return map;
 });
+
+const activeLayerAlert = computed<LayerSlicingAlertInfo | null>(() => {
+  const layer = activeLayer.value;
+  if (!layer) return null;
+  return layerAlertsByIndex.value.get(layer.layer_index) ?? getLayerSlicingAlert(layer);
+});
+
+// Uses the deduplicated helper so multi-component layers never render duplicate warnings
+// from both is_multi_component and layer.warning.
+const activeWarnings = computed<string[]>(() => activeLayerAlert.value?.warningMessages ?? []);
+const activeMinorDiagnostic = computed<string | null>(
+  () => activeLayerAlert.value?.minorDiagnosticMessage ?? null
+);
 </script>
 
 <template>
@@ -96,7 +115,17 @@ const activeWarnings = computed<string[]>(() => {
           {{ plan.sheet_thickness_mm.toFixed(1) }} mm）
         </div>
       </div>
-      <span class="slp-source-pill">来源：扫描切片</span>
+      <div class="slp-head-pills">
+        <span
+          v-if="planSummary.hasDiagnostics"
+          :class="['slp-alert-pill', planSummary.hasWarnings ? 'is-warn' : 'is-info']"
+          data-testid="scan-layer-plan-alert-pill"
+          :title="planSummary.headline"
+        >
+          {{ planSummary.compactBadgeText }}
+        </span>
+        <span class="slp-source-pill">来源：扫描切片</span>
+      </div>
     </div>
 
     <div class="slp-layer-strip" role="tablist" aria-label="逐层选择扫描切片层">
@@ -106,7 +135,13 @@ const activeWarnings = computed<string[]>(() => {
         type="button"
         role="tab"
         :aria-selected="activeLayer?.layer_index === layer.layer_index"
-        :class="['slp-layer-chip', { active: activeLayer?.layer_index === layer.layer_index }]"
+        :class="[
+          'slp-layer-chip',
+          {
+            active: activeLayer?.layer_index === layer.layer_index,
+            'has-warn': Boolean(layerAlertsByIndex.get(layer.layer_index)?.hasWarning),
+          },
+        ]"
         :data-testid="`scan-layer-chip-${layer.layer_code}`"
         @click="emit('select', layer.layer_index)"
       >
@@ -114,6 +149,14 @@ const activeWarnings = computed<string[]>(() => {
         <span class="slp-chip-z">Z {{ layer.z_start_mm.toFixed(0) }}–{{ layer.z_end_mm.toFixed(0) }}</span>
         <span class="slp-chip-dim">
           {{ layer.bbox_mm.width_mm.toFixed(1) }}×{{ layer.bbox_mm.height_mm.toFixed(1) }}
+        </span>
+        <span
+          v-for="badge in layerAlertsByIndex.get(layer.layer_index)?.chipBadges ?? []"
+          :key="badge.kind"
+          :class="['slp-chip-badge', `is-${badge.kind}`]"
+          :data-testid="`scan-layer-chip-badge-${badge.kind}-${layer.layer_code}`"
+        >
+          {{ badge.label }}
         </span>
       </button>
     </div>
@@ -175,6 +218,28 @@ const activeWarnings = computed<string[]>(() => {
             <span>区间采样截面数</span>
             <strong>{{ activeLayer.slice_sample_count ?? "—" }} 个</strong>
           </div>
+          <div
+            v-if="activeLayerAlert?.isEmptyFallback"
+            class="slp-dim-row is-warn"
+            data-testid="scan-layer-fallback-source"
+          >
+            <span>空层沿用来源</span>
+            <strong>{{ activeLayerAlert.fallbackFromLayerCode ?? "相邻有效层" }}</strong>
+          </div>
+          <div
+            v-if="activeLayerAlert?.isMultiComponent"
+            class="slp-dim-row is-warn"
+            data-testid="scan-layer-merge-strategy"
+          >
+            <span>分离轮廓合并</span>
+            <strong>
+              二维凸包外包{{
+                activeLayerAlert.majorComponentCount
+                  ? `（${activeLayerAlert.majorComponentCount} 个主区域）`
+                  : ""
+              }}
+            </strong>
+          </div>
         </div>
 
         <div v-if="activeLayer.section_bbox_mm" class="slp-delta" data-testid="scan-layer-offset-delta">
@@ -192,6 +257,13 @@ const activeWarnings = computed<string[]>(() => {
         <ul v-if="activeWarnings.length > 0" class="slp-warnings" data-testid="scan-layer-warnings">
           <li v-for="(w, i) in activeWarnings" :key="i">⚠ {{ w }}</li>
         </ul>
+        <div
+          v-if="activeMinorDiagnostic"
+          class="slp-minor-diagnostic"
+          data-testid="scan-layer-minor-diagnostic"
+        >
+          ℹ {{ activeMinorDiagnostic }}
+        </div>
         <p class="slp-note">
           轮廓只取截面外包、不挖内腔；点击上方层号可逐层切换查看并与模型截面对比。
         </p>
@@ -233,6 +305,34 @@ const activeWarnings = computed<string[]>(() => {
   color: var(--text-secondary);
 }
 
+.slp-head-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.slp-alert-pill {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+}
+
+.slp-alert-pill.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border: 1px solid var(--warn-border);
+}
+
+.slp-alert-pill.is-info {
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border: 1px solid var(--info-border);
+}
+
 .slp-source-pill {
   flex-shrink: 0;
   font-size: var(--text-xs);
@@ -263,11 +363,38 @@ const activeWarnings = computed<string[]>(() => {
   font-size: var(--text-xs);
 }
 
+.slp-layer-chip.has-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
 .slp-layer-chip.active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--text-primary);
   box-shadow: 0 0 0 1px var(--accent);
+}
+
+.slp-chip-badge {
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.slp-chip-badge.is-empty,
+.slp-chip-badge.is-multi {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border: 1px solid var(--warn-border);
+}
+
+.slp-chip-badge.is-minor {
+  background: var(--info-soft);
+  color: var(--info-strong);
+  border: 1px solid var(--info-border);
 }
 
 .slp-chip-code {
@@ -391,6 +518,10 @@ const activeWarnings = computed<string[]>(() => {
   color: var(--text-primary);
 }
 
+.slp-dim-row.is-warn strong {
+  color: var(--warn-strong);
+}
+
 .slp-delta {
   font-size: var(--text-sm);
   color: var(--ok);
@@ -402,6 +533,16 @@ const activeWarnings = computed<string[]>(() => {
   padding-left: 16px;
   color: var(--warn-strong);
   font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.slp-minor-diagnostic {
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  color: var(--info-strong);
+  font-size: var(--text-xs);
   line-height: 1.5;
 }
 

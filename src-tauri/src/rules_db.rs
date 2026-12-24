@@ -406,6 +406,173 @@ fn push_gap(gaps: &mut Vec<Value>, label: &str, gap_mm: f64) {
     gaps.push(json!({ "label": label, "gap_mm": gap_mm }));
 }
 
+const LEGACY_SLICE_POLICY_NOTES: &[&str] = &[
+    "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。",
+    "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面采用二维凸包外包合并。",
+    "模型尚未保存摆正姿态，已按当前导入方向沿 Z 轴切片；建议先完成摆正。",
+    "模型未应用非零摆正旋转，已按当前导入方向沿 Z 轴切片；建议先核对摆正姿态。",
+];
+
+fn is_legacy_slice_policy_note(text: &str) -> bool {
+    let trimmed = text.trim();
+    LEGACY_SLICE_POLICY_NOTES.contains(&trimmed)
+}
+
+fn is_legacy_empty_fallback_text(text: &str) -> bool {
+    !is_legacy_slice_policy_note(text) && (text.contains("无有效截面") || text.contains("沿用相邻层"))
+}
+
+fn is_legacy_multi_component_text(text: &str) -> bool {
+    !is_legacy_slice_policy_note(text) && (text.contains("不连通") || text.contains("凸包外包"))
+}
+
+/// Extract scan-slicing anomaly summary from `layer_design_json.plan` for rationality checks.
+/// Supports both structured fields (pack-34+) and historical records while filtering out
+/// legacy unconditional policy sentences so old normal tasks never trigger false yellow cards.
+pub fn extract_slicing_warnings_payload(plan: Option<&Value>) -> Value {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut empty_layers: BTreeSet<i64> = BTreeSet::new();
+    let mut empty_sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut multi_layers: BTreeSet<i64> = BTreeSet::new();
+    let mut minor_layers: BTreeSet<i64> = BTreeSet::new();
+    let mut layer_minor_total: i64 = 0;
+    let mut has_unindexed_empty = false;
+    let mut has_unindexed_multi = false;
+
+    let Some(plan_val) = plan else {
+        return json!({
+            "empty_fallback_layers": [],
+            "empty_fallback_sources": {},
+            "empty_fallback_warning": false,
+            "multi_component_layers": [],
+            "multi_component_warning": false,
+            "minor_component_layers": [],
+            "dropped_minor_component_total": 0,
+        });
+    };
+
+    if let Some(arr) = plan_val.get("empty_fallback_layers").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(idx) = item.as_i64().filter(|&n| n > 0) {
+                empty_layers.insert(idx);
+            }
+        }
+    }
+    if let Some(arr) = plan_val.get("multi_component_layers").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(idx) = item.as_i64().filter(|&n| n > 0) {
+                multi_layers.insert(idx);
+            }
+        }
+    }
+    if let Some(arr) = plan_val.get("minor_component_layers").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(idx) = item.as_i64().filter(|&n| n > 0) {
+                minor_layers.insert(idx);
+            }
+        }
+    }
+
+    if let Some(layers) = plan_val.get("layers").and_then(|v| v.as_array()) {
+        for (pos, layer) in layers.iter().enumerate() {
+            let idx = layer
+                .get("layer_index")
+                .and_then(|v| v.as_i64())
+                .unwrap_or((pos + 1) as i64);
+            let code = layer
+                .get("layer_code")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("L{idx}"));
+            let raw_warn = layer.get("warning").and_then(|v| v.as_str()).unwrap_or("");
+
+            let is_empty = match layer.get("is_empty_fallback").and_then(|v| v.as_bool()) {
+                Some(flag) => flag,
+                None => is_legacy_empty_fallback_text(raw_warn),
+            };
+            if is_empty {
+                empty_layers.insert(idx);
+                if let Some(src_code) = layer
+                    .get("fallback_from_layer_code")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    empty_sources.insert(code.clone(), src_code.trim().to_string());
+                } else if let Some(src_idx) = layer
+                    .get("fallback_from_layer_index")
+                    .and_then(|v| v.as_i64())
+                {
+                    empty_sources.insert(code.clone(), format!("L{src_idx}"));
+                }
+            }
+
+            let is_multi = match layer.get("is_multi_component").and_then(|v| v.as_bool()) {
+                Some(flag) => flag,
+                None => is_legacy_multi_component_text(raw_warn),
+            };
+            if is_multi {
+                multi_layers.insert(idx);
+            }
+
+            if let Some(minor_cnt) = layer
+                .get("dropped_minor_component_count")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n > 0)
+            {
+                minor_layers.insert(idx);
+                layer_minor_total += minor_cnt;
+            }
+        }
+    }
+
+    if let Some(warns) = plan_val.get("warnings").and_then(|v| v.as_array()) {
+        for w in warns {
+            if let Some(text) = w.as_str() {
+                if is_legacy_slice_policy_note(text) {
+                    continue;
+                }
+                if is_legacy_empty_fallback_text(text) && empty_layers.is_empty() {
+                    has_unindexed_empty = true;
+                }
+                if is_legacy_multi_component_text(text) && multi_layers.is_empty() {
+                    has_unindexed_multi = true;
+                }
+            }
+        }
+    }
+
+    let top_minor_total = plan_val
+        .get("dropped_minor_component_total")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let dropped_minor_total = top_minor_total.max(layer_minor_total);
+
+    let has_empty = !empty_layers.is_empty()
+        || plan_val
+            .get("empty_fallback_warning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || has_unindexed_empty;
+    let has_multi = !multi_layers.is_empty()
+        || plan_val
+            .get("multi_component_warning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || has_unindexed_multi;
+
+    json!({
+        "empty_fallback_layers": empty_layers.into_iter().collect::<Vec<_>>(),
+        "empty_fallback_sources": empty_sources,
+        "empty_fallback_warning": has_empty,
+        "multi_component_layers": multi_layers.into_iter().collect::<Vec<_>>(),
+        "multi_component_warning": has_multi,
+        "minor_component_layers": minor_layers.into_iter().collect::<Vec<_>>(),
+        "dropped_minor_component_total": dropped_minor_total,
+    })
+}
+
 pub fn build_rationality_payload(detail: &TaskDetail) -> Value {
     let project = &detail.project;
     let layer_design = detail
@@ -492,6 +659,8 @@ pub fn build_rationality_payload(detail: &TaskDetail) -> Value {
         })
         .unwrap_or(0.0);
 
+    let slicing_warnings = extract_slicing_warnings_payload(plan);
+
     json!({
         "gaps": gaps,
         "offset_mm": project.offset_mm,
@@ -501,6 +670,7 @@ pub fn build_rationality_payload(detail: &TaskDetail) -> Value {
         "material_status": material_status,
         "kerf_mm": kerf,
         "contours": contours,
+        "slicing_warnings": slicing_warnings,
     })
 }
 
@@ -745,5 +915,69 @@ mod tests {
         assert!(consume_remnants_conn(&mut conn, &[first.id], None, "").is_err());
         let available = list_remnants_conn(&conn, Some("available")).unwrap();
         assert!(available.is_empty());
+    }
+
+    #[test]
+    fn extract_slicing_warnings_handles_structured_and_legacy_plans() {
+        let structured = json!({
+            "empty_fallback_layers": [2],
+            "empty_fallback_warning": true,
+            "multi_component_layers": [3],
+            "multi_component_warning": true,
+            "minor_component_layers": [1, 3],
+            "dropped_minor_component_total": 3,
+            "layers": [
+                {"layer_index": 1, "layer_code": "L1", "is_empty_fallback": false, "is_multi_component": false, "dropped_minor_component_count": 2},
+                {"layer_index": 2, "layer_code": "L2", "is_empty_fallback": true, "fallback_from_layer_index": 1, "fallback_from_layer_code": "L1", "is_multi_component": false},
+                {"layer_index": 3, "layer_code": "L3", "is_empty_fallback": false, "is_multi_component": true, "dropped_minor_component_count": 1}
+            ]
+        });
+        let extracted = extract_slicing_warnings_payload(Some(&structured));
+        assert_eq!(extracted["empty_fallback_warning"], json!(true));
+        assert_eq!(extracted["empty_fallback_layers"], json!([2]));
+        assert_eq!(extracted["empty_fallback_sources"]["L2"], json!("L1"));
+        assert_eq!(extracted["multi_component_warning"], json!(true));
+        assert_eq!(extracted["multi_component_layers"], json!([3]));
+        assert_eq!(extracted["dropped_minor_component_total"], json!(3));
+
+        // Legacy plan containing ONLY the old unconditional L307 policy sentence must NOT trigger warnings.
+        let legacy_clean = json!({
+            "multi_component_layers": [],
+            "multi_component_warning": false,
+            "warnings": [
+                "模型尚未保存摆正姿态，已按当前导入方向沿 Z 轴切片；建议先完成摆正。",
+                "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。"
+            ],
+            "layers": [
+                {"layer_index": 1, "layer_code": "L1", "is_multi_component": false, "warning": null}
+            ]
+        });
+        let extracted_clean = extract_slicing_warnings_payload(Some(&legacy_clean));
+        assert_eq!(extracted_clean["empty_fallback_warning"], json!(false));
+        assert_eq!(extracted_clean["multi_component_warning"], json!(false));
+        assert_eq!(extracted_clean["empty_fallback_layers"], json!([]));
+        assert_eq!(extracted_clean["multi_component_layers"], json!([]));
+
+        // Legacy plan with old text-only empty-fallback warning on L2 is detected without new booleans.
+        let legacy_empty = json!({
+            "warnings": [
+                "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。",
+                "L2 在 Z 30.0–60.0 mm 区间内无有效截面，已沿用相邻层外轮廓。"
+            ],
+            "layers": [
+                {"layer_index": 1, "layer_code": "L1", "warning": null},
+                {"layer_index": 2, "layer_code": "L2", "warning": "L2 在 Z 30.0–60.0 mm 区间内无有效截面，已沿用相邻层外轮廓。"}
+            ]
+        });
+        let extracted_legacy = extract_slicing_warnings_payload(Some(&legacy_empty));
+        assert_eq!(extracted_legacy["empty_fallback_warning"], json!(true));
+        assert_eq!(extracted_legacy["empty_fallback_layers"], json!([2]));
+        assert_eq!(extracted_legacy["multi_component_warning"], json!(false));
+
+        // None / photo plan without scan fields returns clean empty summary.
+        let none_res = extract_slicing_warnings_payload(None);
+        assert_eq!(none_res["empty_fallback_warning"], json!(false));
+        assert_eq!(none_res["multi_component_warning"], json!(false));
+        assert_eq!(none_res["dropped_minor_component_total"], json!(0));
     }
 }

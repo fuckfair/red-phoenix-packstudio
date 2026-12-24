@@ -1163,6 +1163,56 @@ def check_design_rationality(payload: Mapping[str, Any], thresholds: Mapping[str
                 }
             )
 
+    # Scan-slicing anomalies (empty-layer fallback / multi-component 2D convex-hull merge)
+    # emit yellow gate items so operators explicitly acknowledge fit risks and record an
+    # audit reason before export/finalize; legacy unconditional policy notes are ignored.
+    slicing_src = payload.get("slicing_warnings")
+    if slicing_src is None:
+        slicing_src = payload.get("layer_plan")
+    if isinstance(slicing_src, Mapping):
+        from .mesh_slice import extract_slicing_warning_summary
+
+        slicing_summary = extract_slicing_warning_summary(slicing_src)
+        if slicing_summary["has_empty_fallback"]:
+            codes = slicing_summary["empty_fallback_layer_codes"]
+            sources = slicing_summary["empty_fallback_sources"]
+            if codes:
+                layers_desc = "、".join(
+                    f"{code}（沿用 {sources[code]}）" if code in sources else code
+                    for code in codes
+                )
+            else:
+                layers_desc = "部分层"
+            items.append(
+                {
+                    "code": "scan_slice_empty_fallback",
+                    "severity": "yellow",
+                    "title": "扫描切片存在空层沿用邻层",
+                    "message": (
+                        f"{layers_desc} 在对应 Z 区间内无有效截面，已沿用相邻层外轮廓，"
+                        "局部贴合度可能存在偏差，请复核贴合。确认并填写理由后可放行，写入留痕。"
+                    ),
+                    "measured_mm": None,
+                    "threshold_mm": None,
+                }
+            )
+        if slicing_summary["has_multi_component"]:
+            codes = slicing_summary["multi_component_layer_codes"]
+            layers_desc = "、".join(codes) if codes else "部分层"
+            items.append(
+                {
+                    "code": "scan_slice_multi_component_hull",
+                    "severity": "yellow",
+                    "title": "扫描切片存在分离轮廓凸包合并",
+                    "message": (
+                        f"{layers_desc} 截面存在多个不连通主区域，已采用二维凸包外包合并，"
+                        "可能放大凹陷处空隙，建议核对贴合度。确认并填写理由后可放行，写入留痕。"
+                    ),
+                    "measured_mm": None,
+                    "threshold_mm": None,
+                }
+            )
+
     red = [item for item in items if item["severity"] == "red"]
     yellow = [item for item in items if item["severity"] == "yellow"]
     return {

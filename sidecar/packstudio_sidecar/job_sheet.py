@@ -38,6 +38,7 @@ from .calibration import (
 )
 from .dxf_export import MATERIAL_UNFINALIZED_TAG, _is_material_unfinalized, _material_status_label
 from .layers import support_block_to_polyline_mm
+from .mesh_slice import extract_slicing_warning_summary
 from .nesting import evaluate_process_warnings
 from .pdf_fonts import (
     EmbeddedPdfFont,
@@ -610,6 +611,59 @@ def generate_job_sheet_pdf(
         material=material,
         sheet_thickness_mm=sheet_thickness_mm,
     )
+    # Workshop audit trail for scan-slicing anomalies (empty-layer fallback, 2D convex-hull
+    # merge of disconnected regions, and excluded minor-island diagnostics). Smoothly handles
+    # legacy layer_plan records without the new fields and ignores legacy policy notes.
+    slicing_summary = extract_slicing_warning_summary(layer_plan)
+    slicing_pdf_lines: list[str] = []
+    if slicing_summary["has_empty_fallback"]:
+        e_codes = slicing_summary["empty_fallback_layer_codes"]
+        e_sources = slicing_summary["empty_fallback_sources"]
+        e_desc = (
+            "、".join(f"{c}←{e_sources[c]}" if c in e_sources else c for c in e_codes)
+            if e_codes
+            else "部分层"
+        )
+        msg = f"空层沿用邻层（{e_desc}）：该区间无有效截面已沿用相邻层外轮廓，试装时请重点复核贴合度。"
+        warnings.append(
+            {
+                "code": "scan_slice_empty_fallback",
+                "level": "warning",
+                "title": "扫描切片空层沿用邻层",
+                "message": msg,
+            }
+        )
+        slicing_pdf_lines.append(msg)
+    if slicing_summary["has_multi_component"]:
+        m_codes = slicing_summary["multi_component_layer_codes"]
+        m_desc = "、".join(m_codes) if m_codes else "部分层"
+        msg = f"分离轮廓合并（{m_desc}）：采用二维凸包外包合并，可能放大凹陷处空隙，建议核对贴合度。"
+        warnings.append(
+            {
+                "code": "scan_slice_multi_component_hull",
+                "level": "warning",
+                "title": "分离轮廓二维凸包合并",
+                "message": msg,
+            }
+        )
+        slicing_pdf_lines.append(msg)
+    if slicing_summary["has_minor_components"]:
+        min_codes = slicing_summary["minor_component_layer_codes"]
+        min_total = int(slicing_summary["dropped_minor_component_total"])
+        min_desc = "、".join(min_codes) if min_codes else "部分层"
+        msg = f"微小分离岛诊断（{min_desc}）：共排除 {min_total} 处微小分离岛（低于主截面阈值，未并入凸包）。"
+        warnings.append(
+            {
+                "code": "scan_slice_minor_components",
+                "level": "info",
+                "title": "微小分离岛诊断",
+                "message": msg,
+            }
+        )
+        slicing_pdf_lines.append(msg)
+    has_slicing_warnings = bool(slicing_summary["has_slicing_warnings"])
+    has_slicing_notes = bool(slicing_pdf_lines)
+
     normalized_box = extract_box_summary_for_display(box_design)
     has_box_over_limit = bool(normalized_box and normalized_box.get("over_limit"))
     if normalized_box and normalized_box.get("warnings"):
@@ -722,6 +776,15 @@ def generate_job_sheet_pdf(
         canvas.set_fill_rgb(0.75, 0.10, 0.10)
         canvas.draw_text_mm("【超档警告：>500kg 需专项箱】", badge_x + 23.0, 33.4, 6.3, align="center")
         badge_x += 48.0
+
+    if has_slicing_warnings and badge_x + 36.0 <= margin_l + content_w - 28.0:
+        canvas.set_fill_rgb(0.99, 0.93, 0.82)
+        canvas.set_stroke_rgb(0.84, 0.52, 0.12)
+        canvas.set_line_width_mm(0.22)
+        canvas.fill_stroke_rect_mm(badge_x, 30.8, 36.0, 3.6)
+        canvas.set_fill_rgb(0.68, 0.32, 0.04)
+        canvas.draw_text_mm("【切片告警：复核贴合】", badge_x + 18.0, 33.4, 6.3, align="center")
+        badge_x += 38.0
 
     # Vector Task QR Code (top right of header)
     qr_box_size = 20.5
@@ -1228,6 +1291,14 @@ def generate_job_sheet_pdf(
         cx_cursor += cw
 
     support_panel_h = 14.5 if all_support_entries else 0.0
+    if not has_slicing_notes:
+        slice_warn_panel_h = 0.0
+    elif len(slicing_pdf_lines) >= 3:
+        slice_warn_panel_h = 14.4
+    elif len(slicing_pdf_lines) == 2:
+        slice_warn_panel_h = 11.0
+    else:
+        slice_warn_panel_h = 7.4
     if not layers_list:
         canvas.set_fill_rgb(0.50, 0.56, 0.64)
         canvas.draw_text_mm(
@@ -1238,10 +1309,15 @@ def generate_job_sheet_pdf(
             align="center",
         )
     else:
-        max_visible_rows = 6 if all_support_entries else 8
+        if all_support_entries and has_slicing_notes:
+            max_visible_rows = 4
+        elif all_support_entries or has_slicing_notes:
+            max_visible_rows = 6
+        else:
+            max_visible_rows = 8
         truncated = len(layers_list) > max_visible_rows
         display_layers = layers_list[: max_visible_rows - 1] if truncated else layers_list
-        avail_body_h = row4_h - 12.6 - support_panel_h
+        avail_body_h = max(8.0, row4_h - 12.6 - support_panel_h - slice_warn_panel_h)
         row_step = min(4.6, avail_body_h / max(1, len(display_layers) + (1 if truncated else 0)))
 
         cur_y = l_tbl_y + 4.8
@@ -1258,6 +1334,11 @@ def generate_job_sheet_pdf(
                 scale_disp = f"{sx_pct:.0f}% ({src_lbl})"
             else:
                 scale_disp = f"{sx_pct:.0f}%×{sy_pct:.0f}% ({src_lbl})"
+            if l_idx in slicing_summary["empty_fallback_layers"]:
+                fb_src = slicing_summary["empty_fallback_sources"].get(l_code)
+                scale_disp += f" [沿用{fb_src}]" if fb_src else " [空层沿用]"
+            elif l_idx in slicing_summary["multi_component_layers"]:
+                scale_disp += " [凸包合并]"
             off_v = float(lyr.get("offset_mm", offset_mm))
             bb = lyr.get("bbox_mm") or {}
             bw = float(bb.get("width_mm", 0.0))
@@ -1324,7 +1405,7 @@ def generate_job_sheet_pdf(
 
     # Support block position & assembly order callout strip inside Row 4
     if all_support_entries:
-        sup_box_y = row4_y + row4_h - support_panel_h + 0.6
+        sup_box_y = row4_y + row4_h - support_panel_h - slice_warn_panel_h + 0.6
         sup_box_h = support_panel_h - 1.6
         canvas.set_fill_rgb(0.995, 0.975, 0.99)
         canvas.set_stroke_rgb(0.86, 0.68, 0.82)
@@ -1373,6 +1454,48 @@ def generate_job_sheet_pdf(
                 tbl_x + 2.0,
                 sup_box_y + 11.2,
                 5.8,
+                max_width_mm=tbl_w - 4.0,
+            )
+
+    # Scan-slicing anomaly & minor-island workshop audit callout strip inside Row 4
+    if has_slicing_notes:
+        sw_box_y = row4_y + row4_h - slice_warn_panel_h + 0.5
+        sw_box_h = slice_warn_panel_h - 1.3
+        if has_slicing_warnings:
+            canvas.set_fill_rgb(0.995, 0.965, 0.90)
+            canvas.set_stroke_rgb(0.86, 0.58, 0.16)
+            header_rgb = (0.66, 0.30, 0.04)
+        else:
+            canvas.set_fill_rgb(0.95, 0.97, 0.995)
+            canvas.set_stroke_rgb(0.68, 0.78, 0.88)
+            header_rgb = (0.16, 0.34, 0.56)
+        canvas.set_line_width_mm(0.20)
+        canvas.fill_stroke_rect_mm(tbl_x, sw_box_y, tbl_w, sw_box_h)
+        canvas.set_fill_rgb(*header_rgb)
+        canvas.draw_text_mm(
+            f"切片工艺提示：{slicing_pdf_lines[0]}",
+            tbl_x + 2.0,
+            sw_box_y + 3.4,
+            5.7,
+            bold_ascii=True,
+            max_width_mm=tbl_w - 4.0,
+        )
+        if len(slicing_pdf_lines) >= 2:
+            canvas.set_fill_rgb(0.24, 0.22, 0.18)
+            canvas.draw_text_mm(
+                slicing_pdf_lines[1],
+                tbl_x + 2.0,
+                sw_box_y + 7.2,
+                5.5,
+                max_width_mm=tbl_w - 4.0,
+            )
+        if len(slicing_pdf_lines) >= 3:
+            canvas.set_fill_rgb(0.20, 0.30, 0.44)
+            canvas.draw_text_mm(
+                "  |  ".join(slicing_pdf_lines[2:]),
+                tbl_x + 2.0,
+                sw_box_y + 11.0,
+                5.4,
                 max_width_mm=tbl_w - 4.0,
             )
 
