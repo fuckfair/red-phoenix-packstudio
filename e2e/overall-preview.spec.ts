@@ -21,6 +21,7 @@ interface MockOverallOptions {
   photoCrossViewMismatch?: boolean;
   isDemoTask?: boolean;
   densePreviewTriangles?: boolean;
+  decimationWarning?: string;
 }
 
 async function installOverallPreviewMock(page: Page, opts: MockOverallOptions = {}): Promise<void> {
@@ -132,6 +133,7 @@ async function installOverallPreviewMock(page: Page, opts: MockOverallOptions = 
     const demoMesh = config.densePreviewTriangles
       ? makeMeipingMesh(180, 160, 983_040, 240.0) // ~57,600 decimated triangles representing ~983k-face real scan
       : makeMeipingMesh(32, 18, undefined, 240.0);
+    if (config.decimationWarning) demoMesh.decimation_warning = config.decimationWarning;
     const photoHullMesh = makeMeipingMesh(32, 18, undefined, 180.0);
 
     const isDemo = config.isDemoTask ?? true;
@@ -893,7 +895,10 @@ test("Scan overall 3D preview: empty state -> 8 layers -> explode slider -> laye
   page.on("pageerror", (err) => pageErrors.push(`${err.name}: ${err.message}`));
 
   await page.setViewportSize({ width: 1440, height: 1120 });
-  await installOverallPreviewMock(page, { captureMode: "scan" });
+  await installOverallPreviewMock(page, {
+    captureMode: "scan",
+    decimationWarning: "模型面片分布极端不均，预览已回退为均匀抽稀（画面可能出现局部稀疏，原始模型文件与分层切片精度不受影响）。",
+  });
   await page.goto("/");
 
   await page.getByRole("tab", { name: "取型", exact: true }).click();
@@ -918,6 +923,10 @@ test("Scan overall 3D preview: empty state -> 8 layers -> explode slider -> laye
   await expect(scanCard).toHaveAttribute("data-layer-count", "8");
   await expect(scanCard.getByTestId("overall-layer-count-pill")).toHaveText("共 8 层");
   await expect(scanCard.getByTestId("overall-empty-state")).toHaveCount(0);
+  await expect(scanCard.getByTestId("overall-decimation-warning")).toBeVisible();
+  await expect(scanCard.getByTestId("overall-decimation-warning")).toHaveText(
+    "模型面片分布极端不均，预览已回退为均匀抽稀（画面可能出现局部稀疏，原始模型文件与分层切片精度不受影响）。"
+  );
   await expect(scanCard.getByTestId("overall-bbox-hud")).toContainText("120.0 × 120.0 × 240.0 mm");
 
   // Default state: no stacked layer HUD overlap
@@ -991,6 +1000,7 @@ test("Photo overall preview optimization & dual-mode equal-width zero-diff dimen
 
   await page.getByTestId("vh-generate-btn").click();
   await expect(photoCard).toHaveAttribute("data-layer-count", "6");
+  await expect(photoCard.getByTestId("overall-decimation-warning")).toHaveCount(0);
 
   // Converged 1-line deviation summary: collapsed by default (no wall of yellow!)
   await expect(page.getByTestId("vh-deviation-summary")).toBeVisible();
@@ -1105,6 +1115,7 @@ test("Near-1M-face decimated scan model renders smoothly with fast explode & lay
 
   await expect(scanCard.getByTestId("overall-mesh-stats")).toContainText("983,040");
   await expect(scanCard.getByTestId("overall-mesh-stats")).toContainText("抽稀");
+  await expect(scanCard.getByTestId("overall-decimation-warning")).toHaveCount(0);
 
   // Benchmark rapid explode slider sweeps + layer isolation switches (recorded for local perf inspection;
   // CI asserts functional state integrity & zero errors rather than hardware-dependent timings)
