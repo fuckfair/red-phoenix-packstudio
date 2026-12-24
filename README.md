@@ -5,17 +5,17 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片 / 三�
 > 协作规则（WIP = 1、不擅自提交/推送、改范围先确认、统一使用毫米 `mm` 单位）详见 [AGENTS.md](./AGENTS.md)。
 > 许可协议：本项目采用 [PolyForm Noncommercial License 1.0.0](./LICENSE) 协议发布，**仅限非商业用途使用，禁止商业使用**，详见文末「许可协议」。
 
-## 当前版本（v1.2.0）
+## 当前版本（v1.3.0）
 
-当前清单版本 **1.2.0**（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`sidecar/pyproject.toml`、`sidecar/packstudio_sidecar/__init__.py` 五处一致，`npm run check:versions` 校验）。当前版本是可安装的本地桌面工具，数据留在本机 SQLite 与照片目录。安装包由合并后人工打 `v1.2.0` tag 触发 CI 产出，仓库内不预打 tag。
+当前清单版本 **1.3.0**（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`sidecar/pyproject.toml`、`sidecar/packstudio_sidecar/__init__.py` 五处一致，`npm run check:versions` 校验）。当前版本是可安装的本地桌面工具，数据留在本机 SQLite 与照片目录。安装包由合并后人工打 `v1.3.0` tag 触发 CI 产出，仓库内不预打 tag。
 
 当前版本包含：
 
 1. 新建任务向导：支持「拍照三视图（4 阶段）」与「三维扫描（3 阶段）」两种取型方式；内置平面书画、低矮瓷器、瓶体、青铜大件、异形摆件五类预设，自动带出材料/板厚/间隙/设备/箱体余量，支持示例图或扫描模型快速导入并自动回填尺寸、草稿保存与续做，可生成作业单 PDF 与排版切割 DXF。
 2. 包装任务全流程：草稿 / 设计中 / 待试装 / 已定稿 / 已装箱，版本锁定，未定版材料定稿拦截与强制留痕，`.rppack` 导入导出。
 3. 取型页双模式工作台：顶部互斥切换「拍照取型 / 三维扫描」（任务级持久化，切换保留各自数据、已有分层时弹窗确认不静默覆盖）。
-   - **拍照取型**：顶部三视图缩略卡（俯视 / 正面 / 侧面）+ 右侧独立「近似三维（仅核对）」区，支持照片导入、ArUco 标定与手动两点兜底、轮廓、外扩、样条节点修正、高度剖面自动分配每层缩放、分层内衬、支撑块与单任务整板排版；视觉外壳近似 3D 预览与导出明确标注「近似模型 / 非测量级」，不作为切割依据。
-   - **三维扫描三步流程（导入模型 → 摆正 → 生成分层）**：支持导入 Revo Scan 等导出的 STL / OBJ / 网格 PLY（点云 PLY 提示先建网），导入前单位校验并需人工确认换算倍率、包围盒尺寸与任务尺寸逐向核对（超 5 mm 标黄）、覆盖或另存新版本、合成演示瓶体 STL（120×120×240 mm）；原始模型文件永不改写，摆正姿态以 XYZ 旋转角度保存到数据库（Z 轴为高，mm），提供自动摆正建议（PCA 主轴分析 + 底面平面拟合，仅预览、确认后保存并回填任务尺寸；矮宽器物降低置信度提示人工确认）、三点定底面（仰视选点、最近表面吸附、悬停预高亮与拖拽防误触，选满 3 点预览确认扶正）、手动 XYZ 角度输入与 ±90° 翻转微调及一键重置；支持沿 Z 轴逐层区间采样切片取最大外轮廓并集并外扩（默认间隙 `5 mm`），直接打通既有整板排版、多任务拼板、成本计算、作业单 PDF 与分层/排版 DXF 导出；设置页可指定导出目录开启文件夹监听，发现新模型后弹窗导入当前/已有任务或新建任务。
+   - **拍照取型**：顶部三视图缩略卡（俯视 / 正面 / 侧面）+ 右侧独立「近似三维（仅核对）」区，支持照片导入、ArUco 标定与手动两点兜底、轮廓、外扩、样条节点修正、高度剖面自动分配每层缩放、分层内衬、支撑块与单任务整板排版；视觉外壳近似 3D 预览（复用统一 `Overall3DPreview` 组件，支持爆炸视图与按层隔离）与导出明确标注「近似模型 / 非测量级」，不作为切割依据。
+   - **三维扫描三步流程（导入模型 → 摆正 → 生成分层）**：支持导入 Revo Scan 等导出的 STL / OBJ / 网格 PLY（点云 PLY 提示先建网），导入前单位校验并需人工确认换算倍率、包围盒尺寸与任务尺寸逐向核对（超 5 mm 标黄）、覆盖或另存新版本、合成演示瓶体 STL（120×120×240 mm）；支持非破坏式 **网格修复**（基于 `trimesh + networkx` 与纯 NumPy Liepa 2003 最小面积 DP 补洞）：拓扑体检、重复/退化面清理、精确表面距离去浮空碎片并保护分体器物（如盖/座）、法线统一、姿态感知器口保护（已摆正按姿态坐标系并豁免底面转盘孔直径比上限；未摆正直径比阈值与已摆正对齐为 `30%` 并结合近口沿/颈部 flare 保守保护疑似器口）、补洞后验校验回滚、选项变更自动作废旧预览，预览确认后以新版本记录落库并保留血缘可撤销；原始模型文件永不改写，摆正姿态以 XYZ 旋转角度保存到数据库（Z 轴为高，mm），提供自动摆正建议（PCA 主轴分析 + 底面平面拟合，仅预览、确认后保存并回填任务尺寸；矮宽器物降低置信度提示人工确认）、三点定底面（仰视选点、最近表面吸附、悬停预高亮与拖拽防误触，选满 3 点预览确认扶正）、手动 XYZ 角度输入与 ±90° 翻转微调及一键重置；支持沿 Z 轴逐层区间采样切片取最大外轮廓并集并外扩（默认间隙 `5 mm`），并提供统一双模式 **总体 3D 预览**（真实扫描模型叠加各层 EPE 内衬、爆炸视图滑杆、按层隔离、2D/3D 联动，高密网格启用体素聚类抽稀预览并在极端回退均匀抽稀时显式提示告警），直接打通既有整板排版、多任务拼板、成本计算、作业单 PDF 与分层/排版 DXF 导出；设置页可指定导出目录开启文件夹监听，发现新模型后弹窗导入当前/已有任务或新建任务。
 4. 材料库与设备库：材料在用 / 未定版 / 停用；设备涵盖振动刀、数控铣（仅建档）、激光（EPE 安全警告）、外协以及三维扫描仪档案（预置 POP 4、POP 3 Plus、创想 Otter、创想 Raptor、先临 EinScan，支持自定义）。
 5. 箱体 / 囊匣尺寸（GB/T 23862）、包装单元标签 PDF、作业单 PDF、外协包 ZIP、DXF；多任务拼板批次、余料、耗材面积与材料费分摊、月度材料费报表。
 6. 外箱规格与外箱装载单（支持 2D 分层俯视图与 Three.js 3D 立体视图切换、按层隔离与重心显示）、装载作业单 PDF。
@@ -25,13 +25,13 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片 / 三�
 
 当前版本明确不做、仍保持现状或待验证项：
 
-- **异形摆件「扫描导入 → 摆正 → 生成分层 → 排版 → 作业单」真实链验收尚未完成**（当前自动化回归基于合成/测试模型，不得视为已完成真实异形摆件全链验收）。
-- macOS 安装包签名与公证尚未接入（尚未配置 Apple 开发者证书与公证凭据）。
+- **异形摆件真实链（修复 → 摆正 → 生成分层 → 排版 → 作业单）尚未完整验收**（当前自动化回归基于合成/测试模型，不得视为已完成真实异形摆件全链验收）。
+- **macOS 未签名 / 未公证**（尚未配置 Apple 组织账号开发者证书与公证凭据，首次打开需按 Gatekeeper 放行指引操作，详见 [docs/release-v1.3.0.md](docs/release-v1.3.0.md)）。
 - 材料目录未完成现场定版（内置 `EPE-DEFAULT` 仍为未定版；定稿默认拦截）。
-- 扫描仪未直接接入应用；模型仍通过 Revo Scan 等扫描软件导出文件或监听导出目录进入，不包含网格补洞/去噪等网格修复能力。
+- 扫描仪未直接接入应用；模型仍通过 Revo Scan 等扫描软件导出文件或监听导出目录进入（网格修复目前聚焦保守拓扑修复与闭合洞补洞，不包含全局去噪、重建/重网格）。
 - 服务端 / 账号 / 远程同步未接入（updater 仅预留配置位）。
 
-发版说明见 [docs/release-v1.2.0.md](docs/release-v1.2.0.md)（历史版本 [v1.1.0](docs/release-v1.1.0.md)、[v1.0.0](docs/release-v1.0.0.md)），全流程勾选清单见 [docs/acceptance-v1.md](docs/acceptance-v1.md)。
+发版说明见 [docs/release-v1.3.0.md](docs/release-v1.3.0.md)（历史版本 [v1.2.0](docs/release-v1.2.0.md)、[v1.1.0](docs/release-v1.1.0.md)、[v1.0.0](docs/release-v1.0.0.md)），全流程勾选清单见 [docs/acceptance-v1.md](docs/acceptance-v1.md)。
 
 ## 技术定版与锁定版本
 
@@ -77,7 +77,7 @@ Red Phoenix 文物随型包装设计工具 **PackStudio**：正射照片 / 三�
 
 | 组件 | 锁定版本 | 用途 |
 | --- | --- | --- |
-| `packstudio-sidecar` | `1.2.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合、三视图剖面与近似 3D、三维扫描模型解析/单位校验/网格修复/非破坏式摆正/Z 轴分层切片、分层、整板/多任务排版、箱体装载、品牌 Logo 与矢量 PDF、作业单/标签 PDF、外协包 ZIP 与 DXF 导出） |
+| `packstudio-sidecar` | `1.3.0` | 侧车服务本体（ArUco 标定板 PDF、自动透视校正、拍摄质量检查、OpenCV 分割、外扩、样条拟合、三视图剖面与近似 3D、三维扫描模型解析/单位校验/体素聚类抽稀预览/网格修复/非破坏式摆正/Z 轴分层切片、分层、整板/多任务排版、箱体装载、品牌 Logo 与矢量 PDF、作业单/标签 PDF、外协包 ZIP 与 DXF 导出） |
 | `ezdxf` | `1.4.5` | R2010 DXF 毫米图纸生成（`CUT` 闭合多段线 / `MARK` 标记 / `DIM` 尺寸标注） |
 | `opencv-python-headless` | `5.1.0.95` | 图像读取、ArUco 标记生成与检测（`cv2.aruco`）、透视校正、阈值分割、轮廓提取与距离变换 |
 | `numpy` | `2.5.5` | 毫米坐标几何计算、精确有符号距离场、样条拟合、边界环补洞与误差验证 |
@@ -98,9 +98,11 @@ red-phoenix-packstudio/
 ├── README.md                         # 项目说明、当前版本功能、锁定版本、目录结构、本地启动与打包/CI 验证命令
 ├── docs/
 │   ├── acceptance-v1.md              # 一期全流程验收清单（可勾选、可记实测值）
+│   ├── mesh-repair-spike.md          # pack-27 扫描模型网格修复选型验证报告（trimesh + networkx + DP 补洞）
 │   ├── release-v1.0.0.md             # v1.0.0 发版说明、已知限制、安装与备份提醒
 │   ├── release-v1.1.0.md             # v1.1.0 发版说明（向导、5 类演示案例、扫描导入/监听、近似 3D、品牌改版与已知限制）
-│   └── release-v1.2.0.md             # v1.2.0 发版说明（pack-21~25 扫描全流程、摆正、切片、取型双模式重设计与待验收说明）
+│   ├── release-v1.2.0.md             # v1.2.0 发版说明（pack-21~25 扫描全流程、摆正、切片、取型双模式重设计与待验收说明）
+│   └── release-v1.3.0.md             # v1.3.0 发版说明（pack-27~29 网格修复选型与实现、双模式总体预览统一与优化、未签名说明）
 ├── scripts/
 │   ├── check_versions.py             # 语义化版本一致性校验（同步检查 5 处清单与 tag 版本）
 │   ├── release_assets.py             # 发布制品整理与 SHA256SUMS 生成
@@ -137,7 +139,8 @@ red-phoenix-packstudio/
 │   │   ├── CaptureWorkspace.vue      # 取型工作区：拍照/扫描互斥双模式、绑定任务上下文与锁定只读态、ArUco 标定、三视图与高度剖面、轮廓提取
 │   │   ├── CaptureLayerPlanCard.vue / CaptureNestingCard.vue / CaptureExportCard.vue # 分层内衬、整板排版与导出面板组件
 │   │   ├── SideViewEditor.vue        # 正面/侧面视图轮廓与标定编辑
-│   │   ├── VisualHull3DPreview.vue   # 三视图近似 3D 预览与层截面偏差告警
+│   │   ├── Overall3DPreview.vue      # 双模式统一总体 3D 预览组件（爆炸视图、按层隔离、高密网格预览）
+│   │   ├── VisualHull3DPreview.vue   # 三视图近似 3D 预览与层截面偏差告警（复用 Overall3DPreview）
 │   │   ├── BatchNestingWorkspace.vue # 拼板批次工作区
 │   │   ├── CostReportWorkspace.vue   # 月度材料费报表
 │   │   ├── CrateLoadingWorkspace.vue # 外箱装载工作区
@@ -204,7 +207,7 @@ red-phoenix-packstudio/
     ├── pyproject.toml                # Python 侧车配置与精确依赖声明
     ├── uv.lock                       # uv 锁文件
     ├── packstudio_sidecar/
-    │   ├── __init__.py               # 服务名与版本号（1.2.0）
+    │   ├── __init__.py               # 服务名与版本号（1.3.0）
     │   ├── __main__.py               # `python -m packstudio_sidecar` 入口
     │   ├── calibration.py            # ArUco 标定板 PDF 生成、拍摄质量检查与四角透视正射校正
     │   ├── contour.py                # OpenCV 分割、像素-毫米标定、精确外扩与误差受控样条拟合
@@ -295,7 +298,7 @@ npm run tauri dev
      - 导出分层/单层 DXF（**一文件多图层** `L1_CUT/L1_MARK/L1_DIM…` 或 **一层一个文件** `*_L1.dxf…`，弦高误差 `≤ 0.1 mm`）；
      - 导出 **作业单 PDF（一页一任务 A4）**：含样品照片、矢量轮廓图与关键尺寸、材料表、分层表、间隙参数、设备档案名、试装验收勾选栏与任务二维码（内容为任务编号文本）；
      - 导出 **外协包 ZIP**：将分层/排版 DXF + 作业单 PDF + 材料表（CSV / JSON）及清单说明打包为 `.zip`。
-- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v19`，启用 `WAL` + `synchronous=FULL` 耐久模式），标定、轮廓、分层方案、排版、箱体/囊匣计算、材料/设备档案、任务与工作区会话上下文均持久化至本地 SQLite，异常强杀重启后自动恢复。
+- 底部状态栏显示 Python 侧车进程信息及本地 SQLite 迁移版本（当前 `v20`，启用 `WAL` + `synchronous=FULL` 耐久模式），标定、轮廓、分层方案、排版、箱体/囊匣计算、材料/设备档案、任务与工作区会话上下文均持久化至本地 SQLite，异常强杀重启后自动恢复。
 - 在 **设置与关于** 页签中可完成：
   1. 配置备份目录（支持本地目录或 NAS 共享目录，如 `\\NAS\packstudio` / `/Volumes/NAS/packstudio`）及每日定时自动备份（默认保留最近 `7` 份，仅清理过期自动备份、不删手动备份）。
   2. 一键备份 SQLite（`VACUUM INTO` 一致性快照）与所有照片目录到带时间戳的文件夹并附带 SHA-256 校验清单。
@@ -349,7 +352,7 @@ npm run tauri build -- --bundles msi,nsis
 
 GitHub Actions 工作流定义在 [.github/workflows/ci.yml](.github/workflows/ci.yml)：
 - **所有 PR**：自动运行 `Frontend Build`（含语义化版本一致性校验）、`Python Sidecar Unittest`、`Rust Cargo Test` 及 `Package Build (macos)`、`Package Build (windows)`（分别验证 macOS `.dmg` 与 Windows `.msi`/`.exe` 可完整打包，并在 Windows 上额外运行 Python 与 Rust 全量测试）。
-- **打版本 tag（如 `v1.2.0`）**：自动校验 tag 与 5 处清单版本一致，产出 macOS `.dmg` 与 Windows `.msi`/`.exe` 安装包制品与 `SHA256SUMS` 校验文件，并上传至 Actions Artifacts 及 GitHub Release。版本 tag 由人工在合并后执行。
+- **打版本 tag（如 `v1.3.0`）**：自动校验 tag 与 5 处清单版本一致，产出 macOS `.dmg` 与 Windows `.msi`/`.exe` 安装包制品与 `SHA256SUMS` 校验文件，并上传至 Actions Artifacts 及 GitHub Release。版本 tag 由人工在合并后执行。
 
 本地自检请先安装锁定依赖（`npm ci` 与 `(cd sidecar && uv sync --frozen)`），再执行以下命令：
 

@@ -25,13 +25,13 @@ class ReleaseAssetsHygieneTest(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_clean_collect_and_verify_only_current_version_files(self) -> None:
-        ver = "1.2.0"
+        ver = "1.3.0"
         bundle = self.tmp_path / "bundle"
         (bundle / "dmg").mkdir(parents=True)
         (bundle / "dmg" / "PackStudio_0.1.0_aarch64.dmg").write_bytes(b"stale-old")
-        (bundle / "dmg" / "PackStudio_1.1.0_aarch64.dmg").write_bytes(b"stale-prev")
+        (bundle / "dmg" / "PackStudio_1.2.0_aarch64.dmg").write_bytes(b"stale-prev")
 
-        # Clean removes stale 0.1.0 and 1.1.0 output
+        # Clean removes stale 0.1.0 and 1.2.0 output
         removed = release_assets.clean_artifact_dirs(bundle)
         self.assertEqual(len(removed), 1)
         self.assertFalse(bundle.exists())
@@ -40,9 +40,9 @@ class ReleaseAssetsHygieneTest(unittest.TestCase):
         (bundle / "dmg").mkdir(parents=True)
         (bundle / "msi").mkdir(parents=True)
         (bundle / "nsis").mkdir(parents=True)
-        (bundle / "dmg" / f"PackStudio_{ver}_aarch64.dmg").write_bytes(b"dmg-1.2.0")
-        (bundle / "msi" / f"PackStudio_{ver}_x64_zh-CN.msi").write_bytes(b"msi-1.2.0")
-        (bundle / "nsis" / f"PackStudio_{ver}_x64-setup.exe").write_bytes(b"exe-1.2.0")
+        (bundle / "dmg" / f"PackStudio_{ver}_aarch64.dmg").write_bytes(b"dmg-1.3.0")
+        (bundle / "msi" / f"PackStudio_{ver}_x64_zh-CN.msi").write_bytes(b"msi-1.3.0")
+        (bundle / "nsis" / f"PackStudio_{ver}_x64-setup.exe").write_bytes(b"exe-1.3.0")
 
         out_mac = self.tmp_path / "out-mac"
         out_win = self.tmp_path / "out-win"
@@ -77,49 +77,49 @@ class ReleaseAssetsHygieneTest(unittest.TestCase):
         win_cs = (dist / "SHA256SUMS-windows.txt").read_text(encoding="utf-8")
         self.assertNotIn("0.1.0", mac_cs)
         self.assertNotIn("0.1.0", win_cs)
-        self.assertNotIn("1.1.0", mac_cs)
-        self.assertNotIn("1.1.0", win_cs)
+        self.assertNotIn("1.2.0", mac_cs)
+        self.assertNotIn("1.2.0", win_cs)
         self.assertIn(f"PackStudio_{ver}_aarch64.dmg", mac_cs)
         self.assertIn(f"PackStudio_{ver}_x64-setup.exe", win_cs)
         self.assertIn(f"PackStudio_{ver}_x64_zh-CN.msi", win_cs)
 
     def test_collect_rejects_mixed_old_version_in_bundle_dir(self) -> None:
-        ver = "1.2.0"
+        ver = "1.3.0"
         bundle = self.tmp_path / "bundle"
         (bundle / "dmg").mkdir(parents=True)
-        (bundle / "dmg" / "PackStudio_1.1.0_aarch64.dmg").write_bytes(b"old")
+        (bundle / "dmg" / "PackStudio_1.2.0_aarch64.dmg").write_bytes(b"old")
         (bundle / "dmg" / f"PackStudio_{ver}_aarch64.dmg").write_bytes(b"new")
 
         with self.assertRaises(RuntimeError) as ctx:
             release_assets.collect_platform_assets("macos", ver, bundle, self.tmp_path / "out")
-        self.assertIn("1.1.0", str(ctx.exception))
+        self.assertIn("1.2.0", str(ctx.exception))
 
     def test_verify_rejects_old_version_asset_and_old_checksum_entry(self) -> None:
-        ver = "1.2.0"
+        ver = "1.3.0"
         bundle = self.tmp_path / "bundle"
         (bundle / "dmg").mkdir(parents=True)
         (bundle / "dmg" / f"PackStudio_{ver}_aarch64.dmg").write_bytes(b"new")
         out_mac = self.tmp_path / "out-mac"
         release_assets.collect_platform_assets("macos", ver, bundle, out_mac)
 
-        # Inject stale 1.1.0 file
-        stale = out_mac / "PackStudio_1.1.0_aarch64.dmg"
+        # Inject stale 1.2.0 file
+        stale = out_mac / "PackStudio_1.2.0_aarch64.dmg"
         stale.write_bytes(b"old")
         with self.assertRaises(RuntimeError) as ctx_file:
             release_assets.verify_release_dir(out_mac, ver, ["macos"])
-        self.assertIn("1.1.0", str(ctx_file.exception))
+        self.assertIn("1.2.0", str(ctx_file.exception))
         stale.unlink()
 
-        # Inject stale 1.1.0 line in SHA256SUMS
+        # Inject stale 1.2.0 line in SHA256SUMS
         cs_file = out_mac / "SHA256SUMS-macos.txt"
         cs_file.write_text(
             cs_file.read_text(encoding="utf-8")
-            + f"{'a' * 64}  PackStudio_1.1.0_aarch64.dmg\n",
+            + f"{'a' * 64}  PackStudio_1.2.0_aarch64.dmg\n",
             encoding="utf-8",
         )
         with self.assertRaises(RuntimeError) as ctx_cs:
             release_assets.verify_release_dir(out_mac, ver, ["macos"])
-        self.assertIn("1.1.0", str(ctx_cs.exception))
+        self.assertIn("1.2.0", str(ctx_cs.exception))
 
     def test_dry_run_succeeds_for_repo_version(self) -> None:
         rc = release_assets.main(["dry-run"])
