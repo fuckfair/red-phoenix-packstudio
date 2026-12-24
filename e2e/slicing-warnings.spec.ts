@@ -800,3 +800,487 @@ test("Legacy task with old L307 policy sentence in layer_design_json does not fa
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
+
+test("Photo mode Overall3DPreview: exceeds_threshold=false with non-empty warning_message does NOT alert; exceeds_threshold=true still alerts", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(`${err.name}: ${err.message}`));
+
+  await page.setViewportSize({ width: 1440, height: 1120 });
+  await page.addInitScript(() => {
+    const now = "2026-12-24 17:35:00";
+    function toBase64(buf: ArrayBuffer): string {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
+      }
+      return btoa(bin);
+    }
+    function circlePoly(radiusMm: number, segs = 24): [number, number][] {
+      const pts: [number, number][] = [];
+      for (let i = 0; i < segs; i++) {
+        const a = (2 * Math.PI * i) / segs;
+        pts.push([Number((radiusMm * Math.cos(a)).toFixed(2)), Number((radiusMm * Math.sin(a)).toFixed(2))]);
+      }
+      return pts;
+    }
+    const r = 40;
+    const h = 150;
+    const verts = new Float32Array([
+      -r, -r, 0, r, -r, 0, r, r, 0, -r, r, 0,
+      -r, -r, h, r, -r, h, r, r, h, -r, r, h,
+    ]);
+    const idxs = new Uint32Array([
+      0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+      0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
+      1, 2, 6, 1, 6, 5, 3, 0, 4, 3, 4, 7,
+    ]);
+    const mesh = {
+      vertex_count: 8,
+      triangle_count: 12,
+      vertices_f32_b64: toBase64(verts.buffer),
+      indices_u32_b64: toBase64(idxs.buffer),
+    };
+    const baseTopPoly = circlePoly(50, 24).map(([x, y]): [number, number] => [x + 120, y + 100]);
+    const sidePoly: [number, number][] = [
+      [70, 200],
+      [170, 200],
+      [165, 50],
+      [75, 50],
+    ];
+    const radii = [42, 48, 50, 46, 36, 30];
+    const photoPlan = {
+      unit: "mm",
+      artifact_height_mm: 180,
+      sheet_thickness_mm: 30,
+      layer_count: 6,
+      total_liner_height_mm: 180,
+      height_excess_mm: 0,
+      default_offset_mm: 5,
+      tolerance_mm: 0.5,
+      profile_applied: true,
+      profile_mode: "dual_view",
+      layers: radii.map((rad, idx) => {
+        const outR = rad + 5;
+        const poly = circlePoly(outR, 24).map(([x, y]): [number, number] => [x + 120, y + 100]);
+        return {
+          layer_index: idx + 1,
+          layer_code: `L${idx + 1}`,
+          z_start_mm: idx * 30,
+          z_end_mm: (idx + 1) * 30,
+          thickness_mm: 30,
+          scale_ratio: 1,
+          scale_x_ratio: 1,
+          scale_y_ratio: 1,
+          scale_source: "auto_profile",
+          offset_mm: 5,
+          bbox_mm: {
+            min_x_mm: 120 - outR,
+            max_x_mm: 120 + outR,
+            min_y_mm: 100 - outR,
+            max_y_mm: 100 + outR,
+            width_mm: outR * 2,
+            height_mm: outR * 2,
+          },
+          area_mm2: Math.PI * outR * outR,
+          perimeter_mm: 2 * Math.PI * outR,
+          raw_vertex_count: poly.length,
+          polyline_mm: poly,
+          bezier_segments_mm: [],
+          support_blocks: [],
+        };
+      }),
+    };
+
+    const projectRecord = {
+      id: 201,
+      name: "拍照顶层超界回归测试",
+      photo_path: "/tmp/top_photo.png",
+      photo_filename: "top_photo.png",
+      photo_width_px: 400,
+      photo_height_px: 400,
+      px_per_mm: 2.0,
+      threshold_value: 128,
+      foreground_mode: "auto",
+      offset_mm: 5.0,
+      tolerance_mm: 0.5,
+      contour_result_json: JSON.stringify({
+        px_per_mm: 2.0,
+        offset_mm: 5.0,
+        tolerance_mm: 0.5,
+        base_contour: {
+          polyline_mm: baseTopPoly,
+          bezier_segments_mm: [],
+          bbox_mm: { min_x_mm: 70, max_x_mm: 170, min_y_mm: 50, max_y_mm: 150, width_mm: 100, height_mm: 100 },
+          obb_mm: { length_mm: 100, width_mm: 100, angle_deg: 0 },
+          area_mm2: 7854,
+          perimeter_mm: 314,
+          raw_vertex_count: 24,
+          max_error_mm: 0.1,
+        },
+        offset_contour: {
+          polyline_mm: baseTopPoly,
+          bezier_segments_mm: [],
+          bbox_mm: { min_x_mm: 65, max_x_mm: 175, min_y_mm: 45, max_y_mm: 155, width_mm: 110, height_mm: 110 },
+          obb_mm: { length_mm: 110, width_mm: 110, angle_deg: 0 },
+          area_mm2: 9503,
+          perimeter_mm: 345,
+          raw_vertex_count: 24,
+          max_error_mm: 0.1,
+        },
+      }),
+      manual_control_points_json: null,
+      show_base_contour: true,
+      show_offset_contour: true,
+      show_bbox: true,
+      edit_nodes_mode: false,
+      calibration_mode: "manual",
+      board_preset: "A4",
+      marker_center_dx_mm: 240,
+      marker_center_dy_mm: 150,
+      rectified_photo_path: null,
+      rectified_width_px: null,
+      rectified_height_px: null,
+      calibration_params_json: null,
+      layer_design_json: JSON.stringify({
+        artifact_height_mm: 180,
+        sheet_thickness_mm: 30,
+        material_id: 1,
+        plan: photoPlan,
+      }),
+      nesting_design_json: null,
+      front_photo_path: "/tmp/front_photo.png",
+      front_photo_filename: "front_photo.png",
+      front_photo_width_px: 400,
+      front_photo_height_px: 400,
+      side_photo_path: "/tmp/side_photo.png",
+      side_photo_filename: "side_photo.png",
+      side_photo_width_px: 400,
+      side_photo_height_px: 400,
+      three_view_json: JSON.stringify({
+        front: {
+          px_per_mm: 2.0,
+          contour_result: {
+            px_per_mm: 2.0,
+            offset_mm: 5.0,
+            tolerance_mm: 0.5,
+            base_contour: {
+              polyline_mm: sidePoly,
+              bezier_segments_mm: [],
+              bbox_mm: { min_x_mm: 70, max_x_mm: 170, min_y_mm: 50, max_y_mm: 200, width_mm: 100, height_mm: 150 },
+              obb_mm: { length_mm: 150, width_mm: 100, angle_deg: 0 },
+              area_mm2: 14000,
+              perimeter_mm: 490,
+              raw_vertex_count: 4,
+              max_error_mm: 0.1,
+            },
+            offset_contour: {
+              polyline_mm: sidePoly,
+              bezier_segments_mm: [],
+              bbox_mm: { min_x_mm: 70, max_x_mm: 170, min_y_mm: 50, max_y_mm: 200, width_mm: 100, height_mm: 150 },
+              obb_mm: { length_mm: 150, width_mm: 100, angle_deg: 0 },
+              area_mm2: 14000,
+              perimeter_mm: 490,
+              raw_vertex_count: 4,
+              max_error_mm: 0.1,
+            },
+          },
+        },
+        side: {
+          px_per_mm: 2.0,
+          contour_result: {
+            px_per_mm: 2.0,
+            offset_mm: 5.0,
+            tolerance_mm: 0.5,
+            base_contour: {
+              polyline_mm: sidePoly,
+              bezier_segments_mm: [],
+              bbox_mm: { min_x_mm: 70, max_x_mm: 170, min_y_mm: 50, max_y_mm: 200, width_mm: 100, height_mm: 150 },
+              obb_mm: { length_mm: 150, width_mm: 100, angle_deg: 0 },
+              area_mm2: 14000,
+              perimeter_mm: 490,
+              raw_vertex_count: 4,
+              max_error_mm: 0.1,
+            },
+            offset_contour: {
+              polyline_mm: sidePoly,
+              bezier_segments_mm: [],
+              bbox_mm: { min_x_mm: 70, max_x_mm: 170, min_y_mm: 50, max_y_mm: 200, width_mm: 100, height_mm: 150 },
+              obb_mm: { length_mm: 150, width_mm: 100, angle_deg: 0 },
+              area_mm2: 14000,
+              perimeter_mm: 490,
+              raw_vertex_count: 4,
+              max_error_mm: 0.1,
+            },
+          },
+        },
+      }),
+      created_at: now,
+      updated_at: now,
+    };
+
+    const taskRecord = {
+      id: 2,
+      task_uid: "uid-photo-reg-34",
+      task_group_uid: "grp-photo-reg-34",
+      version_no: 1,
+      parent_task_id: null,
+      artifact_name: "拍照顶层超界回归测试",
+      task_code: "RP-PHOTO-34",
+      artifact_type: "瓶体",
+      length_mm: 100,
+      width_mm: 100,
+      height_mm: 180,
+      weight_g: 900,
+      packaging_level: "grade_1",
+      status: "designing",
+      assignee: "张工",
+      notes: "",
+      capture_project_id: 201,
+      material_id: 1,
+      equipment_id: 1,
+      is_locked: false,
+      has_layer_plan: true,
+      has_nesting: false,
+      has_box_design: false,
+      capture_mode: "photo",
+      created_at: now,
+      updated_at: now,
+    };
+
+    const tinyPngBytes = Uint8Array.from(
+      atob(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+      ),
+      (c) => c.charCodeAt(0)
+    ).buffer;
+
+    const w = window as unknown as Record<string, unknown>;
+    w.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        switch (cmd) {
+          case "plugin:event|listen":
+          case "plugin:event|unlisten":
+            return 1;
+          case "get_app_info":
+          case "get_app_meta":
+            return {
+              name: "PackStudio",
+              version: "1.3.0",
+              platform: "macos",
+              data_dir: "/tmp/ps",
+              db_path: "/tmp/ps/packstudio.db",
+              photos_dir: "/tmp/ps/photos",
+              sidecar_mode: "bundled",
+            };
+          case "get_sidecar_version":
+          case "get_sidecar_health":
+            return { ok: true, name: "packstudio-sidecar", version: "1.3.0", pid: 1003 };
+          case "get_db_status":
+            return { ok: true, schema_version: 20, path: "/tmp/ps/packstudio.db" };
+          case "get_workspace_session":
+            return { active_tab: "capture", active_project_id: 201, active_task_id: 2 };
+          case "save_workspace_session":
+          case "save_task_draft":
+            return null;
+          case "list_capture_projects":
+          case "list_projects":
+            return [projectRecord];
+          case "get_project":
+            return projectRecord;
+          case "read_project_photo_bytes":
+          case "read_project_side_photo_bytes":
+            return Array.from(new Uint8Array(tinyPngBytes));
+          case "get_task_by_capture_project":
+            return taskRecord;
+          case "list_tasks":
+            return [taskRecord];
+          case "list_materials":
+          case "list_equipments":
+          case "list_calibration_presets":
+          case "list_backups":
+          case "list_nesting_batches":
+          case "list_loading_plans":
+          case "list_remnants":
+            return [];
+          case "get_backup_config":
+            return { auto_backup_enabled: true, retention_count: 7, backup_dir: "/tmp/ps/backups" };
+          case "get_rules_thresholds":
+            return {
+              gap_min_mm: 2,
+              gap_max_mm: 15,
+              remnant_min_mm: 200,
+              height_mismatch_tolerance_mm: 0.5,
+              common_edge_gap_mm: null,
+              sheet_specs_mm: [[2000, 1200]],
+            };
+          case "generate_visual_hull_3d": {
+            const layers = radii.map((rad, idx) => {
+              const outR = rad + 5;
+              // L3 exceeds threshold (>5mm) -> MUST alert in Photo mode.
+              // L6 mimics visual_hull.py:523-524 (above hull top): exceeds_threshold=false
+              // with a non-empty informational warning_message -> MUST NOT alert!
+              if (idx === 5) {
+                return {
+                  layer_index: 6,
+                  layer_code: "L6",
+                  z_start_mm: 150,
+                  z_end_mm: 180,
+                  offset_mm: 5,
+                  has_hull_section: false,
+                  hull_width_mm: 0,
+                  hull_depth_mm: 0,
+                  expected_design_width_mm: 0,
+                  expected_design_depth_mm: 0,
+                  design_width_mm: outR * 2,
+                  design_depth_mm: outR * 2,
+                  width_diff_mm: null,
+                  depth_diff_mm: null,
+                  max_deviation_mm: null,
+                  mean_deviation_mm: null,
+                  exceeds_threshold: false,
+                  warning_message: "该层高度区间超出近似模型顶部范围（无体素截面）。",
+                  hull_section_centered_mm: [],
+                  hull_section_offset_centered_mm: [],
+                  design_centered_mm: circlePoly(outR, 24),
+                };
+              }
+              const isExceed = idx === 2;
+              const dev = isExceed ? 7.4 : 1.2;
+              return {
+                layer_index: idx + 1,
+                layer_code: `L${idx + 1}`,
+                z_start_mm: idx * 30,
+                z_end_mm: (idx + 1) * 30,
+                offset_mm: 5,
+                has_hull_section: true,
+                hull_width_mm: rad * 2,
+                hull_depth_mm: rad * 2,
+                expected_design_width_mm: outR * 2,
+                expected_design_depth_mm: outR * 2,
+                design_width_mm: outR * 2,
+                design_depth_mm: outR * 2,
+                width_diff_mm: isExceed ? 7.4 : 0.6,
+                depth_diff_mm: isExceed ? 6.2 : 0.4,
+                max_deviation_mm: dev,
+                mean_deviation_mm: dev * 0.6,
+                exceeds_threshold: isExceed,
+                warning_message: isExceed ? "L3 截面偏差 7.4 mm（超过 5 mm）。" : null,
+                hull_section_centered_mm: circlePoly(rad, 24),
+                hull_section_offset_centered_mm: circlePoly(outR, 24),
+                design_centered_mm: circlePoly(outR, 24),
+              };
+            });
+            return {
+              unit: "mm",
+              is_approximate: true,
+              measurement_grade: false,
+              cutting_reference_allowed: false,
+              disclaimer: "近似预览，非测量级，严禁作为切割依据。",
+              requested_voxel_size_mm: 2.0,
+              voxel_size_mm: 2.0,
+              grid_dims: [50, 50, 75],
+              occupied_voxel_count: 80000,
+              approx_volume_mm3: 640000,
+              approx_volume_cm3: 640,
+              origin_top_mm: { cx_mm: 120, cy_mm: 100 },
+              mesh,
+              model_bbox_mm: {
+                min_x_mm: -50,
+                max_x_mm: 50,
+                min_y_mm: -50,
+                max_y_mm: 50,
+                min_z_mm: 0,
+                max_z_mm: 150,
+                length_x_mm: 100,
+                width_y_mm: 100,
+                height_z_mm: 150,
+              },
+              measured_views_mm: {
+                top_width_x_mm: 100,
+                top_depth_y_mm: 100,
+                front_width_x_mm: 100,
+                front_height_z_mm: 150,
+                side_width_y_mm: 100,
+                side_height_z_mm: 150,
+                reference_x_mm: 100,
+                reference_y_mm: 100,
+                reference_z_mm: 150,
+              },
+              bbox_deviation_mm: {
+                dx_mm: 0,
+                dy_mm: 0,
+                dz_mm: 0,
+                abs_dx_mm: 0,
+                abs_dy_mm: 0,
+                abs_dz_mm: 0,
+                max_abs_deviation_mm: 0,
+                threshold_mm: 5.0,
+                within_threshold: true,
+                top_vs_front_x_diff_mm: 0,
+                top_vs_side_y_diff_mm: 0,
+                front_vs_side_z_diff_mm: 0,
+              },
+              layer_validation: {
+                threshold_mm: 5.0,
+                layer_count: 6,
+                warning_count: 1,
+                layers,
+              },
+              warnings: [],
+            };
+          }
+          default:
+            return null;
+        }
+      },
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("tab", { name: "取型", exact: true }).click();
+  await page.getByTestId("tab-visual-hull-3d").click();
+
+  const photoCard = page.getByTestId("photo-overall-preview-card");
+  await expect(photoCard).toBeVisible();
+  await page.getByTestId("vh-generate-btn").click();
+  await expect(photoCard).toHaveAttribute("data-layer-count", "6");
+
+  // L6 has exceeds_threshold=false and non-empty warning_message (above hull top):
+  // MUST NOT show amber warning class, `!` dot, or warning HUD!
+  const l6Btn = photoCard.getByTestId("vh-isolate-layer-6");
+  await expect(l6Btn).toBeVisible();
+  await expect(l6Btn).not.toHaveClass(/\bwarn\b/);
+  await expect(photoCard.getByTestId("vh-warn-dot-6")).toHaveCount(0);
+
+  await l6Btn.click();
+  await expect(photoCard).toHaveAttribute("data-isolated-layer", "6");
+  const hud = photoCard.getByTestId("overall-active-layer-hud");
+  await expect(hud).toBeVisible();
+  await expect(hud).toContainText("L6");
+  await expect(hud).not.toHaveClass(/\bis-warn\b/);
+  await expect(photoCard.getByTestId("overall-hud-warning")).toHaveCount(0);
+
+  // L3 has exceeds_threshold=true: MUST still show amber warning class, `!` dot with
+  // exact "截面偏差超 5 mm" title, and warning HUD!
+  const l3Btn = photoCard.getByTestId("vh-isolate-layer-3");
+  await expect(l3Btn).toHaveClass(/\bwarn\b/);
+  const l3Dot = photoCard.getByTestId("vh-warn-dot-3");
+  await expect(l3Dot).toBeVisible();
+  await expect(l3Dot).toHaveAttribute("title", "截面偏差超 5 mm");
+
+  await l3Btn.click();
+  await expect(photoCard).toHaveAttribute("data-isolated-layer", "3");
+  await expect(hud).toContainText("L3");
+  await expect(hud).toHaveClass(/\bis-warn\b/);
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});

@@ -112,9 +112,16 @@ function layerColorHex(layerIndex: number): string {
 }
 
 function isLayerWarning(ly: OverallPreviewLayer): boolean {
+  // Photo mode ONLY triggers amber alert when deviation exceeds threshold:
+  // visual_hull.py:523-524 attaches an informational warning_message with
+  // exceeds_threshold=false for layers above the approximate hull top, which
+  // must NOT light up the warning dot, amber 3D tint, or warning HUD.
+  if (props.mode === "photo") {
+    return Boolean(ly.exceedsThreshold);
+  }
   return Boolean(
-    ly.exceedsThreshold ||
-      ly.hasWarning ||
+    ly.hasWarning ||
+      ly.exceedsThreshold ||
       (ly.warningMessage && ly.warningMessage.trim().length > 0)
   );
 }
@@ -1416,7 +1423,7 @@ defineExpose({
         <span
           v-if="isLayerWarning(ly)"
           class="overall-warn-dot"
-          :title="ly.warningMessage || (mode === 'photo' ? '截面偏差超 5 mm' : '该层存在切片告警')"
+          :title="mode === 'photo' ? '截面偏差超 5 mm' : (ly.warningMessage || '该层存在切片告警')"
           :data-testid="`${isolateTestIdPrefix}-warn-dot-${ly.layerIndex}`"
         >!</span>
       </button>
