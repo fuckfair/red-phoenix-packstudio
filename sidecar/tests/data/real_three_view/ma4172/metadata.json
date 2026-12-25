@@ -4,8 +4,26 @@
   "accession": "MA 4172",
   "dimensions_mm": null,
   "dimensions_source": null,
-  "views": [{"file":"photo.jpg","view":"single upright oblique/front display photograph; no top or side view","source_page":"https://commons.wikimedia.org/wiki/File:Meiping_vase_with_horizontal_grooves_design_-_Song_or_Yuan_dynasty_-_13e-14e_si%C3%A8cle_-_mus%C3%A9e_Guimet_-_MA_4172.jpg","direct_image":"https://upload.wikimedia.org/wikipedia/commons/1/1c/Meiping_vase_with_horizontal_grooves_design_-_Song_or_Yuan_dynasty_-_13e-14e_si%C3%A8cle_-_mus%C3%A9e_Guimet_-_MA_4172.jpg","license":"CC0 1.0","license_url":"https://creativecommons.org/publicdomain/zero/1.0/","sha256":"0bc140f1fd1c318859ea1b91432c2a376c9c73502107fcf2b7055effab2b1f85","image_size_px":[2561,3786]}],
+  "views": [
+    {
+      "file": "photo.jpg",
+      "view": "single upright oblique/front display photograph; no top or side view",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Meiping_vase_with_horizontal_grooves_design_-_Song_or_Yuan_dynasty_-_13e-14e_si%C3%A8cle_-_mus%C3%A9e_Guimet_-_MA_4172.jpg",
+      "direct_image": "https://upload.wikimedia.org/wikipedia/commons/1/1c/Meiping_vase_with_horizontal_grooves_design_-_Song_or_Yuan_dynasty_-_13e-14e_si%C3%A8cle_-_mus%C3%A9e_Guimet_-_MA_4172.jpg",
+      "license": "CC0 1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "0bc140f1fd1c318859ea1b91432c2a376c9c73502107fcf2b7055effab2b1f85",
+      "image_size_px": [
+        2561,
+        3786
+      ]
+    }
+  ],
   "calibration_reference": null,
-  "real_deviation_test_ready": false,
-  "missing": ["physical dimensions", "top view", "side view", "independent calibration reference"]
+  "missing": [
+    "physical dimensions",
+    "top view",
+    "side view",
+    "independent calibration reference"
+  ]
 }

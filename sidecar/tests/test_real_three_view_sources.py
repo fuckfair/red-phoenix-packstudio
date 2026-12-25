@@ -10,6 +10,21 @@ import cv2
 DATA = Path(__file__).parent / "data" / "real_three_view"
 
 
+def _dimension_report(case, view_name, measured, truth, tolerance_mm, missing=()):
+    if missing or measured is None or truth is None or tolerance_mm is None:
+        return {"case": case, "view": view_name, "status": "unmeasurable", "missing": list(missing)}
+    errors = {axis: round(measured[axis] - truth[axis], 4) for axis in ("width_mm", "height_mm")}
+    within = all(abs(error) <= tolerance_mm for error in errors.values())
+    return {"case": case, "view": view_name, "status": "within_tolerance" if within else "out_of_tolerance", "delta_mm": errors, "tolerance_mm": tolerance_mm}
+
+
+def _protrusion_report(case, expected, observed, evidence_missing=()):
+    if evidence_missing or expected is None or observed is None:
+        return {"case": case, "status": "unmeasurable", "missing": list(evidence_missing)}
+    lost = sorted(set(expected) - set(observed))
+    return {"case": case, "status": "protrusion_loss" if lost else "no_expected_protrusion_loss", "lost_protrusions": lost}
+
+
 class RealThreeViewSourceIntegrityTest(unittest.TestCase):
     def test_cc0_candidate_images_and_metadata_are_consistent(self):
         cases = ["ma4172", "chazen_dish"]
@@ -19,7 +34,6 @@ class RealThreeViewSourceIntegrityTest(unittest.TestCase):
                 metadata = json.loads((folder / "metadata.json").read_text())
                 image_path = folder / "photo.jpg"
                 self.assertTrue(image_path.is_file())
-                self.assertEqual(metadata["real_deviation_test_ready"], False)
                 self.assertIsNone(metadata["dimensions_mm"])
                 self.assertIsNone(metadata["calibration_reference"])
                 self.assertTrue(metadata["missing"])
@@ -50,12 +64,16 @@ class RealThreeViewSourceIntegrityTest(unittest.TestCase):
                     "front_view": next((v for v in metadata["views"] if v.get("view_role") == "front"), None),
                     "side_view": next((v for v in metadata["views"] if v.get("view_role") == "side"), None),
                     "top_view": next((v for v in metadata["views"] if v.get("view_role") == "top"), None),
-                    "calibration_reference": metadata.get("calibration_reference"),
+                    "independent_calibration_reference": metadata.get("calibration_reference"),
                     "ground_truth_contour": metadata.get("ground_truth_contour"),
                     "tolerance_mm": metadata.get("tolerance_mm"),
                 }
                 gaps = [key for key, value in required.items() if not value]
                 print(f"{case}: single-image inspect={inspected['width_px']}x{inspected['height_px']}px; acceptance gaps={gaps}")
+                for view in metadata["views"]:
+                    report = _dimension_report(case, view.get("view_role", "unclassified"), None, None, None, gaps)
+                    print("per-view deviation report: " + json.dumps(report, sort_keys=True))
+                print("irregular protrusion report: " + json.dumps(_protrusion_report(case, None, None, gaps), sort_keys=True))
                 if gaps:
                     with self.assertRaisesRegex(ValueError, "calibrate scale"):
                         process_photo_contour(str(photo), px_per_mm=0)
@@ -63,13 +81,27 @@ class RealThreeViewSourceIntegrityTest(unittest.TestCase):
 
                 # Ready records must provide evidence; dimensions are checked using
                 # the explicitly supplied calibration and truth (never inferred here).
-                scale = metadata["calibration_reference"]["px_per_mm"]
-                result = process_photo_contour(str(photo), px_per_mm=scale)
-                measured = result["base_contour"]["bbox_mm"]
-                truth = metadata["ground_truth_contour"]["bbox_mm"]
-                tolerance = metadata["tolerance_mm"]
-                for axis in ("width_mm", "height_mm"):
-                    self.assertLessEqual(abs(measured[axis] - truth[axis]), tolerance)
+                calibration = metadata["calibration_reference"]
+                truth = metadata["ground_truth_contour"]
+                if calibration.get("source") == truth.get("source"):
+                    self.fail("calibration must be independent from dimensional ground truth")
+                role_set = {view.get("view_role") for view in metadata["views"]}
+                self.assertTrue({"front", "side", "top"}.issubset(role_set))
+                for view in metadata["views"]:
+                    self.assertTrue(view.get("file"), "each view needs its own photo")
+                    self.assertTrue(view.get("calibration_reference"), "each view needs independent calibration")
+                    view_path = folder / view["file"]
+                    result = process_photo_contour(str(view_path), px_per_mm=view["calibration_reference"]["px_per_mm"])
+                    measured = result["base_contour"]["bbox_mm"]
+                    expected = truth["views"][view["view_role"]]["bbox_mm"]
+                    report = _dimension_report(case, view["view_role"], measured, expected, metadata["tolerance_mm"])
+                    print("per-view deviation report: " + json.dumps(report, sort_keys=True))
+                    self.assertEqual(report["status"], "within_tolerance", report)
+                expected_protrusions = truth.get("expected_protrusions")
+                observed_protrusions = metadata.get("observed_protrusions")
+                protrusion = _protrusion_report(case, expected_protrusions, observed_protrusions, ())
+                print("irregular protrusion report: " + json.dumps(protrusion, sort_keys=True))
+                self.assertNotEqual(protrusion["status"], "unmeasurable")
 
     def test_synthetic_fixture_exercises_contour_dimensions(self):
         """Synthetic control only: this is not evidence about the artifacts."""
@@ -86,5 +118,30 @@ class RealThreeViewSourceIntegrityTest(unittest.TestCase):
             self.assertAlmostEqual(bounds["width_mm"], 50.0, delta=0.5)
             self.assertAlmostEqual(bounds["height_mm"], 30.0, delta=0.5)
             print(f"synthetic control only: width={bounds['width_mm']}mm height={bounds['height_mm']}mm")
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_synthetic_acceptance_entry_reports_oversize_missing_data_and_lost_protrusion(self):
+        """All results here are synthetic controls, never real-object acceptance."""
+        from packstudio_sidecar.contour import process_photo_contour
+        import numpy as np
+
+        path = DATA / "synthetic_protrusion_control.png"
+        image = np.full((180, 240, 3), 240, dtype=np.uint8)
+        # The contour deliberately lacks the expected right-side tab/protrusion.
+        cv2.rectangle(image, (50, 60), (149, 119), (20, 20, 20), -1)
+        self.assertTrue(cv2.imwrite(str(path), image))
+        try:
+            measured_result = process_photo_contour(str(path), px_per_mm=2.0)
+            measured = measured_result["base_contour"]["bbox_mm"]
+            # A deliberate synthetic truth smaller than the pipeline output proves over-tolerance reporting.
+            oversize = _dimension_report("synthetic", "front", measured, {"width_mm": 40.0, "height_mm": 20.0}, 1.0)
+            lost = _protrusion_report("synthetic", ["right_tab"], [], ())
+            absent = _dimension_report("synthetic_missing", "front", None, None, None, ["calibration", "ground_truth"])
+            print("synthetic report only: " + json.dumps({"dimension": oversize, "protrusion": lost, "missing": absent}, sort_keys=True))
+            self.assertEqual(oversize["status"], "out_of_tolerance")
+            self.assertEqual(lost["lost_protrusions"], ["right_tab"])
+            self.assertEqual(absent["status"], "unmeasurable")
+            self.assertNotIn("delta_mm", absent)
         finally:
             path.unlink(missing_ok=True)
