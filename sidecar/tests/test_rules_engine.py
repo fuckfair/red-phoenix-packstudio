@@ -415,6 +415,79 @@ class RationalityCheckTests(unittest.TestCase):
         self.assertFalse(clean["blocks_finalize"])
         self.assertFalse(math.isnan(clean["red_count"]))
 
+    def test_scan_slicing_warnings_emit_yellow_cards_and_ignore_legacy_policy_note(self) -> None:
+        base = {
+            "gaps": [{"label": "外扩间隙", "gap_mm": 5}],
+            "artifact_height_mm": 90,
+            "total_liner_height_mm": 90,
+            "material_status": "active",
+            "material_name": "EPE-A",
+            "kerf_mm": 0.2,
+            "contours": [{"label": "L1", "polyline_mm": _rect(80, 40)}],
+        }
+        flagged = check_design_rationality(
+            {
+                **base,
+                "slicing_warnings": {
+                    "empty_fallback_layers": [2],
+                    "empty_fallback_sources": {"L2": "L1"},
+                    "empty_fallback_warning": True,
+                    "multi_component_layers": [3],
+                    "multi_component_warning": True,
+                    "minor_component_layers": [1],
+                    "dropped_minor_component_total": 2,
+                },
+            }
+        )
+        self.assertFalse(flagged["blocks_finalize"])
+        self.assertTrue(flagged["requires_acknowledgement"])
+        self.assertEqual(flagged["red_count"], 0)
+        self.assertEqual(flagged["yellow_count"], 2)
+        by_code = {item["code"]: item for item in flagged["items"]}
+        self.assertIn("scan_slice_empty_fallback", by_code)
+        self.assertEqual(by_code["scan_slice_empty_fallback"]["severity"], "yellow")
+        self.assertIn("L2（沿用 L1）", by_code["scan_slice_empty_fallback"]["message"])
+        self.assertIn("scan_slice_multi_component_hull", by_code)
+        self.assertEqual(by_code["scan_slice_multi_component_hull"]["severity"], "yellow")
+        self.assertIn("二维凸包外包合并", by_code["scan_slice_multi_component_hull"]["message"])
+        self.assertIn("可能放大凹陷处空隙", by_code["scan_slice_multi_component_hull"]["message"])
+
+        # Legacy plan containing ONLY the old unconditional L307 policy sentence must NOT trigger yellow.
+        legacy_clean = check_design_rationality(
+            {
+                **base,
+                "layer_plan": {
+                    "multi_component_layers": [],
+                    "multi_component_warning": False,
+                    "warnings": [
+                        "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。"
+                    ],
+                    "layers": [
+                        {"layer_index": 1, "layer_code": "L1", "is_multi_component": False, "warning": None}
+                    ],
+                },
+            }
+        )
+        self.assertEqual(legacy_clean["items"], [])
+        self.assertEqual(legacy_clean["yellow_count"], 0)
+
+        # Minor-island-only diagnostics must NOT trigger major convex-hull merge yellow card.
+        minor_only = check_design_rationality(
+            {
+                **base,
+                "slicing_warnings": {
+                    "empty_fallback_layers": [],
+                    "empty_fallback_warning": False,
+                    "multi_component_layers": [],
+                    "multi_component_warning": False,
+                    "minor_component_layers": [1],
+                    "dropped_minor_component_total": 2,
+                },
+            }
+        )
+        self.assertEqual(minor_only["items"], [])
+        self.assertEqual(minor_only["yellow_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

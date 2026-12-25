@@ -29,6 +29,7 @@ from .job_sheet import (
     MATERIAL_TYPE_LABELS,
     generate_job_sheet_pdf,
 )
+from .mesh_slice import extract_slicing_warning_summary
 from .nesting import evaluate_process_warnings, export_nested_sheet_dxf
 
 
@@ -307,6 +308,47 @@ def export_outsource_package(
         material=mat,
         sheet_thickness_mm=sheet_thickness_mm,
     )
+    # Keep outsource BOM CSV/JSON and manifest aligned with Job Sheet PDF slicing alerts.
+    slicing_summary = extract_slicing_warning_summary(layer_plan)
+    if slicing_summary["has_empty_fallback"]:
+        e_codes = slicing_summary["empty_fallback_layer_codes"]
+        e_sources = slicing_summary["empty_fallback_sources"]
+        e_desc = (
+            "、".join(f"{c}←{e_sources[c]}" if c in e_sources else c for c in e_codes)
+            if e_codes
+            else "部分层"
+        )
+        warnings.append(
+            {
+                "code": "scan_slice_empty_fallback",
+                "level": "warning",
+                "title": "扫描切片空层沿用邻层",
+                "message": f"空层沿用邻层（{e_desc}）：该区间无有效截面已沿用相邻层外轮廓，试装时请重点复核贴合度。",
+            }
+        )
+    if slicing_summary["has_multi_component"]:
+        m_codes = slicing_summary["multi_component_layer_codes"]
+        m_desc = "、".join(m_codes) if m_codes else "部分层"
+        warnings.append(
+            {
+                "code": "scan_slice_multi_component_hull",
+                "level": "warning",
+                "title": "分离轮廓二维凸包合并",
+                "message": f"分离轮廓合并（{m_desc}）：采用二维凸包外包合并，可能放大凹陷处空隙，建议核对贴合度。",
+            }
+        )
+    if slicing_summary["has_minor_components"]:
+        min_codes = slicing_summary["minor_component_layer_codes"]
+        min_total = int(slicing_summary["dropped_minor_component_total"])
+        min_desc = "、".join(min_codes) if min_codes else "部分层"
+        warnings.append(
+            {
+                "code": "scan_slice_minor_components",
+                "level": "info",
+                "title": "微小分离岛诊断",
+                "message": f"微小分离岛诊断（{min_desc}）：共排除 {min_total} 处微小分离岛（低于主截面阈值，未并入凸包）。",
+            }
+        )
 
     prefix = _sanitize_filename_stem(f"{safe_task}_{safe_project}", fallback="packstudio_task")
     unfinalized_suffix = f"_{MATERIAL_UNFINALIZED_TAG}" if is_unfinalized else ""

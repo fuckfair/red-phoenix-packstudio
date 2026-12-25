@@ -502,6 +502,148 @@ class WorkshopSliceTest(unittest.TestCase):
             self.assertEqual(bom_data["layer_summary"]["layer_count"], 3)
             self.assertTrue(bom_data["material_unfinalized"])
 
+    def test_job_sheet_and_outsource_zip_trace_scan_slicing_warnings_and_compat_legacy(self) -> None:
+        scan_plan = {
+            **self.layer_plan,
+            "slice_source": "scan_slice",
+            "empty_fallback_layers": [2],
+            "empty_fallback_warning": True,
+            "multi_component_layers": [3],
+            "multi_component_warning": True,
+            "minor_component_layers": [1],
+            "dropped_minor_component_total": 2,
+            "layers": [
+                {
+                    **self.layer_plan["layers"][0],
+                    "scale_source": "scan_slice",
+                    "is_empty_fallback": False,
+                    "is_multi_component": False,
+                    "dropped_minor_component_count": 2,
+                    "warning": None,
+                },
+                {
+                    **self.layer_plan["layers"][1],
+                    "scale_source": "scan_slice",
+                    "is_empty_fallback": True,
+                    "fallback_from_layer_index": 1,
+                    "fallback_from_layer_code": "L1",
+                    "is_multi_component": False,
+                    "dropped_minor_component_count": 0,
+                    "warning": "L2 在 Z 30.0–60.0 mm 区间内无有效截面，已沿用相邻层 L1 外轮廓，请复核贴合度。",
+                },
+                {
+                    **self.layer_plan["layers"][2],
+                    "scale_source": "scan_slice",
+                    "is_empty_fallback": False,
+                    "is_multi_component": True,
+                    "component_count": 2,
+                    "major_component_count": 2,
+                    "dropped_minor_component_count": 0,
+                    "merge_strategy": "convex_hull",
+                    "warning": "L3 截面存在 2 个不连通主区域，已采用二维凸包外包合并，可能放大凹陷处空隙，建议核对贴合度。",
+                },
+            ],
+        }
+        nested = nest_layers_on_sheets(
+            layers=scan_plan["layers"],
+            sheet_length_mm=600.0,
+            sheet_width_mm=400.0,
+            margin_mm=10.0,
+            part_gap_mm=10.0,
+            kerf_mm=0.2,
+            allow_rotation=True,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "scan_warn_jobsheet.pdf"
+            res = generate_job_sheet_pdf(
+                output_path=str(pdf_path),
+                task_code="PS-SCAN-WARN",
+                project_name="双耳青铜壶",
+                contour_summary=None,
+                material=self.epe_material,
+                equipment=self.knife_equipment,
+                layer_plan=scan_plan,
+                nesting_result=nested,
+                offset_mm=5.0,
+                tolerance_mm=0.5,
+                generated_at="2026-12-24 17:30",
+            )
+            self.assertEqual(res["page_count"], 1)
+            warn_codes = {w["code"] for w in res["warnings"]}
+            self.assertIn("scan_slice_empty_fallback", warn_codes)
+            self.assertIn("scan_slice_multi_component_hull", warn_codes)
+            self.assertIn("scan_slice_minor_components", warn_codes)
+
+            extracted = extract_pdf_embedded_text(pdf_path.read_bytes())
+            for expected in (
+                "切片工艺提示",
+                "空层沿用邻层",
+                "L2←L1",
+                "二维凸包外包合并",
+                "可能放大凹陷处空隙",
+                "微小分离岛诊断",
+                "2 处",
+            ):
+                self.assertIn(expected, extracted)
+
+            # Outsource ZIP passes layer_plan through to PDF + BOM CSV/JSON + manifest
+            zip_path = Path(tmp) / "scan_warn_outsource.zip"
+            zip_res = export_outsource_package(
+                output_path=str(zip_path),
+                task_code="PS-SCAN-WARN",
+                project_name="双耳青铜壶",
+                contour_summary=None,
+                material=self.epe_material,
+                equipment=self.outsource_equipment,
+                layer_plan=scan_plan,
+                nesting_result=nested,
+                offset_mm=5.0,
+                tolerance_mm=0.5,
+                exported_at="2026-12-24 17:30:00",
+            )
+            zip_warn_codes = {w["code"] for w in zip_res["warnings"]}
+            self.assertIn("scan_slice_empty_fallback", zip_warn_codes)
+            self.assertIn("scan_slice_multi_component_hull", zip_warn_codes)
+            self.assertIn("scan_slice_minor_components", zip_warn_codes)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                manifest = zf.read("清单说明.txt").decode("utf-8")
+                self.assertIn("可能放大凹陷处空隙", manifest)
+                self.assertIn("空层沿用邻层", manifest)
+                pdf_entry = next(n for n in zf.namelist() if n.endswith(".pdf"))
+                pdf_text = extract_pdf_embedded_text(zf.read(pdf_entry))
+                self.assertIn("切片工艺提示", pdf_text)
+                self.assertIn("可能放大凹陷处空隙", pdf_text)
+
+            # Legacy layer_plan with only old L307 policy note must render cleanly without false alerts
+            legacy_plan = {
+                **self.layer_plan,
+                "slice_source": "scan_slice",
+                "warnings": [
+                    "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。"
+                ],
+            }
+            legacy_pdf_path = Path(tmp) / "legacy_clean_jobsheet.pdf"
+            legacy_res = generate_job_sheet_pdf(
+                output_path=str(legacy_pdf_path),
+                task_code="PS-LEGACY-CLEAN",
+                project_name="历史正常扫描件",
+                contour_summary=None,
+                material=self.epe_material,
+                equipment=self.knife_equipment,
+                layer_plan=legacy_plan,
+                nesting_result=nested,
+                offset_mm=5.0,
+                tolerance_mm=0.5,
+                generated_at="2026-12-24 17:31",
+            )
+            self.assertEqual(legacy_res["page_count"], 1)
+            legacy_codes = {w["code"] for w in legacy_res["warnings"]}
+            self.assertNotIn("scan_slice_empty_fallback", legacy_codes)
+            self.assertNotIn("scan_slice_multi_component_hull", legacy_codes)
+            legacy_text = extract_pdf_embedded_text(legacy_pdf_path.read_bytes())
+            self.assertNotIn("切片工艺提示", legacy_text)
+
 
 if __name__ == "__main__":
     unittest.main()

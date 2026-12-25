@@ -578,7 +578,14 @@ export interface LayerSliceMm {
   section_bbox_mm?: BoundingBoxMm | null;
   section_bezier_segments_mm?: BezierSegmentMm[] | null;
   slice_sample_count?: number;
+  is_empty_fallback?: boolean;
+  fallback_from_layer_index?: number | null;
+  fallback_from_layer_code?: string | null;
   is_multi_component?: boolean;
+  component_count?: number;
+  major_component_count?: number;
+  dropped_minor_component_count?: number;
+  merge_strategy?: "convex_hull" | "none" | string;
   warning?: string | null;
 }
 
@@ -612,8 +619,14 @@ export interface LayerPlanResult {
   pose_rotation_deg?: number[] | null;
   pose_applied?: boolean;
   cavity_policy?: string | null;
+  empty_fallback_layers?: number[];
+  empty_fallback_warning?: boolean;
   multi_component_layers?: number[];
   multi_component_warning?: boolean;
+  minor_component_layers?: number[];
+  dropped_minor_component_total?: number;
+  policy_notes?: string[];
+  diagnostic_notes?: string[];
   warnings?: string[];
 }
 

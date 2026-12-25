@@ -68,31 +68,46 @@ def _write_irregular_figurine_stl(
     _write_binary_stl(output_path, np.concatenate(tris, axis=0), "PackStudio test figurine mm")
 
 
-def _write_two_lobe_stl(output_path: Path, height_mm: float = 80.0) -> None:
-    """Two disconnected boxes in one cross-section -> multi-component union warning."""
-    boxes = [(-35.0, -10.0, -10.0, 10.0), (15.0, 55.0, -8.0, 8.0)]
+def _write_boxes_stl(
+    output_path: Path,
+    boxes: list[tuple[float, float, float, float, float, float]],
+    header: str = "PackStudio test boxes mm",
+) -> None:
+    """Write an STL consisting of axis-aligned closed boxes (x0, x1, y0, y1, z0, z1)."""
     tris: list[np.ndarray] = []
-    for x0, x1, y0, y1 in boxes:
+    faces = [
+        (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+        (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+        (1, 2, 6), (1, 6, 5), (3, 0, 4), (3, 4, 7),
+    ]
+    for x0, x1, y0, y1, z0, z1 in boxes:
         v = np.array(
             [
-                [x0, y0, 0.0],
-                [x1, y0, 0.0],
-                [x1, y1, 0.0],
-                [x0, y1, 0.0],
-                [x0, y0, height_mm],
-                [x1, y0, height_mm],
-                [x1, y1, height_mm],
-                [x0, y1, height_mm],
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x0, y1, z0],
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
             ],
             dtype=np.float32,
         )
-        faces = [
-            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
-            (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
-            (1, 2, 6), (1, 6, 5), (3, 0, 4), (3, 4, 7),
-        ]
         tris.extend(np.stack([v[a], v[b], v[c]], axis=0) for a, b, c in faces)
-    _write_binary_stl(output_path, np.stack(tris, axis=0), "PackStudio test two lobes mm")
+    _write_binary_stl(output_path, np.stack(tris, axis=0), header)
+
+
+def _write_two_lobe_stl(output_path: Path, height_mm: float = 80.0) -> None:
+    """Two disconnected boxes in one cross-section -> multi-component union warning."""
+    _write_boxes_stl(
+        output_path,
+        [
+            (-35.0, -10.0, -10.0, 10.0, 0.0, height_mm),
+            (15.0, 55.0, -8.0, 8.0, 0.0, height_mm),
+        ],
+        "PackStudio test two lobes mm",
+    )
 
 
 class MeshSliceTest(unittest.TestCase):
@@ -148,6 +163,15 @@ class MeshSliceTest(unittest.TestCase):
         max_sec_w = max(layer["section_bbox_mm"]["width_mm"] for layer in plan["layers"])
         self.assertAlmostEqual(max_sec_w, 120.0, delta=1.0)
         self.assertFalse(plan["multi_component_warning"])
+        self.assertFalse(plan["empty_fallback_warning"])
+        self.assertEqual(plan["empty_fallback_layers"], [])
+        self.assertEqual(plan["minor_component_layers"], [])
+        self.assertEqual(plan["dropped_minor_component_total"], 0)
+        # Normal single-component model with no empty layers must have empty warnings
+        # and keep general policy text strictly inside policy_notes.
+        self.assertEqual(plan["warnings"], [])
+        self.assertTrue(plan["policy_notes"])
+        self.assertTrue(any("未挖内孔" in note for note in plan["policy_notes"]))
 
     def test_irregular_figurine_layer_count_and_height_match(self) -> None:
         stl_path = self.tmp_path / "irregular_figurine.stl"
@@ -222,12 +246,114 @@ class MeshSliceTest(unittest.TestCase):
         self.assertEqual(plan["layer_count"], 2)
         self.assertTrue(plan["multi_component_warning"])
         self.assertEqual(plan["multi_component_layers"], [1, 2])
+        self.assertFalse(plan["empty_fallback_warning"])
+        self.assertEqual(plan["empty_fallback_layers"], [])
+        self.assertEqual(plan["dropped_minor_component_total"], 0)
+        self.assertTrue(plan["policy_notes"])
         for layer in plan["layers"]:
             self.assertTrue(layer["is_multi_component"])
+            self.assertEqual(layer["component_count"], 2)
+            self.assertEqual(layer["major_component_count"], 2)
+            self.assertEqual(layer["dropped_minor_component_count"], 0)
+            self.assertEqual(layer["merge_strategy"], "convex_hull")
+            self.assertIn("二维凸包外包合并", layer["warning"])
+            self.assertIn("可能放大凹陷处空隙", layer["warning"])
             # Union outer envelope spans the two lobes: width ~ 90 mm + 2 * 2 mm gap.
             self.assertGreater(layer["bbox_mm"]["width_mm"], 80.0)
             self.assertLess(layer["bbox_mm"]["width_mm"], 105.0)
-        self.assertTrue(any("多" in w for w in plan["warnings"]))
+        self.assertEqual(len(plan["warnings"]), 2)
+        self.assertTrue(all("可能放大凹陷处空隙" in w for w in plan["warnings"]))
+
+    def test_empty_middle_layer_falls_back_to_neighbor_and_l1_empty_raises(self) -> None:
+        # Solid bottom [0, 30] and solid top [60, 90], with an empty gap across L2 (30, 60).
+        gap_stl = self.tmp_path / "empty_middle_layer.stl"
+        _write_boxes_stl(
+            gap_stl,
+            [
+                (-25.0, 25.0, -20.0, 20.0, 0.0, 30.0),
+                (-18.0, 18.0, -15.0, 15.0, 60.0, 90.0),
+            ],
+            "PackStudio empty middle layer mm",
+        )
+        plan = generate_scan_model_layer_plan(
+            file_path=str(gap_stl),
+            pose_rotation_deg=[0.0, 0.0, 15.0],
+            sheet_thickness_mm=30.0,
+            default_offset_mm=3.0,
+            tolerance_mm=0.5,
+        )
+        self.assertEqual(plan["layer_count"], 3)
+        self.assertTrue(plan["empty_fallback_warning"])
+        self.assertEqual(plan["empty_fallback_layers"], [2])
+        self.assertFalse(plan["multi_component_warning"])
+        self.assertEqual(len(plan["warnings"]), 1)
+
+        l1, l2, l3 = plan["layers"]
+        self.assertFalse(l1["is_empty_fallback"])
+        self.assertIsNone(l1["fallback_from_layer_index"])
+        self.assertIsNone(l1["fallback_from_layer_code"])
+
+        self.assertTrue(l2["is_empty_fallback"])
+        self.assertEqual(l2["fallback_from_layer_index"], 1)
+        self.assertEqual(l2["fallback_from_layer_code"], "L1")
+        self.assertFalse(l2["is_multi_component"])
+        self.assertEqual(l2["merge_strategy"], "none")
+        self.assertIn("沿用相邻层 L1", l2["warning"])
+        self.assertAlmostEqual(l2["bbox_mm"]["width_mm"], l1["bbox_mm"]["width_mm"], delta=0.5)
+
+        self.assertFalse(l3["is_empty_fallback"])
+        self.assertIsNone(l3["warning"])
+
+        # L1 empty (only horizontal plates at z=0 and z=60, no vertical walls in L1) must raise.
+        l1_empty_stl = self.tmp_path / "l1_empty.stl"
+        tris = np.array(
+            [
+                [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [40.0, 40.0, 0.0]],
+                [[0.0, 0.0, 60.0], [40.0, 0.0, 60.0], [40.0, 40.0, 60.0]],
+            ],
+            dtype=np.float32,
+        )
+        _write_binary_stl(l1_empty_stl, tris, "PackStudio l1 empty mm")
+        with self.assertRaises(ValueError) as ctx:
+            generate_scan_model_layer_plan(
+                file_path=str(l1_empty_stl),
+                sheet_thickness_mm=30.0,
+                default_offset_mm=2.0,
+            )
+        self.assertIn("L1", str(ctx.exception))
+
+    def test_minor_disconnected_island_recorded_without_convex_hull_warning(self) -> None:
+        # Main block 80x80 = 6400 mm² (1% threshold = 64 mm²) + minor detached island 4x4 = 16 mm².
+        minor_stl = self.tmp_path / "minor_island.stl"
+        _write_boxes_stl(
+            minor_stl,
+            [
+                (-40.0, 40.0, -40.0, 40.0, 0.0, 60.0),
+                (52.0, 56.0, -2.0, 2.0, 0.0, 60.0),
+            ],
+            "PackStudio minor island mm",
+        )
+        plan = generate_scan_model_layer_plan(
+            file_path=str(minor_stl),
+            pose_rotation_deg=[0.0, 0.0, 0.0],
+            sheet_thickness_mm=30.0,
+            default_offset_mm=2.0,
+            tolerance_mm=0.5,
+        )
+        self.assertEqual(plan["layer_count"], 2)
+        self.assertFalse(plan["multi_component_warning"])
+        self.assertEqual(plan["multi_component_layers"], [])
+        self.assertEqual(plan["warnings"], [])
+        self.assertEqual(plan["minor_component_layers"], [1, 2])
+        self.assertEqual(plan["dropped_minor_component_total"], 2)
+        self.assertEqual(len(plan["diagnostic_notes"]), 2)
+        for layer in plan["layers"]:
+            self.assertFalse(layer["is_multi_component"])
+            self.assertEqual(layer["merge_strategy"], "none")
+            self.assertEqual(layer["component_count"], 2)
+            self.assertEqual(layer["major_component_count"], 1)
+            self.assertEqual(layer["dropped_minor_component_count"], 1)
+            self.assertIsNone(layer["warning"])
 
     def test_scan_slice_plan_flows_into_nesting_layered_dxf_and_job_sheet(self) -> None:
         stl_path = self.tmp_path / "chain_bottle.stl"

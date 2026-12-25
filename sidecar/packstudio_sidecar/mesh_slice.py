@@ -41,6 +41,204 @@ RASTER_MAX_DIM_PX = 1600
 _COMPONENT_AREA_FRACTION = 0.01
 _COMPONENT_MIN_AREA_MM2 = 1.0
 
+# Legacy unconditional policy notes from earlier releases; kept as constants so
+# rules_engine / job_sheet / frontend can filter them out when loading historical
+# SQLite layer_design_json records and avoid false-positive slicing warnings.
+LEGACY_CAVITY_POLICY_NOTE = (
+    "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。"
+)
+CAVITY_POLICY_NOTE = (
+    "轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面采用二维凸包外包合并。"
+)
+LEGACY_UNPOSED_POLICY_NOTE = (
+    "模型尚未保存摆正姿态，已按当前导入方向沿 Z 轴切片；建议先完成摆正。"
+)
+UNPOSED_POLICY_NOTE = (
+    "模型未应用非零摆正旋转，已按当前导入方向沿 Z 轴切片；建议先核对摆正姿态。"
+)
+LEGACY_SLICE_POLICY_NOTES: frozenset[str] = frozenset(
+    {
+        LEGACY_CAVITY_POLICY_NOTE,
+        CAVITY_POLICY_NOTE,
+        LEGACY_UNPOSED_POLICY_NOTE,
+        UNPOSED_POLICY_NOTE,
+    }
+)
+
+
+def is_legacy_slice_policy_note(text: str | None) -> bool:
+    """Return True if a warning string is a non-anomaly policy note from current/legacy plans."""
+    if not text:
+        return False
+    return str(text).strip() in LEGACY_SLICE_POLICY_NOTES
+
+
+def _is_legacy_empty_fallback_text(text: str | None) -> bool:
+    if not text or is_legacy_slice_policy_note(text):
+        return False
+    s = str(text)
+    return ("无有效截面" in s) or ("沿用相邻层" in s)
+
+
+def _is_legacy_multi_component_text(text: str | None) -> bool:
+    if not text or is_legacy_slice_policy_note(text):
+        return False
+    s = str(text)
+    return ("不连通" in s) or ("凸包外包" in s)
+
+
+def extract_slicing_warning_summary(source: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Extract normalized scan-slicing anomaly & minor-island diagnostics.
+
+    Accepts either a full ``layer_plan`` dict (new or legacy SQLite schema) or a
+    pre-extracted ``slicing_warnings`` summary dict sent by Rust/frontend callers.
+    Legacy unconditional policy notes are strictly ignored so old normal tasks
+    never trigger false-positive rules or workshop alerts.
+    """
+    empty_indices: set[int] = set()
+    empty_sources: dict[str, str] = {}
+    multi_indices: set[int] = set()
+    minor_indices: set[int] = set()
+    dropped_minor_by_layer: dict[int, int] = {}
+    layer_code_by_index: dict[int, str] = {}
+    has_unindexed_empty = False
+    has_unindexed_multi = False
+
+    if not isinstance(source, Mapping):
+        return {
+            "empty_fallback_layers": [],
+            "empty_fallback_layer_codes": [],
+            "empty_fallback_sources": {},
+            "multi_component_layers": [],
+            "multi_component_layer_codes": [],
+            "minor_component_layers": [],
+            "minor_component_layer_codes": [],
+            "dropped_minor_component_total": 0,
+            "has_empty_fallback": False,
+            "has_multi_component": False,
+            "has_minor_components": False,
+            "has_slicing_warnings": False,
+        }
+
+    # 1) Top-level structured arrays (present on new plans and pre-extracted summaries)
+    for raw_idx in source.get("empty_fallback_layers") or []:
+        try:
+            idx = int(raw_idx)
+            if idx > 0:
+                empty_indices.add(idx)
+        except (TypeError, ValueError):
+            continue
+
+    raw_sources = source.get("empty_fallback_sources")
+    if isinstance(raw_sources, Mapping):
+        for k, v in raw_sources.items():
+            ks = str(k).strip()
+            vs = str(v).strip()
+            if ks and vs:
+                empty_sources[ks] = vs
+
+    for raw_idx in source.get("multi_component_layers") or []:
+        try:
+            idx = int(raw_idx)
+            if idx > 0:
+                multi_indices.add(idx)
+        except (TypeError, ValueError):
+            continue
+
+    for raw_idx in source.get("minor_component_layers") or []:
+        try:
+            idx = int(raw_idx)
+            if idx > 0:
+                minor_indices.add(idx)
+        except (TypeError, ValueError):
+            continue
+
+    # 2) Per-layer fields (authoritative when present; includes legacy warning-text fallback)
+    for pos, lyr in enumerate(source.get("layers") or [], start=1):
+        if not isinstance(lyr, Mapping):
+            continue
+        try:
+            idx = int(lyr.get("layer_index") or pos)
+        except (TypeError, ValueError):
+            idx = pos
+        code = str(lyr.get("layer_code") or f"L{idx}")
+        layer_code_by_index[idx] = code
+
+        raw_warn = lyr.get("warning")
+        is_empty = lyr.get("is_empty_fallback")
+        if is_empty is True or (is_empty is None and _is_legacy_empty_fallback_text(raw_warn)):
+            empty_indices.add(idx)
+            fb_code = lyr.get("fallback_from_layer_code")
+            if fb_code:
+                empty_sources[code] = str(fb_code)
+            elif lyr.get("fallback_from_layer_index") is not None:
+                try:
+                    empty_sources[code] = f"L{int(lyr['fallback_from_layer_index'])}"
+                except (TypeError, ValueError):
+                    pass
+
+        is_multi = lyr.get("is_multi_component")
+        if is_multi is True or (is_multi is None and _is_legacy_multi_component_text(raw_warn)):
+            multi_indices.add(idx)
+
+        raw_minor = lyr.get("dropped_minor_component_count")
+        if raw_minor is not None:
+            try:
+                minor_cnt = max(0, int(raw_minor))
+            except (TypeError, ValueError):
+                minor_cnt = 0
+            if minor_cnt > 0:
+                minor_indices.add(idx)
+                dropped_minor_by_layer[idx] = minor_cnt
+
+    # 3) Legacy top-level warnings fallback (only non-policy notes, when layer indices unavailable)
+    for raw_w in source.get("warnings") or []:
+        text = str(raw_w).strip() if raw_w is not None else ""
+        if not text or is_legacy_slice_policy_note(text):
+            continue
+        if _is_legacy_empty_fallback_text(text) and not empty_indices:
+            has_unindexed_empty = True
+        if _is_legacy_multi_component_text(text) and not multi_indices:
+            has_unindexed_multi = True
+
+    sorted_empty = sorted(empty_indices)
+    sorted_multi = sorted(multi_indices)
+    sorted_minor = sorted(minor_indices)
+
+    def _code_for(i: int) -> str:
+        return layer_code_by_index.get(i, f"L{i}")
+
+    empty_codes = [_code_for(i) for i in sorted_empty]
+    multi_codes = [_code_for(i) for i in sorted_multi]
+    minor_codes = [_code_for(i) for i in sorted_minor]
+
+    raw_total_minor = source.get("dropped_minor_component_total")
+    try:
+        top_minor_total = max(0, int(raw_total_minor)) if raw_total_minor is not None else 0
+    except (TypeError, ValueError):
+        top_minor_total = 0
+    layer_minor_total = sum(dropped_minor_by_layer.values())
+    dropped_minor_total = max(top_minor_total, layer_minor_total)
+
+    has_empty = bool(sorted_empty) or bool(source.get("empty_fallback_warning")) or has_unindexed_empty
+    has_multi = bool(sorted_multi) or bool(source.get("multi_component_warning")) or has_unindexed_multi
+    has_minor = dropped_minor_total > 0 or bool(sorted_minor)
+
+    return {
+        "empty_fallback_layers": sorted_empty,
+        "empty_fallback_layer_codes": empty_codes,
+        "empty_fallback_sources": empty_sources,
+        "multi_component_layers": sorted_multi,
+        "multi_component_layer_codes": multi_codes,
+        "minor_component_layers": sorted_minor,
+        "minor_component_layer_codes": minor_codes,
+        "dropped_minor_component_total": dropped_minor_total,
+        "has_empty_fallback": has_empty,
+        "has_multi_component": has_multi,
+        "has_minor_components": has_minor,
+        "has_slicing_warnings": has_empty or has_multi,
+    }
+
 
 def _slice_segments(vertices: np.ndarray, faces: np.ndarray, z_mm: float) -> np.ndarray:
     """Intersect triangles with horizontal plane ``z = z_mm`` -> (S, 2, 2) XY segments."""
@@ -154,11 +352,25 @@ def _segments_to_loops(segments: np.ndarray, quant_scale: float = 1000.0) -> lis
 
 def _raster_union_outer_contour(
     loops_by_sample: Sequence[Sequence[np.ndarray]],
-) -> tuple[np.ndarray, bool]:
-    """Rasterize all loops of all Z samples, return (outer contour mm, multi_component)."""
+) -> dict[str, Any]:
+    """Rasterize all loops of all Z samples and return outer contour + component diagnostics.
+
+    Why we track minor components separately instead of silently dropping them:
+    Small scan-noise speckles (< max(1.0 mm², 1% * largest_area)) should not trigger a
+    wide 2D convex hull across empty space, yet operators and QA still need visibility
+    into how many secondary islands were excluded on each layer.
+    """
+    empty_res: dict[str, Any] = {
+        "outer": np.empty((0, 2), dtype=np.float64),
+        "is_multi_component": False,
+        "component_count": 0,
+        "major_component_count": 0,
+        "dropped_minor_component_count": 0,
+        "merge_strategy": "none",
+    }
     all_loops = [loop for loops in loops_by_sample for loop in loops if len(loop) >= 3]
     if not all_loops:
-        return np.empty((0, 2), dtype=np.float64), False
+        return empty_res
     all_pts = np.vstack(all_loops)
     min_x = float(np.min(all_pts[:, 0]))
     max_x = float(np.max(all_pts[:, 0]))
@@ -186,7 +398,7 @@ def _raster_union_outer_contour(
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
-        return np.empty((0, 2), dtype=np.float64), False
+        return empty_res
 
     converted: list[tuple[float, np.ndarray]] = []
     for cnt in contours:
@@ -200,21 +412,38 @@ def _raster_union_outer_contour(
         if area > 0.0:
             converted.append((area, pts_mm))
     if not converted:
-        return np.empty((0, 2), dtype=np.float64), False
+        return empty_res
 
     converted.sort(key=lambda item: item[0], reverse=True)
     largest_area = converted[0][0]
     area_threshold = max(_COMPONENT_MIN_AREA_MM2, _COMPONENT_AREA_FRACTION * largest_area)
-    major = [pts for area, pts in converted if area >= area_threshold]
-    multi_component = len(major) > 1
+    # The largest component is always retained as the primary contour even on tiny tips;
+    # secondary islands below area_threshold are excluded from convex-hull merging and
+    # counted explicitly as dropped_minor_component_count.
+    major = [converted[0][1]] + [
+        pts for area, pts in converted[1:] if area >= area_threshold
+    ]
+    component_count = len(converted)
+    major_component_count = len(major)
+    dropped_minor_component_count = component_count - major_component_count
+    multi_component = major_component_count > 1
     if multi_component:
         hull_input = np.vstack(major).astype(np.float32)
         hull = cv2.convexHull(hull_input).reshape(-1, 2).astype(np.float64)
         outer = hull
+        merge_strategy = "convex_hull"
     else:
         outer = converted[0][1]
+        merge_strategy = "none"
     outer = _ensure_ccw(_dedupe_closed_points(outer, eps=1e-6))
-    return outer, multi_component
+    return {
+        "outer": outer,
+        "is_multi_component": multi_component,
+        "component_count": component_count,
+        "major_component_count": major_component_count,
+        "dropped_minor_component_count": dropped_minor_component_count,
+        "merge_strategy": merge_strategy,
+    }
 
 
 def _layer_sample_levels(
@@ -300,15 +529,24 @@ def generate_scan_model_layer_plan(
     face_z_min = np.min(face_z, axis=1)
     face_z_max = np.max(face_z, axis=1)
 
+    # Keep policy_notes separate from warnings so plan["warnings"] strictly reflects
+    # genuine slicing anomalies (empty-layer fallback / multi-component convex-hull merge)
+    # and remains [] for normal single-component models with no empty layers.
     warnings: list[str] = []
+    policy_notes: list[str] = [CAVITY_POLICY_NOTE]
+    diagnostic_notes: list[str] = []
     pose_applied = any(abs(float(v)) > 1e-9 for v in pose_rotation_deg)
     if not pose_applied:
-        warnings.append("模型尚未保存摆正姿态，已按当前导入方向沿 Z 轴切片；建议先完成摆正。")
-    warnings.append("轮廓仅取各层截面外包轮廓，未挖内孔/内腔；多连通域截面已合并为并集外轮廓。")
+        policy_notes.append(UNPOSED_POLICY_NOTE)
 
     layers_out: list[dict[str, Any]] = []
+    empty_fallback_layers: list[int] = []
     multi_component_layers: list[int] = []
+    minor_component_layers: list[int] = []
+    dropped_minor_component_total = 0
     fallback_section: np.ndarray | None = None
+    fallback_layer_index: int | None = None
+    fallback_layer_code: str | None = None
 
     for idx in range(1, layer_count + 1):
         z_start = round((idx - 1) * thickness, 4)
@@ -332,12 +570,35 @@ def generate_scan_model_layer_plan(
             if loops:
                 loops_by_sample.append(loops)
 
-        outer, is_multi = _raster_union_outer_contour(loops_by_sample)
+        contour_res = _raster_union_outer_contour(loops_by_sample)
+        outer: np.ndarray = contour_res["outer"]
+        is_multi = bool(contour_res["is_multi_component"])
+        component_count = int(contour_res["component_count"])
+        major_component_count = int(contour_res["major_component_count"])
+        dropped_minor = int(contour_res["dropped_minor_component_count"])
+        merge_strategy = str(contour_res["merge_strategy"])
+
+        is_empty_fallback = False
+        fallback_from_idx: int | None = None
+        fallback_from_code: str | None = None
         layer_warning: str | None = None
+
         if outer.shape[0] < 3:
-            if fallback_section is not None:
+            if fallback_section is not None and fallback_layer_index is not None and fallback_layer_code is not None:
                 outer = fallback_section.copy()
-                layer_warning = f"{layer_code} 在 Z {z_lo:.1f}–{z_hi:.1f} mm 区间内无有效截面，已沿用相邻层外轮廓。"
+                is_empty_fallback = True
+                fallback_from_idx = fallback_layer_index
+                fallback_from_code = fallback_layer_code
+                is_multi = False
+                component_count = 0
+                major_component_count = 0
+                dropped_minor = 0
+                merge_strategy = "none"
+                empty_fallback_layers.append(idx)
+                layer_warning = (
+                    f"{layer_code} 在 Z {z_lo:.1f}–{z_hi:.1f} mm 区间内无有效截面，"
+                    f"已沿用相邻层 {fallback_from_code} 外轮廓，请复核贴合度。"
+                )
                 warnings.append(layer_warning)
             else:
                 raise ValueError(
@@ -345,13 +606,24 @@ def generate_scan_model_layer_plan(
                 )
         else:
             fallback_section = outer.copy()
+            fallback_layer_index = idx
+            fallback_layer_code = layer_code
 
         if is_multi:
             multi_component_layers.append(idx)
             layer_warning = (
-                f"{layer_code} 截面存在多个不连通区域，已取并集外包轮廓（凸包外包）并保留整体外形。"
+                f"{layer_code} 截面存在 {major_component_count} 个不连通主区域，"
+                "已采用二维凸包外包合并，可能放大凹陷处空隙，建议核对贴合度。"
             )
             warnings.append(layer_warning)
+
+        if dropped_minor > 0:
+            minor_component_layers.append(idx)
+            dropped_minor_component_total += dropped_minor
+            diagnostic_notes.append(
+                f"{layer_code} 检测到 {dropped_minor} 处微小分离岛"
+                "（面积低于 max(1.0 mm², 主截面 1%)），已排除且未并入凸包轮廓。"
+            )
 
         section_fit = simplify_and_fit_spline(outer, tolerance_mm=tol)
         section_pts = np.asarray(section_fit["polyline_mm"], dtype=np.float64)
@@ -389,7 +661,14 @@ def generate_scan_model_layer_plan(
             "section_bbox_mm": dict(section_fit["bbox_mm"]),
             "section_bezier_segments_mm": section_fit["bezier_segments_mm"],
             "slice_sample_count": len(levels),
+            "is_empty_fallback": bool(is_empty_fallback),
+            "fallback_from_layer_index": fallback_from_idx,
+            "fallback_from_layer_code": fallback_from_code,
             "is_multi_component": bool(is_multi),
+            "component_count": component_count,
+            "major_component_count": major_component_count,
+            "dropped_minor_component_count": dropped_minor,
+            "merge_strategy": merge_strategy,
             "warning": layer_warning,
         }
         layers_out.append(layer_obj)
@@ -414,8 +693,14 @@ def generate_scan_model_layer_plan(
         "pose_rotation_deg": [round(float(v), 4) for v in pose_rotation_deg],
         "pose_applied": bool(pose_applied),
         "cavity_policy": "outer_envelope_only",
+        "empty_fallback_layers": empty_fallback_layers,
+        "empty_fallback_warning": bool(empty_fallback_layers),
         "multi_component_layers": multi_component_layers,
         "multi_component_warning": bool(multi_component_layers),
+        "minor_component_layers": minor_component_layers,
+        "dropped_minor_component_total": dropped_minor_component_total,
+        "policy_notes": policy_notes,
+        "diagnostic_notes": diagnostic_notes,
         "warnings": warnings,
         "layers": layers_out,
     }

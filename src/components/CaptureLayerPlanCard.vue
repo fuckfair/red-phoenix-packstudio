@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import ActionButton from "./ActionButton.vue";
+import { isLegacySlicePolicyNote } from "../lib/slicingWarnings";
 import type {
   CaptureViewTab,
   HeightProfileResult,
@@ -125,6 +127,10 @@ const emit = defineEmits<{
   (e: "add-polygon-vertex", supportId: string): void;
 }>();
 
+const filteredScanPlanWarnings = computed<string[]>(() =>
+  (props.layerPlan?.warnings ?? []).filter((w) => !isLegacySlicePolicyNote(w))
+);
+
 function onNumInput(
   layerIndex: number,
   field: "scaleXPct" | "scaleYPct" | "offsetMm",
@@ -173,11 +179,11 @@ function onNumInput(
     </div>
 
     <div
-      v-if="isScanSlicePlan && layerPlan?.warnings && layerPlan.warnings.length > 0"
+      v-if="isScanSlicePlan && filteredScanPlanWarnings.length > 0"
       class="profile-warn-list"
       data-testid="scan-layer-plan-warnings"
     >
-      <div v-for="(w, wi) in layerPlan.warnings" :key="`scan-w-${wi}`">⚠ {{ w }}</div>
+      <div v-for="(w, wi) in filteredScanPlanWarnings" :key="`scan-w-${wi}`">⚠ {{ w }}</div>
     </div>
 
     <div class="layer-form-field">

@@ -48,6 +48,7 @@ import {
 } from "../lib/scannerEquipment";
 import { listMaterials } from "../lib/tauri";
 import type { EquipmentProfile, LayerPlanResult, MaterialProfile, TaskStatus } from "../lib/tauri";
+import { summarizePlanSlicingWarnings } from "../lib/slicingWarnings";
 
 type ScanNavSubTab = "info" | "box" | "trials" | "audit";
 
@@ -97,6 +98,13 @@ const deletingId = ref<number | null>(null);
 
 const errorMessage = ref<string | null>(null);
 const noticeMessage = ref<string | null>(null);
+const noticeTone = ref<"ok" | "warn">("ok");
+
+watch(noticeMessage, (val) => {
+  if (!val || !val.includes("⚠")) {
+    noticeTone.value = "ok";
+  }
+});
 
 // Pending file inspection & explicit unit confirmation state (NEVER silent)
 const pendingInspect = ref<ScanModelInspectResponse | null>(null);
@@ -237,7 +245,17 @@ async function handleGenerateScanLayerPlan(): Promise<void> {
     const maxText = maxLayer
       ? `，最大层轮廓 ${maxLayer.bbox_mm.width_mm.toFixed(1)} × ${maxLayer.bbox_mm.height_mm.toFixed(1)} mm（${maxLayer.layer_code}）`
       : "";
-    noticeMessage.value = `已生成扫描切片分层设计：共 ${plan.layer_count} 层，层高总和 ${plan.total_liner_height_mm.toFixed(0)} mm${maxText}。`;
+    const slicingSummary = summarizePlanSlicingWarnings(plan);
+    if (slicingSummary.hasWarnings) {
+      noticeTone.value = "warn";
+      noticeMessage.value = `已生成扫描切片分层设计：共 ${plan.layer_count} 层，层高总和 ${plan.total_liner_height_mm.toFixed(0)} mm${maxText}。⚠ ${slicingSummary.headline}`;
+    } else if (slicingSummary.droppedMinorTotal > 0) {
+      noticeTone.value = "ok";
+      noticeMessage.value = `已生成扫描切片分层设计：共 ${plan.layer_count} 层，层高总和 ${plan.total_liner_height_mm.toFixed(0)} mm${maxText}。（检测到 ${slicingSummary.droppedMinorTotal} 处微小分离岛已按噪声排除）`;
+    } else {
+      noticeTone.value = "ok";
+      noticeMessage.value = `已生成扫描切片分层设计：共 ${plan.layer_count} 层，层高总和 ${plan.total_liner_height_mm.toFixed(0)} mm${maxText}。`;
+    }
     emit("db-updated");
     emit("layer-plan-generated", { response: res, model: modelSnapshot });
   } catch (err) {
@@ -1619,7 +1637,12 @@ onMounted(() => {
         <span>{{ errorMessage }}</span>
         <button type="button" class="banner-close" aria-label="关闭提示" @click="errorMessage = null">×</button>
       </div>
-      <div v-if="noticeMessage" class="banner banner-ok" data-testid="scan-notice-banner">
+      <div
+        v-if="noticeMessage"
+        :class="['banner', noticeTone === 'warn' ? 'banner-warn' : 'banner-ok']"
+        :data-tone="noticeTone"
+        data-testid="scan-notice-banner"
+      >
         <span>{{ noticeMessage }}</span>
         <button type="button" class="banner-close" aria-label="关闭提示" @click="noticeMessage = null">×</button>
       </div>
@@ -3736,6 +3759,12 @@ onMounted(() => {
   background: var(--ok-soft);
   color: var(--ok);
   border: 1px solid var(--ok-border);
+}
+
+.banner-warn {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border: 1px solid var(--warn-border);
 }
 
 .pending-card-warn {
