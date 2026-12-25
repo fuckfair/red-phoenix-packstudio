@@ -419,6 +419,63 @@ def _collect_bundled_packages(site_packages_dir: Path) -> list[dict[str, str]]:
     return packages
 
 
+REQUIRED_LICENSE_FILES: tuple[str, ...] = (
+    "Apache-2.0.txt",
+    "BSD-2-Clause.txt",
+    "BSD-3-Clause.txt",
+    "GPL-3.0-or-later-WITH-GCC-exception-3.1.txt",
+    "ISC.txt",
+    "Intel-Simplified-Software-License.txt",
+    "LGPL-2.1-or-later.txt",
+    "MIT.txt",
+    "MPL-2.0.txt",
+    "PSF-2.0.txt",
+    "Unicode-3.0.txt",
+    "Zlib.txt",
+)
+
+
+def _copy_license_notices(repo_root: Path, output_dir: Path) -> dict[str, object]:
+    """Copy PackStudio LICENSE, THIRD_PARTY_LICENSES.md, and full LICENSES/ texts."""
+    project_license = repo_root / "LICENSE"
+    if not project_license.is_file():
+        raise RuntimeError(f"Project LICENSE file missing: {project_license}")
+
+    notices_doc = repo_root / "THIRD_PARTY_LICENSES.md"
+    if not notices_doc.is_file():
+        raise RuntimeError(f"Third-party notice file missing: {notices_doc}")
+
+    licenses_dir = repo_root / "LICENSES"
+    if not licenses_dir.is_dir():
+        raise RuntimeError(f"LICENSES directory missing: {licenses_dir}")
+
+    missing_texts = [
+        name for name in REQUIRED_LICENSE_FILES if not (licenses_dir / name).is_file()
+    ]
+    if missing_texts:
+        raise RuntimeError(
+            f"Required third-party license text file(s) missing under {licenses_dir}: {missing_texts}"
+        )
+
+    shutil.copy2(project_license, output_dir / "LICENSE")
+    shutil.copy2(notices_doc, output_dir / "THIRD_PARTY_LICENSES.md")
+
+    dst_licenses_dir = output_dir / "LICENSES"
+    if dst_licenses_dir.exists():
+        shutil.rmtree(dst_licenses_dir, onerror=_on_rm_error)
+    shutil.copytree(licenses_dir, dst_licenses_dir, symlinks=False)
+
+    copied_files = sorted(
+        p.name for p in dst_licenses_dir.iterdir() if p.is_file()
+    )
+    return {
+        "license_file": "LICENSE",
+        "license_notice_file": "THIRD_PARTY_LICENSES.md",
+        "license_texts_dir": "LICENSES",
+        "license_text_files": copied_files,
+    }
+
+
 def _verify_pure_python_packages(site_packages_dir: Path, package_dirs: tuple[str, ...]) -> None:
     """Assert that newly added pure-Python mesh repair packages ship zero native shared libraries."""
     native_exts = (".so", ".dylib", ".dll", ".pyd")
@@ -469,11 +526,12 @@ def main(argv: list[str] | None = None) -> int:
     py_bin = _copy_python_runtime(base_prefix, output_dir / "python")
     _copy_site_packages(site_packages, output_dir / "site-packages")
     _verify_pure_python_packages(output_dir / "site-packages", ("trimesh", "networkx"))
+    cv2_third_party = output_dir / "site-packages" / "cv2" / "LICENSE-3RD-PARTY.txt"
+    if not cv2_third_party.is_file():
+        raise RuntimeError(f"Expected bundled OpenCV third-party notice missing: {cv2_third_party}")
     _copy_sidecar_app(sidecar_dir, output_dir / "app")
 
-    licenses_doc = repo_root / "THIRD_PARTY_LICENSES.md"
-    if licenses_doc.is_file():
-        shutil.copy2(licenses_doc, output_dir / "THIRD_PARTY_LICENSES.md")
+    license_manifest = _copy_license_notices(repo_root, output_dir)
 
     launcher = output_dir / "run_sidecar.py"
     launcher.write_text(RUN_SIDECAR_TEMPLATE, encoding="utf-8")
@@ -494,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         "python_relpath": str(py_bin.relative_to(output_dir)).replace("\\", "/"),
         "entrypoint": "run_sidecar.py",
         "bundled_packages": bundled_packages,
-        "license_notice_file": "THIRD_PARTY_LICENSES.md" if licenses_doc.is_file() else "",
+        **license_manifest,
     }
     (output_dir / "bundle_manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
