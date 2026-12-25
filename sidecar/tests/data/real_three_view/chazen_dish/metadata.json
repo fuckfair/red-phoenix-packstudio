@@ -1,0 +1,11 @@
+{
+  "artifact_name": "Large decorated dish, China, Ming Dynasty",
+  "museum": "Chazen Museum of Art",
+  "accession": null,
+  "dimensions_mm": null,
+  "dimensions_source": null,
+  "views": [{"file":"photo.jpg","view":"single oblique view from above showing interior; no profile/underside view","source_page":"https://commons.wikimedia.org/wiki/File:Large_decorated_dish,_China,_Ming_Dynasty,_porcelain_-_Chazen_Museum_of_Art_-_DSC01647.JPG","direct_image":"https://upload.wikimedia.org/wikipedia/commons/9/9c/Large_decorated_dish%2C_China%2C_Ming_Dynasty%2C_porcelain_-_Chazen_Museum_of_Art_-_DSC01647.JPG","license":"CC0 1.0","license_url":"https://creativecommons.org/publicdomain/zero/1.0/","sha256":"935e74c1e87b1bfc058d28ccac2126bf9da9239fffd25f273a89bba9993ee965","image_size_px":[3337,3658]}],
+  "calibration_reference": null,
+  "real_deviation_test_ready": false,
+  "missing": ["physical dimensions", "front/profile view", "independent calibration reference"]
+}
