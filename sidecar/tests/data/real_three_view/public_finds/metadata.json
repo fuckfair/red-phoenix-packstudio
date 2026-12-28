@@ -1,0 +1,68 @@
+{
+  "case": "pack-37-public-finds-temporary-acceptance",
+  "method": {
+    "source_images": "Unmodified Commons original JPEGs; crops are generated in memory at original pixel scale and are not saved.",
+    "pipeline": "sidecar packstudio_sidecar.contour.inspect_image then process_photo_contour with the inspected threshold, foreground_mode=auto, px_per_mm calibrated from ruler pixels.",
+    "tolerance": "max(5% of the independent reference dimension, 2 mm)",
+    "limitations": "In-memory view crops exercise inspect_image and the sidecar pipeline, not the complete desktop UI workflow. No dimension was inferred from the calibration scale."
+  },
+  "cases": [
+    {
+      "find_id": 594432,
+      "title": "Figurine (FindID 594432), incomplete Roman copper-alloy Mercury figurine",
+      "author_attribution": "Suffolk County Council, Gemma Stewart; credit: The Portable Antiquities Scheme / Trustees of the British Museum",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Figurine_(FindID_594432).jpg",
+      "pas_record": "https://finds.org.uk/database/artefacts/record/id/594432",
+      "license": "CC BY-SA 2.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/2.0/",
+      "modification": "The distributed JPEG is unchanged. View crops are made in memory for measurement; if a crop is redistributed, mark it as cropped and keep CC BY-SA 2.0.",
+      "image_file": "594432.jpg",
+      "image_sha256": "d71433f4291bccc658f63d13b4481d3ab90f1dfc4a7938724b747de168cda18c",
+      "image_size_px": [3888, 3688],
+      "independent_dimensions_mm": {"overall_height": 63.29, "wide_view_width": 28.49, "profile_thickness": 11.87},
+      "calibration": {"ruler_interval_mm": 10, "endpoint1_px": [352, 3290], "endpoint2_px": [705, 3290], "pixel_distance_px": 353, "px_per_mm": 35.3},
+      "views": [
+        {"role": "wide face, apparent front/three-quarter view", "crop_xyxy_px": [2700, 500, 3888, 3300], "crop_size_px": [1188, 2800], "inspect_threshold": 168, "inspect_polarity": "dark", "candidate_count": 2, "selected_bbox_xyxy_crop_px": [26.5, 241.5, 1034.6, 2534.5], "measured_bbox_mm": {"width": 28.5576, "height": 64.9575}, "reference_bbox_mm": {"width": 28.49, "height": 63.29}},
+        {"role": "profile view", "crop_xyxy_px": [0, 500, 650, 3300], "crop_size_px": [650, 2800], "inspect_threshold": 176, "inspect_polarity": "dark", "candidate_count": 2, "selected_bbox_xyxy_crop_px": [71.1, 275.4, 519.6, 2546.2], "measured_bbox_mm": {"width": 12.704, "height": 64.3292}, "reference_bbox_mm": {"width": 11.87, "height": 63.29}}
+      ],
+      "protrusion_evidence": "The selected fitted contour has 187 boundary points in the upper cap/head band y=200..650 crop px and spans x=198.6..843.9 px (645.4 px, about 18.3 mm). The visible winged-cap/head silhouette is therefore represented in the fitted outer contour; this is evidence for that visible region only, not for missing arms or other absent material.",
+      "unmeasured_source_panels": "The original collage also contains a partial cap/top angle and at least two other oblique/front/rear presentations. They are not assigned dimension axes in the public reference dimensions, so no acceptance deviation is reported for them."
+    },
+    {
+      "find_id": 796466,
+      "title": "A complete cast, Post Medieval lead-alloy weight, AD 1600-1800",
+      "author_attribution": "The Portable Antiquities Scheme; photographer Edwin Wood",
+      "source_page": "https://commons.wikimedia.org/wiki/File:A_complete_cast,_Post_Medieval_lead-alloy_weight._AD_1600-1800._(FindID_796466).jpg",
+      "pas_record": "https://finds.org.uk/database/artefacts/record/id/796466",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0/",
+      "modification": "The distributed JPEG is unchanged. View crops are made in memory for measurement; any redistributed crop must be marked as cropped and retain attribution.",
+      "image_file": "796466.jpg",
+      "image_sha256": "4135d5faadf67c278d8868be6c7c8fd2d648dd5aa189bb181a66e5c4220599e0",
+      "image_size_px": [1467, 2450],
+      "independent_dimensions_mm": {"height": 18.9, "base_diameter": 15.7, "top_diameter": 14.0},
+      "calibration": {"ruler_interval_mm": 10, "endpoint1_px": [267, 2390], "endpoint2_px": [793, 2390], "pixel_distance_px": 526, "px_per_mm": 52.6},
+      "views": [
+        {"role": "top", "crop_xyxy_px": [300, 100, 1300, 1050], "crop_size_px": [1000, 950], "inspect_threshold": 207, "inspect_polarity": "dark", "candidate_count": 1, "selected_bbox_xyxy_crop_px": [157.9, 91.1, 816.7, 859.2], "measured_bbox_mm": {"width": 12.5243, "height": 14.6032}, "reference_bbox_mm": {"width": 14.0, "height": 14.0}},
+        {"role": "side", "crop_xyxy_px": [300, 1050, 1300, 2110], "crop_size_px": [1000, 1060], "inspect_threshold": 208, "inspect_polarity": "dark", "candidate_count": 1, "selected_bbox_xyxy_crop_px": [93.7, 45.5, 899.5, 1011.5], "measured_bbox_mm": {"width": 15.3194, "height": 18.365}, "reference_bbox_mm": {"width": 15.7, "height": 18.9}}
+      ]
+    },
+    {
+      "find_id": 116195,
+      "title": "Spindle whorl",
+      "image_file": null,
+      "source_page": null,
+      "license_status": "Not included: Commons file-page licensing and structured license statements conflict (CC BY-SA 2.0 and 4.0 were both present in structured metadata; the current file page did not settle the discrepancy for redistribution).",
+      "acceptance_status": "known extraction failure; recorded only, not rerun in this slice",
+      "prior_evidence": "With ruler included, auto selection chose the ruler; after runtime ruler exclusion the retained contour was partial or the crop-specific Otsu run selected the crop frame. No measured dimensions are accepted."
+    },
+    {
+      "find_id": 957429,
+      "title": "Flat circular disk brooch",
+      "image_file": null,
+      "source_page": null,
+      "acceptance_status": "unmeasurable",
+      "missing_evidence": ["Reliable original collage URL and original file not identified", "No verified view orientation or scale endpoints", "No independent dimensions / PAS record attribution and license version verified"]
+    }
+  ]
+}
