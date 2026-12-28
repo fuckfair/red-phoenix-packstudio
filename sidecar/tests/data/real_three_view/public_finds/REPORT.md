@@ -8,7 +8,7 @@ The two licensed source images tested here pass the specified numeric tolerance 
 
 ## 594432 Mercury figurine
 
-Source: [Commons file](https://commons.wikimedia.org/wiki/File:Figurine_(FindID_594432).jpg), [PAS FindID 594432](https://finds.org.uk/database/artefacts/record/id/594432). Attribution: Suffolk County Council, Gemma Stewart; credit line The Portable Antiquities Scheme / Trustees of the British Museum. License: [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/). The source JPEG in this directory is unchanged. Runtime crops are modified analytical views; any redistributed crop must identify the crop and use the same CC BY-SA 2.0 license.
+Source: [Commons file](https://commons.wikimedia.org/wiki/File:Figurine_(FindID_594432).jpg), [PAS FindID 594432](https://finds.org.uk/database/artefacts/record/id/594432). Attribution: Suffolk County Council, Gemma Stewart; credit line The Portable Antiquities Scheme / Trustees of the British Museum. License: [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/). The source JPEG in this directory is unchanged. Tests write temporary lossless PNG crops without resizing or truncating the object. Each crop adapts the CC BY-SA 2.0 source; a distributed crop must say it was cropped and retain the same attribution and CC BY-SA 2.0 license.
 
 The independently published dimensions used here are 63.29 mm overall height, 28.49 mm maximum width, and 11.87 mm profile thickness. The ruler interval was read from the source ruler at endpoints (352, 3290) and (705, 3290): 353 px / 10 mm = **35.3 px/mm**. This calibration comes only from the ruler, not from object dimensions.
 
@@ -19,13 +19,13 @@ The independently published dimensions used here are 63.29 mm overall height, 28
 | Profile | (0,500)-(650,3300) | 176 / dark | 2 | (71.1,275.4)-(519.6,2546.2) | thickness 12.7040 vs 11.87 mm | +0.8340 mm, +7.03% | 2.0000 mm | pass |
 | same | | | | | height 64.3292 vs 63.29 mm | +1.0392 mm, +1.64% | 3.1645 mm | pass |
 
-Both selected bounds stay inside their crop boundaries. For the selected wide-face contour, 187 fitted boundary points lie in the upper head/cap band y=200..650 crop px; their x span is 198.6..843.9 px (645.4 px, about 18.3 mm). This shows the visible winged cap/head envelope is represented by the fitted contour. It does not establish recovery of missing arms or other absent material. The collage also has a partial cap/top presentation and at least two other oblique/front/rear panels; those have no confirmed orthographic axis-to-dimension mapping here and are left unmeasured.
+The profile thickness error is +7.03%, but it passes only because the configured tolerance floor is 2 mm (the measured error is +0.8340 mm). Both selected bounds stay inside their crop boundaries. For the selected wide-face contour, 187 fitted boundary points lie in the upper head/cap band y=200..650 crop px; their x span is 198.6..843.9 px (645.4 px, about 18.3 mm). This shows the visible winged cap/head envelope is represented by the fitted contour. It does not establish recovery of missing arms or other absent material. The collage also has a partial cap/top presentation and at least two other oblique/front/rear panels; those have no confirmed orthographic axis-to-dimension mapping here and are left unmeasured.
 
 ## 796466 cast lead-alloy weight
 
-Source: [Commons file and metadata](https://commons.wikimedia.org/wiki/File:A_complete_cast,_Post_Medieval_lead-alloy_weight._AD_1600-1800._(FindID_796466).jpg), [PAS FindID 796466](https://finds.org.uk/database/artefacts/record/id/796466). Attribution: The Portable Antiquities Scheme, photographer Edwin Wood. License: [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/). The source JPEG in this directory is unchanged. Runtime crops are analytical; any redistributed crop must be marked as cropped and retain attribution and the source license.
+Source: [Commons file and metadata](https://commons.wikimedia.org/wiki/File:A_complete_cast,_Post_Medieval_lead-alloy_weight._AD_1600-1800._(FindID_796466).jpg), [PAS FindID 796466](https://finds.org.uk/database/artefacts/record/id/796466). Attribution: The Portable Antiquities Scheme, photographer Edwin Wood. License: [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/). The source JPEG in this directory is unchanged. Tests write temporary lossless PNG crops without resizing or truncating the object. This source does not carry ShareAlike; any redistributed crop must identify the crop and retain attribution and CC BY 2.0.
 
-The source record states 18.9 mm height, 15.7 mm base diameter, and 14 mm top diameter. On the horizontal centimetre ruler, the measured 10 mm interval is between x=267 and x=793 on the same horizontal line (526 px / 10 mm = **52.6 px/mm**). The test checks the top view against the published 14 mm top diameter on both axes, and the side view against the base diameter and height.
+The source record states 18.9 mm height, 15.7 mm base diameter, and 14 mm top diameter. On the horizontal centimetre ruler, the measured 10 mm interval is between (267,2390) and (793,2390) (526 px / 10 mm = **52.6 px/mm**). The test checks the top view against the published 14 mm top diameter on both axes, and the side view against the base diameter and height.
 
 | View | Crop xyxy (source px) | Otsu / auto | Candidates | Selected bbox (crop px) | Measured vs reference | Signed error | Tolerance | Result |
 | --- | ---: | --- | ---: | ---: | --- | --- | ---: | --- |
@@ -34,7 +34,7 @@ The source record states 18.9 mm height, 15.7 mm base diameter, and 14 mm top di
 | Side | (300,1050)-(1300,2110) | 208 / dark | 1 | (93.7,45.5)-(899.5,1011.5) | base diameter 15.3194 vs 15.70 mm | -0.3806 mm, -2.42% | 2.0000 mm | pass |
 | same | | | | | height 18.3650 vs 18.90 mm | -0.5350 mm, -2.83% | 2.0000 mm | pass |
 
-Both selected bounds are inside their respective crops. The source collage has only one top and one side view; no third orthographic view is claimed or fabricated.
+The top-view x error is -10.54% and passes only because the tolerance floor is 2 mm; the measured top-view axes differ by 2.0789 mm (14.6032 - 12.5243). The source confirms both axes correspond to the top diameter, but the cause of their disagreement is not established by this evidence. No explanation is inferred. Both selected bounds are inside their respective crops. The source collage has only one top and one side view; no third orthographic view is claimed or fabricated.
 
 ## Other requested IDs
 

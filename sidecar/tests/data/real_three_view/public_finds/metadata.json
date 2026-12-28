@@ -15,7 +15,7 @@
       "pas_record": "https://finds.org.uk/database/artefacts/record/id/594432",
       "license": "CC BY-SA 2.0",
       "license_url": "https://creativecommons.org/licenses/by-sa/2.0/",
-      "modification": "The distributed JPEG is unchanged. View crops are made in memory for measurement; if a crop is redistributed, mark it as cropped and keep CC BY-SA 2.0.",
+      "modification": "The distributed JPEG is unchanged. Tests create temporary lossless PNG view crops without resizing or truncating the object. Each crop is an adaptation of this CC BY-SA 2.0 image; if redistributed, identify the crop and license the crop under CC BY-SA 2.0 with the same attribution.",
       "image_file": "594432.jpg",
       "image_sha256": "d71433f4291bccc658f63d13b4481d3ab90f1dfc4a7938724b747de168cda18c",
       "image_size_px": [3888, 3688],
@@ -25,7 +25,7 @@
         {"role": "wide face, apparent front/three-quarter view", "crop_xyxy_px": [2700, 500, 3888, 3300], "crop_size_px": [1188, 2800], "inspect_threshold": 168, "inspect_polarity": "dark", "candidate_count": 2, "selected_bbox_xyxy_crop_px": [26.5, 241.5, 1034.6, 2534.5], "measured_bbox_mm": {"width": 28.5576, "height": 64.9575}, "reference_bbox_mm": {"width": 28.49, "height": 63.29}},
         {"role": "profile view", "crop_xyxy_px": [0, 500, 650, 3300], "crop_size_px": [650, 2800], "inspect_threshold": 176, "inspect_polarity": "dark", "candidate_count": 2, "selected_bbox_xyxy_crop_px": [71.1, 275.4, 519.6, 2546.2], "measured_bbox_mm": {"width": 12.704, "height": 64.3292}, "reference_bbox_mm": {"width": 11.87, "height": 63.29}}
       ],
-      "protrusion_evidence": "The selected fitted contour has 187 boundary points in the upper cap/head band y=200..650 crop px and spans x=198.6..843.9 px (645.4 px, about 18.3 mm). The visible winged-cap/head silhouette is therefore represented in the fitted outer contour; this is evidence for that visible region only, not for missing arms or other absent material.",
+      "protrusion_evidence": {"band_y_px": [200, 650], "fitted_boundary_point_count": 187, "x_span_px": [198.6, 843.9], "span_px": 645.4, "interpretation": "Visible winged-cap/head silhouette is represented in this fitted outer contour; this does not establish recovery of missing arms or other absent material."},
       "unmeasured_source_panels": "The original collage also contains a partial cap/top angle and at least two other oblique/front/rear presentations. They are not assigned dimension axes in the public reference dimensions, so no acceptance deviation is reported for them."
     },
     {
@@ -36,7 +36,7 @@
       "pas_record": "https://finds.org.uk/database/artefacts/record/id/796466",
       "license": "CC BY 2.0",
       "license_url": "https://creativecommons.org/licenses/by/2.0/",
-      "modification": "The distributed JPEG is unchanged. View crops are made in memory for measurement; any redistributed crop must be marked as cropped and retain attribution.",
+      "modification": "The distributed JPEG is unchanged. Tests create temporary lossless PNG view crops without resizing or truncating the object. This image is CC BY 2.0, not ShareAlike; any redistributed crop must identify the crop and retain the same attribution and CC BY 2.0 license.",
       "image_file": "796466.jpg",
       "image_sha256": "4135d5faadf67c278d8868be6c7c8fd2d648dd5aa189bb181a66e5c4220599e0",
       "image_size_px": [1467, 2450],
