@@ -1,10 +1,10 @@
 {
   "case": "pack-37-public-finds-temporary-acceptance",
   "method": {
-    "source_images": "Unmodified Commons original JPEGs; crops are generated in memory at original pixel scale and are not saved.",
+    "source_images": "Unmodified Commons original JPEGs; original-scale view crops are encoded as temporary lossless PNG files for public-path reads, then automatically removed with the temporary directory. Crop files are not checked in.",
     "pipeline": "sidecar packstudio_sidecar.contour.inspect_image then process_photo_contour with the inspected threshold, foreground_mode=auto, px_per_mm calibrated from ruler pixels.",
     "tolerance": "max(5% of the independent reference dimension, 2 mm)",
-    "limitations": "In-memory view crops exercise inspect_image and the sidecar pipeline, not the complete desktop UI workflow. No dimension was inferred from the calibration scale."
+    "limitations": "Temporary original-scale PNG crops exercise inspect_image and the sidecar pipeline, then are automatically cleaned up; they are not committed. This does not exercise the complete desktop UI workflow. No dimension was inferred from the calibration scale."
   },
   "cases": [
     {
