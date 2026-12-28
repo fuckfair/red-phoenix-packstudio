@@ -46,7 +46,7 @@ Both selected bounds are inside their respective crops. The source collage has o
 From `sidecar/`, with the project Python dependencies installed:
 
 ```sh
-pytest -q tests/test_pack37_public_find_calibration.py
+python -m unittest tests/test_pack37_public_find_calibration.py -v
 ```
 
 The test hashes and decodes each unchanged JPEG, recomputes ruler scale from recorded pixel endpoints, calls the regular `inspect_image` and `process_photo_contour` implementations against in-memory full-resolution crops, and checks candidate counts, bounds, and the stated tolerances. It also checks that 116195 has no bundled image and 957429 remains blocked on source evidence.
