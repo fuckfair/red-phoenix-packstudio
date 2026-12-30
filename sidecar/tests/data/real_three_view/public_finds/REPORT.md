@@ -36,9 +36,25 @@ The source record states 18.9 mm height, 15.7 mm base diameter, and 14 mm top di
 
 The top-view x error is -10.54% and passes only because the tolerance floor is 2 mm; the measured top-view axes differ by 2.0789 mm (14.6032 - 12.5243). The source confirms both axes correspond to the top diameter, but the cause of their disagreement is not established by this evidence. No explanation is inferred. Both selected bounds are inside their respective crops. The source collage has only one top and one side view; no third orthographic view is claimed or fabricated.
 
+## 116195 limestone spindle whorl (pack-40)
+
+Sources: [Commons top view](https://commons.wikimedia.org/wiki/File:Early_medieval_limestone_spindle_whorl,_top_view_(FindID_116195).jpg) (PAS image 85788), [Commons profile view](https://commons.wikimedia.org/wiki/File:Early_medieval_limestone_spindle_whorl,_profile_view_(FindID_116195).jpg) (PAS image 85789), [PAS FindID 116195](https://finds.org.uk/database/artefacts/record/id/116195). Attribution: Colchester Museums, Caroline McDonald (2005-12-05); credit line The Portable Antiquities Scheme / The Trustees of the British Museum. License: [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Both Wikimedia Commons file pages state `{{cc-by-sa-4.0}}` with PAS image-page verification dated 2020-11-18 and 2020-11-25 (independently confirmed against the 2019-01-21 Wayback Machine archives of PAS images 85788 and 85789, which link directly to `creativecommons.org/licenses/by-sa/4.0/`). The discrepancy previously noted in pack-37 came from a stale Commons Structured Data (SDC) `P275 = Q19068220` (`CC BY-SA 2.0`) statement added by `BotMultichillT` in 2020-09 before `Faebot` updated the templates in 2020-11 and `SchlurcherBot` appended `Q18199165` (`CC BY-SA 4.0`) in 2022/2023. The distributed JPEGs (`116195_top.jpg`, `116195_profile.jpg`) are unmodified Commons originals; tests write temporary full-frame lossless PNG copies (no resizing, no cropping, ruler left in frame) and clean them up automatically. Any redistributed adaptation must state changes made, retain attribution, and use CC BY-SA 4.0.
+
+The independently published PAS dimensions are **32.74 mm** diameter and **14.32 mm** thickness. On the horizontal millimetre/centimetre scale bar at the bottom of each original photo, same-polarity edge-to-edge calibration across three full 20 mm black+white cycles (60 mm, cancelling black-ink bleed on single black blocks) yields:
+- Top view: `(219, 1580)` to `(1810, 1580)` = 1591 px / 60 mm = **26.516667 px/mm** (agrees with 1 mm tick spacing 26.1–26.7 px/mm; single first black block gives ~28.0 px/mm due to +5.6% ink bleed).
+- Profile view: `(224, 1600)` to `(1813, 1600)` = 1589 px / 60 mm = **26.483333 px/mm** (agrees with 1 mm tick spacing 26.2–26.9 px/mm; single first black block gives ~27.5 px/mm).
+
+With the pack-40 general fix in `sidecar/packstudio_sidecar/contour.py` (clean-border background estimation, mid-tone polarity detection, smooth CIELAB background-surface distance segmentation in `auto` mode, and border-strip contour rejection), both full-frame photos with the bottom ruler intact extract the spindle whorl cleanly while preserving `cv2.RETR_EXTERNAL` solid hole-filling on the central perforation (top filled area 786.51 mm²) and leaving `594432` and `796466` numerically unchanged (0.0000 mm delta).
+
+| View (full frame, ruler in frame) | Otsu / auto | Candidates | Selected bbox (px) | Measured vs reference (60 mm cal) | Signed error | Tolerance | Result |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- |
+| Top (`116195_top.jpg`) | 168 / light | 2 | (718.9,371.2)-(1540.1,1237.2) | width 30.9669 vs 32.74 mm | -1.7731 mm, -5.42% | 2.0000 mm | pass |
+| same | | | | height 32.6595 vs 32.74 mm | -0.0805 mm, -0.25% | 2.0000 mm | pass |
+| Profile (`116195_profile.jpg`) | 176 / light | 2 | (628.0,712.2)-(1485.7,1120.6) | diameter 32.3872 vs 32.74 mm | -0.3528 mm, -1.08% | 2.0000 mm | pass |
+| same | | | | thickness 15.4183 vs 14.32 mm | +1.0983 mm, +7.67% | 2.0000 mm | pass |
+
 ## Other requested IDs
 
-- **116195 spindle whorl:** recorded as the previously observed extraction failure only. No image is included because Commons licensing information conflicted between structured statements (CC BY-SA 2.0 and 4.0) and was not resolved for redistribution. Prior evidence: with the ruler in frame, auto selected the ruler; ruler-excluded runs yielded a partial selected contour or a crop-frame selection at crop-specific Otsu. No measurement or deviation is accepted and this known failure did not trigger another product change.
 - **957429 flat circular disk brooch:** unmeasurable. No reliable original collage/file URL, view assignment, calibrated ruler endpoints, independent dimensions, author attribution, or license version could be established; no substitute image was used.
 
 ## Reproduction
@@ -49,4 +65,4 @@ From `sidecar/`, with the project Python dependencies installed:
 python -m unittest tests/test_pack37_public_find_calibration.py -v
 ```
 
-The test hashes and decodes each unchanged JPEG, recomputes ruler scale from recorded pixel endpoints, calls the regular `inspect_image` and `process_photo_contour` implementations against temporary lossless full-resolution PNG crops, and checks candidate counts, millimetre bounds, crop-pixel bounds, and the stated tolerances. It also checks that 116195 has no bundled image and 957429 remains blocked on source evidence.
+The test hashes and decodes each unchanged JPEG (`594432.jpg`, `796466.jpg`, `116195_top.jpg`, `116195_profile.jpg`), recomputes ruler scale from recorded pixel endpoints, calls the regular `inspect_image` and `process_photo_contour` implementations against temporary lossless full-resolution PNG files, and checks candidate counts, millimetre bounds, pixel bounds, preview consistency, hole-fill preservation, and the stated tolerances. It also checks that 957429 remains blocked on source evidence.

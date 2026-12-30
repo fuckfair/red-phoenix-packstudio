@@ -322,6 +322,109 @@ class ContourPipelineTest(unittest.TestCase):
         self.assertTrue(rpc_resp["ok"])
         self.assertTrue(rpc_resp["result"]["is_manual_edited"])
 
+    def test_border_spanning_ruler_does_not_hijack_subject(self) -> None:
+        # 1) Dark object on bright background with a larger solid black ruler hugging bottom edge.
+        img_bottom = np.full((1000, 1000, 3), 245, dtype=np.uint8)
+        cv2.rectangle(img_bottom, (400, 300), (599, 499), (40, 40, 40), thickness=-1)
+        cv2.rectangle(img_bottom, (0, 860), (999, 999), (20, 20, 20), thickness=-1)
+        p_bottom = self.tmp_path / "bottom_ruler.png"
+        cv2.imwrite(str(p_bottom), img_bottom)
+        meta_b = inspect_image(str(p_bottom))
+        res_b = process_photo_contour(
+            str(p_bottom),
+            px_per_mm=10.0,
+            threshold=meta_b["suggested_threshold"],
+            foreground_mode="auto",
+        )
+        self.assertEqual(res_b["resolved_foreground_mode"], "dark")
+        self.assertAlmostEqual(res_b["base_contour"]["bbox_mm"]["width_mm"], 20.0, delta=0.5)
+        self.assertAlmostEqual(res_b["base_contour"]["bbox_mm"]["height_mm"], 20.0, delta=0.5)
+
+        # 2) Bright object on dark velvet with a larger white ruler hugging top edge.
+        img_top = np.full((1000, 1000, 3), 18, dtype=np.uint8)
+        cv2.circle(img_top, (500, 600), 120, (220, 220, 220), thickness=-1)
+        cv2.rectangle(img_top, (0, 0), (999, 130), (240, 240, 240), thickness=-1)
+        p_top = self.tmp_path / "top_white_ruler.png"
+        cv2.imwrite(str(p_top), img_top)
+        meta_t = inspect_image(str(p_top))
+        self.assertEqual(meta_t["suggested_foreground_mode"], "light")
+        res_t = process_photo_contour(
+            str(p_top),
+            px_per_mm=10.0,
+            threshold=meta_t["suggested_threshold"],
+            foreground_mode="auto",
+        )
+        self.assertEqual(res_t["resolved_foreground_mode"], "light")
+        self.assertAlmostEqual(res_t["base_contour"]["bbox_mm"]["width_mm"], 24.0, delta=0.6)
+        self.assertAlmostEqual(res_t["base_contour"]["bbox_mm"]["height_mm"], 24.0, delta=0.6)
+
+    def test_midtone_backdrop_bipolar_and_low_contrast_subjects(self) -> None:
+        # 1) Shaded/bipolar object (half darker, half brighter than mid-gray mat) + b&w edge ruler.
+        img_bi = np.full((1000, 1000, 3), 150, dtype=np.uint8)
+        cv2.rectangle(img_bi, (200, 300), (400, 699), (95, 95, 95), thickness=-1)
+        cv2.rectangle(img_bi, (400, 300), (599, 699), (210, 205, 195), thickness=-1)
+        cv2.rectangle(img_bi, (860, 0), (999, 999), (240, 240, 240), thickness=-1)
+        for y in range(0, 1000, 200):
+            cv2.rectangle(img_bi, (880, y), (980, y + 100), (20, 20, 20), thickness=-1)
+        p_bi = self.tmp_path / "midtone_bipolar_ruler.png"
+        cv2.imwrite(str(p_bi), img_bi)
+        meta_bi = inspect_image(str(p_bi))
+        res_bi = process_photo_contour(
+            str(p_bi),
+            px_per_mm=10.0,
+            threshold=meta_bi["suggested_threshold"],
+            foreground_mode="auto",
+        )
+        self.assertAlmostEqual(res_bi["base_contour"]["bbox_mm"]["width_mm"], 40.0, delta=0.6)
+        self.assertAlmostEqual(res_bi["base_contour"]["bbox_mm"]["height_mm"], 40.0, delta=0.6)
+
+        # 2) Low-contrast light workpiece on mid-gray mat (delta = 20 gray levels).
+        img_low = np.full((1000, 1000, 3), 150, dtype=np.uint8)
+        cv2.rectangle(img_low, (300, 300), (699, 599), (170, 170, 170), thickness=-1)
+        p_low = self.tmp_path / "midtone_low_contrast.png"
+        cv2.imwrite(str(p_low), img_low)
+        meta_low = inspect_image(str(p_low))
+        self.assertEqual(meta_low["suggested_foreground_mode"], "light")
+        res_low = process_photo_contour(
+            str(p_low),
+            px_per_mm=10.0,
+            threshold=meta_low["suggested_threshold"],
+            foreground_mode="auto",
+        )
+        self.assertAlmostEqual(res_low["base_contour"]["bbox_mm"]["width_mm"], 40.0, delta=0.6)
+        self.assertAlmostEqual(res_low["base_contour"]["bbox_mm"]["height_mm"], 30.0, delta=0.6)
+
+    def test_border_touching_large_object_and_sole_bar_preserved(self) -> None:
+        # 1) Large subject touching bottom border must NOT be mistaken for a ruler strip.
+        img_large = np.full((1000, 1000, 3), 150, dtype=np.uint8)
+        cv2.rectangle(img_large, (200, 300), (799, 999), (210, 200, 190), thickness=-1)
+        p_large = self.tmp_path / "border_touching_large.png"
+        cv2.imwrite(str(p_large), img_large)
+        meta_l = inspect_image(str(p_large))
+        res_l = process_photo_contour(
+            str(p_large),
+            px_per_mm=10.0,
+            threshold=meta_l["suggested_threshold"],
+            foreground_mode="auto",
+        )
+        self.assertAlmostEqual(res_l["base_contour"]["bbox_mm"]["width_mm"], 60.0, delta=0.6)
+        self.assertAlmostEqual(res_l["base_contour"]["bbox_mm"]["height_mm"], 70.0, delta=0.6)
+
+        # 2) Sole thin border-touching object falls back safely instead of failing.
+        img_sole = np.full((1000, 1000, 3), 245, dtype=np.uint8)
+        cv2.rectangle(img_sole, (0, 880), (999, 999), (40, 40, 40), thickness=-1)
+        p_sole = self.tmp_path / "sole_border_bar.png"
+        cv2.imwrite(str(p_sole), img_sole)
+        meta_s = inspect_image(str(p_sole))
+        res_s = process_photo_contour(
+            str(p_sole),
+            px_per_mm=10.0,
+            threshold=meta_s["suggested_threshold"],
+            foreground_mode="auto",
+        )
+        self.assertAlmostEqual(res_s["base_contour"]["bbox_mm"]["width_mm"], 100.0, delta=0.6)
+        self.assertAlmostEqual(res_s["base_contour"]["bbox_mm"]["height_mm"], 12.0, delta=0.6)
+
 
 if __name__ == "__main__":
     unittest.main()
