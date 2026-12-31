@@ -49,12 +49,70 @@
     },
     {
       "find_id": 116195,
-      "title": "Spindle whorl",
-      "image_file": null,
-      "source_page": null,
-      "license_status": "Not included: Commons file-page licensing and structured license statements conflict (CC BY-SA 2.0 and 4.0 were both present in structured metadata; the current file page did not settle the discrepancy for redistribution).",
-      "acceptance_status": "known extraction failure; recorded only, not rerun in this slice",
-      "prior_evidence": "With ruler included, auto selection chose the ruler; after runtime ruler exclusion the retained contour was partial or the crop-specific Otsu run selected the crop frame. No measured dimensions are accepted."
+      "title": "Early medieval limestone spindle whorl (FindID 116195), top and profile views",
+      "author_attribution": "Colchester Museums, Caroline McDonald (2005-12-05); credit: The Portable Antiquities Scheme / The Trustees of the British Museum",
+      "source_pages": {
+        "top": "https://commons.wikimedia.org/wiki/File:Early_medieval_limestone_spindle_whorl,_top_view_(FindID_116195).jpg",
+        "profile": "https://commons.wikimedia.org/wiki/File:Early_medieval_limestone_spindle_whorl,_profile_view_(FindID_116195).jpg"
+      },
+      "pas_record": "https://finds.org.uk/database/artefacts/record/id/116195",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "license_verification": "Both Commons file pages state {{cc-by-sa-4.0}} with PAS image-page verification dated 2020-11-18 (top, PAS image 85788) and 2020-11-25 (profile, PAS image 85789), confirmed via 2019-01-21 Wayback Machine archives of the PAS image pages linking to creativecommons.org/licenses/by-sa/4.0/. Earlier Structured Data (SDC) retained a stale Q19068220 (CC BY-SA 2.0) statement added by BotMultichillT in 2020-09 prior to Faebot's 2020-11 update to Q18199165 (CC BY-SA 4.0); both statements are CC BY-SA and the verified current PAS/Commons license is CC BY-SA 4.0.",
+      "modification": "The distributed JPEGs (116195_top.jpg and 116195_profile.jpg) are unchanged unmodified originals from Wikimedia Commons. Tests write temporary full-frame lossless PNG copies (no resizing, no cropping, ruler left in frame) for public-path reads and clean up the temporary directory automatically. Any redistributed adaptation must identify changes made, retain attribution, and be licensed under CC BY-SA 4.0.",
+      "independent_dimensions_mm": {"diameter": 32.74, "thickness": 14.32},
+      "acceptance_status": "pass (pack-40 general contour extraction fix with ruler in frame)",
+      "hole_fill_note": "The top view has a central perforation; extract_subject_contour_px uses cv2.RETR_EXTERNAL and fills interior holes solid per pack-38 policy.",
+      "views": [
+        {
+          "role": "top",
+          "image_file": "116195_top.jpg",
+          "source_page": "https://commons.wikimedia.org/wiki/File:Early_medieval_limestone_spindle_whorl,_top_view_(FindID_116195).jpg",
+          "pas_image_page": "https://finds.org.uk/database/images/image/id/85788/recordtype/artefacts",
+          "image_sha256": "4cf03de58ca5c681172f07852833df4ca6d376d9161dbce37a91cbb9d6c1d7c8",
+          "image_sha1": "4e00737c8d9e5f5d76d1a45d986b8b2b68882eef",
+          "image_size_px": [2272, 1704],
+          "calibration": {
+            "ruler_interval_mm": 60,
+            "endpoint1_px": [219, 1580],
+            "endpoint2_px": [1810, 1580],
+            "pixel_distance_px": 1591.0,
+            "px_per_mm": 26.516667,
+            "method_note": "Same-polarity W->B edge span across 3 full 20 mm black+white cycles (60 mm), avoiding +5.6% black-ink bleed bias from a single black 10 mm block (28.0 px/mm); agrees with 1 mm tick spacing (26.1-26.7 px/mm)."
+          },
+          "inspect_threshold": 168,
+          "inspect_polarity": "light",
+          "candidate_count": 2,
+          "selected_bbox_xyxy_px": [718.9, 371.2, 1540.1, 1237.2],
+          "measured_bbox_mm": {"width": 30.9669, "height": 32.6595},
+          "reference_bbox_mm": {"width": 32.74, "height": 32.74},
+          "filled_area_mm2": 786.506
+        },
+        {
+          "role": "profile",
+          "image_file": "116195_profile.jpg",
+          "source_page": "https://commons.wikimedia.org/wiki/File:Early_medieval_limestone_spindle_whorl,_profile_view_(FindID_116195).jpg",
+          "pas_image_page": "https://finds.org.uk/database/images/image/id/85789/recordtype/artefacts",
+          "image_sha256": "5f2779a639945c3055e60d96da213eb1b27c8c3eb61ea172ce0368922f8af63f",
+          "image_sha1": "c17fd12451982592c8af72e2d160090fcb0a5183",
+          "image_size_px": [2272, 1704],
+          "calibration": {
+            "ruler_interval_mm": 60,
+            "endpoint1_px": [224, 1600],
+            "endpoint2_px": [1813, 1600],
+            "pixel_distance_px": 1589.0,
+            "px_per_mm": 26.483333,
+            "method_note": "Same-polarity W->B edge span across 3 full 20 mm black+white cycles (60 mm), avoiding black-ink bleed bias from a single black 10 mm block (27.5 px/mm); agrees with 1 mm tick spacing (26.2-26.9 px/mm)."
+          },
+          "inspect_threshold": 176,
+          "inspect_polarity": "light",
+          "candidate_count": 2,
+          "selected_bbox_xyxy_px": [628.0, 712.2, 1485.7, 1120.6],
+          "measured_bbox_mm": {"width": 32.3872, "height": 15.4183},
+          "reference_bbox_mm": {"width": 32.74, "height": 14.32},
+          "filled_area_mm2": 417.276
+        }
+      ]
     },
     {
       "find_id": 957429,

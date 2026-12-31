@@ -40,8 +40,10 @@ class BoundingBoxMm:
 class _CachedImage:
     width_px: int
     height_px: int
+    bgr_full: np.ndarray
     gray_full: np.ndarray
     previews: dict[int, tuple[np.ndarray, float]] = field(default_factory=dict)
+    bgr_previews: dict[int, tuple[np.ndarray, float]] = field(default_factory=dict)
 
 
 _IMAGE_CACHE_MAX_ITEMS = 4
@@ -65,7 +67,7 @@ def load_image_bgr(image_path: str) -> np.ndarray:
 
 
 def _get_cached_image(image_path: str) -> _CachedImage:
-    """Load and cache decoded grayscale image keyed by path, mtime, and file size."""
+    """Load and cache decoded BGR and grayscale images keyed by path, mtime, and file size."""
     path = Path(image_path)
     if not path.is_file():
         raise FileNotFoundError(f"Image file not found: {image_path}")
@@ -81,7 +83,7 @@ def _get_cached_image(image_path: str) -> _CachedImage:
     image_bgr = load_image_bgr(image_path)
     h, w = image_bgr.shape[:2]
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    entry = _CachedImage(width_px=int(w), height_px=int(h), gray_full=gray)
+    entry = _CachedImage(width_px=int(w), height_px=int(h), bgr_full=image_bgr, gray_full=gray)
     _IMAGE_CACHE[key] = entry
     while len(_IMAGE_CACHE) > _IMAGE_CACHE_MAX_ITEMS:
         _IMAGE_CACHE.popitem(last=False)
@@ -114,29 +116,260 @@ def _get_working_gray(
     return gray_prev, actual_ratio, True
 
 
-def detect_foreground_mode(gray: np.ndarray) -> str:
-    """Infer whether subject is darker or lighter than background from border pixels."""
+def _get_working_bgr(
+    cached: _CachedImage,
+    preview_max_dim: int | None,
+) -> tuple[np.ndarray, float, bool]:
+    """Return ``(bgr_img, scale_ratio, is_preview)`` for either preview or full-res compute."""
+    if preview_max_dim is None or preview_max_dim <= 0:
+        return cached.bgr_full, 1.0, False
+
+    max_side = max(cached.width_px, cached.height_px)
+    if max_side <= preview_max_dim:
+        return cached.bgr_full, 1.0, False
+
+    existing = cached.bgr_previews.get(preview_max_dim)
+    if existing is not None:
+        bgr_prev, ratio = existing
+        return bgr_prev, ratio, True
+
+    ratio = float(preview_max_dim) / float(max_side)
+    new_w = max(1, int(round(cached.width_px * ratio)))
+    new_h = max(1, int(round(cached.height_px * ratio)))
+    actual_ratio = float(new_w) / float(cached.width_px)
+    bgr_prev = cv2.resize(cached.bgr_full, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    cached.bgr_previews[preview_max_dim] = (bgr_prev, actual_ratio)
+    return bgr_prev, actual_ratio, True
+
+
+def _estimate_clean_border_gray(gray: np.ndarray) -> tuple[float, float, set[str]]:
+    """Estimate backdrop grayscale median and MAD from uncontaminated border strips.
+
+    Why: a high-contrast scale bar or solid frame margin along 1-2 borders inflates border
+    dispersion or shifts the raw border median away from the true studio backdrop.
+    """
     h, w = gray.shape[:2]
     margin_y = max(2, int(round(h * 0.05)))
     margin_x = max(2, int(round(w * 0.05)))
 
-    border = np.concatenate(
-        [
-            gray[:margin_y, :].ravel(),
-            gray[h - margin_y :, :].ravel(),
-            gray[margin_y : h - margin_y, :margin_x].ravel(),
-            gray[margin_y : h - margin_y, w - margin_x :].ravel(),
-        ]
-    )
-    median_val = float(np.median(border)) if border.size > 0 else 128.0
-    return "dark" if median_val >= 128.0 else "light"
+    strips = [
+        ("top", gray[:margin_y, :]),
+        ("bottom", gray[h - margin_y :, :]),
+        ("left", gray[margin_y : h - margin_y, :margin_x]),
+        ("right", gray[margin_y : h - margin_y, w - margin_x :]),
+    ]
+    stats: list[tuple[str, float, float, np.ndarray]] = []
+    for name, arr in strips:
+        flat = arr.ravel()
+        if flat.size == 0:
+            continue
+        med = float(np.median(flat))
+        mad = float(np.median(np.abs(flat.astype(np.float32) - med)))
+        stats.append((name, med, mad, flat))
+
+    if not stats:
+        return 128.0, 0.0, {"top", "bottom", "left", "right"}
+
+    stats.sort(key=lambda item: item[2])
+    min_mad = stats[0][2]
+    mad_cap = max(10.0, min_mad * 2.5 + 3.0)
+    low_var = [item for item in stats if item[2] <= mad_cap]
+    if len(low_var) < 2:
+        low_var = stats[:2]
+
+    # Majority-consensus median prevents a uniform solid-color ruler on one edge from
+    # outvoting three clean background borders when all have MAD == 0.
+    ref_med = float(np.median([item[1] for item in low_var]))
+    consistent = [
+        item for item in low_var if abs(item[1] - ref_med) <= max(25.0, min_mad * 4.0 + 10.0)
+    ]
+    clean = consistent if consistent else low_var
+
+    pixels = np.concatenate([item[3] for item in clean])
+    bg_med = float(np.median(pixels))
+    bg_mad = float(np.median(np.abs(pixels.astype(np.float32) - bg_med)))
+    return bg_med, bg_mad, {item[0] for item in clean}
+
+
+def detect_foreground_mode(gray: np.ndarray) -> str:
+    """Infer whether subject is darker or lighter than the uncontaminated background."""
+    bg_med, bg_mad, _ = _estimate_clean_border_gray(gray)
+    if bg_med >= 210.0:
+        return "dark"
+    if bg_med <= 45.0:
+        return "light"
+
+    # On mid-tone backdrops (45 < bg < 210), a hard 128 cutoff misclassifies bright objects
+    # on mid-gray mats as "dark". Compare interior bright vs dark deviation mass instead.
+    h, w = gray.shape[:2]
+    interior = gray[
+        int(h * 0.15) : int(h * 0.85),
+        int(w * 0.15) : int(w * 0.85),
+    ].astype(np.float32)
+    if interior.size == 0:
+        return "dark" if bg_med >= 128.0 else "light"
+
+    deadband = max(12.0, bg_mad * 3.0)
+    pos_mass = float(np.sum(np.maximum(0.0, interior - (bg_med + deadband))))
+    neg_mass = float(np.sum(np.maximum(0.0, (bg_med - deadband) - interior)))
+    if pos_mass == 0.0 and neg_mass == 0.0:
+        return "dark" if bg_med >= 128.0 else "light"
+    return "light" if pos_mass > neg_mass else "dark"
 
 
 def compute_otsu_threshold(gray: np.ndarray) -> int:
     """Compute suggested Otsu threshold (0..255) on lightly denoised grayscale image."""
+    bg_med, _, clean_names = _estimate_clean_border_gray(gray)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    # Preserve exact full-frame Otsu on standard high-contrast bright/dark backdrops.
+    if bg_med >= 210.0 or bg_med <= 45.0:
+        otsu_val, _ = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return int(round(float(otsu_val)))
+
+    # On mid-tone backdrops with a contaminated border (e.g. black-and-white ruler at bottom),
+    # exclude the contaminated border zone so extreme ruler ticks do not hijack Otsu.
+    if len(clean_names) < 4:
+        h, w = blurred.shape[:2]
+        y0 = int(h * 0.20) if "top" not in clean_names else 0
+        y1 = int(h * 0.80) if "bottom" not in clean_names else h
+        x0 = int(w * 0.20) if "left" not in clean_names else 0
+        x1 = int(w * 0.80) if "right" not in clean_names else w
+        roi = blurred[y0:y1, x0:x1]
+        if roi.size > 100:
+            otsu_val, _ = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            return int(round(float(otsu_val)))
+
     otsu_val, _ = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     return int(round(float(otsu_val)))
+
+
+def _is_border_strip_contour(cnt: np.ndarray, h: int, w: int) -> bool:
+    """Return True if a contour is an edge-hugging ruler/scale strip or full-frame wrapper.
+
+    Why: rulers placed along an image edge and inverted frame borders touch image margins with
+    extreme edge span or aspect ratio, whereas a real subject touching one edge remains compact.
+    """
+    x, y, bw, bh = cv2.boundingRect(cnt)
+    edge_tol = max(2, int(round(min(h, w) * 0.005)))
+    t_left = x <= edge_tol
+    t_right = (x + bw) >= (w - edge_tol)
+    t_top = y <= edge_tol
+    t_bottom = (y + bh) >= (h - edge_tol)
+    edges_touched = int(t_left) + int(t_right) + int(t_top) + int(t_bottom)
+    if edges_touched == 0:
+        return False
+
+    # Inverted background frame wrapping around the subject (<= 96% area still touches >=3 edges).
+    if edges_touched >= 3 and bw >= 0.90 * w and bh >= 0.90 * h:
+        return True
+    # Full-span horizontal or vertical edge strip (typical scale bar / photo border).
+    if (t_top ^ t_bottom) and bw >= 0.80 * w and bh <= 0.30 * h:
+        return True
+    if (t_left ^ t_right) and bh >= 0.80 * h and bw <= 0.30 * w:
+        return True
+    # Narrow elongated bar hugging a single edge (partial scale bar along margin).
+    if (t_top ^ t_bottom) and bh <= 0.20 * h and (bw / max(bh, 1)) >= 4.0:
+        return True
+    if (t_left ^ t_right) and bw <= 0.20 * w and (bh / max(bw, 1)) >= 4.0:
+        return True
+    return False
+
+
+def _fit_background_distance_map(
+    image_or_gray: np.ndarray,
+    clean_names: set[str],
+) -> tuple[np.ndarray, float]:
+    """Fit a smooth 2D backdrop surface from clean border inliers and return distance to backdrop.
+
+    Why: on mid-tone studio backdrops, a 3D-shaded or textured artifact often has pixels both
+    brighter and darker than the backdrop luminance, plus subtle chromatic contrast. Distance to
+    a smooth CIELAB (or grayscale) background surface captures both polarities while also fusing
+    alternating black/white ruler bars into a single border-spanning strip.
+    """
+    h, w = image_or_gray.shape[:2]
+    if image_or_gray.ndim == 3:
+        feat = cv2.cvtColor(image_or_gray, cv2.COLOR_BGR2LAB).astype(np.float32)
+    else:
+        feat = image_or_gray.astype(np.float32)[:, :, None]
+
+    margin_y = max(2, int(round(h * 0.05)))
+    margin_x = max(2, int(round(w * 0.05)))
+    bmask = np.zeros((h, w), dtype=bool)
+    # Trim corners adjacent to contaminated borders so ruler ends do not leak into side strips.
+    y_top = 0 if "top" in clean_names else int(h * 0.22)
+    y_bot = h if "bottom" in clean_names else int(h * 0.78)
+    x_left = 0 if "left" in clean_names else int(w * 0.22)
+    x_right = w if "right" in clean_names else int(w * 0.78)
+    if "top" in clean_names:
+        bmask[:margin_y, x_left:x_right] = True
+    if "bottom" in clean_names:
+        bmask[h - margin_y :, x_left:x_right] = True
+    if "left" in clean_names:
+        bmask[y_top:y_bot, :margin_x] = True
+    if "right" in clean_names:
+        bmask[y_top:y_bot, w - margin_x :] = True
+
+    by, bx = np.nonzero(bmask)
+    if len(by) < 16:
+        bmask[:margin_y, :] = True
+        bmask[h - margin_y :, :] = True
+        by, bx = np.nonzero(bmask)
+
+    b_feat = feat[by, bx]
+    med = np.median(b_feat, axis=0)
+    b_dist = np.linalg.norm(b_feat - med[None, :], axis=1)
+    mad = float(np.median(b_dist))
+    inlier = b_dist <= max(12.0, mad * 3.5 + 4.0)
+    if int(np.sum(inlier)) < 16:
+        inlier = np.ones_like(b_dist, dtype=bool)
+
+    idx = np.nonzero(inlier)[0]
+    if len(idx) > 4000:
+        idx = idx[:: max(1, len(idx) // 4000)]
+
+    bx_n = (bx[idx].astype(np.float64) / float(w)) * 2.0 - 1.0
+    by_n = (by[idx].astype(np.float64) / float(h)) * 2.0 - 1.0
+    xs = (np.arange(w, dtype=np.float32) / float(w)) * 2.0 - 1.0
+    ys = (np.arange(h, dtype=np.float32) / float(h)) * 2.0 - 1.0
+
+    # Regularized quadratic surface removes lens vignetting when >=3 borders are clean;
+    # fall back to linear plane with fewer borders so extrapolation remains bounded.
+    if len(clean_names) >= 3:
+        design = np.column_stack(
+            [np.ones_like(bx_n), bx_n, by_n, bx_n**2, bx_n * by_n, by_n**2]
+        )
+        reg = np.diag([0.0, 0.0, 0.0, 5.0, 5.0, 5.0])
+        coeffs = np.linalg.solve(design.T @ design + reg, design.T @ b_feat[idx]).astype(
+            np.float32
+        )
+        bg_surface = (
+            coeffs[0][None, None, :]
+            + xs[None, :, None] * coeffs[1][None, None, :]
+            + ys[:, None, None] * coeffs[2][None, None, :]
+            + (xs**2)[None, :, None] * coeffs[3][None, None, :]
+            + (ys[:, None] * xs[None, :])[:, :, None] * coeffs[4][None, None, :]
+            + (ys**2)[:, None, None] * coeffs[5][None, None, :]
+        )
+    else:
+        design = np.column_stack([np.ones_like(bx_n), bx_n, by_n])
+        coeffs, _, _, _ = np.linalg.lstsq(design, b_feat[idx], rcond=None)
+        coeffs = coeffs.astype(np.float32)
+        bg_surface = (
+            coeffs[0][None, None, :]
+            + xs[None, :, None] * coeffs[1][None, None, :]
+            + ys[:, None, None] * coeffs[2][None, None, :]
+        )
+
+    blur_k = max(3, min(7, int(round(max(h, w) / 400.0)) | 1))
+    feat_blur = cv2.GaussianBlur(feat, (blur_k, blur_k), 0)
+    if feat_blur.ndim == 2:
+        feat_blur = feat_blur[:, :, None]
+    dist_map = np.linalg.norm(feat_blur - bg_surface, axis=2)
+
+    inlier_dists = dist_map[by[idx], bx[idx]]
+    noise_p99 = float(np.percentile(inlier_dists, 99)) if inlier_dists.size > 0 else 5.0
+    return dist_map, noise_p99
 
 
 def inspect_image(image_path: str) -> dict[str, Any]:
@@ -204,14 +437,32 @@ def extract_subject_contour_px(
 
     h, w = gray.shape[:2]
     max_dim = max(h, w)
+    bg_med, bg_mad, clean_names = _estimate_clean_border_gray(gray)
     resolved_mode = detect_foreground_mode(gray) if foreground_mode == "auto" else foreground_mode
 
-    # Scale-consistent light blur reduces sensor/specular speckle without shifting edges.
-    blur_k = max(3, min(7, int(round(max_dim / 400.0)) | 1))
-    blurred = cv2.GaussianBlur(gray, (blur_k, blur_k), 0)
+    # On uniform mid-tone backdrops in auto mode, a 3D-shaded subject can straddle the backdrop
+    # gray level on both sides; distance to a fitted smooth backdrop surface captures both
+    # polarities and fuses border scale bars into a single border-spanning strip.
+    use_bg_distance = (
+        foreground_mode == "auto" and (45.0 < bg_med < 210.0) and (bg_mad <= 12.0)
+    )
+    if use_bg_distance:
+        dist_map, noise_p99 = _fit_background_distance_map(image_or_gray, clean_names)
+        suggested_thr = compute_otsu_threshold(gray)
+        # Anchor default distance threshold just above the measured backdrop noise floor
+        # (so shaded/low-contrast edges are preserved), while still letting manual slider
+        # adjustments around the suggested threshold tighten or relax the silhouette.
+        base_tau = max(noise_p99 * 1.6, min(abs(float(suggested_thr) - bg_med), 12.0))
+        slider_shift = abs(float(thr) - bg_med) - abs(float(suggested_thr) - bg_med)
+        tau = max(max(4.0, noise_p99 * 1.35), base_tau + slider_shift)
+        mask = (dist_map > tau).astype(np.uint8) * 255
+    else:
+        # Scale-consistent light blur reduces sensor/specular speckle without shifting edges.
+        blur_k = max(3, min(7, int(round(max_dim / 400.0)) | 1))
+        blurred = cv2.GaussianBlur(gray, (blur_k, blur_k), 0)
 
-    thresh_type = cv2.THRESH_BINARY_INV if resolved_mode == "dark" else cv2.THRESH_BINARY
-    _, mask = cv2.threshold(blurred, thr, 255, thresh_type)
+        thresh_type = cv2.THRESH_BINARY_INV if resolved_mode == "dark" else cv2.THRESH_BINARY
+        _, mask = cv2.threshold(blurred, thr, 255, thresh_type)
 
     # Remove 1px isolated dust before closing so specks do not bridge onto the subject.
     open_k = max(3, min(5, int(round(max_dim * 0.0025)) | 1))
@@ -255,7 +506,14 @@ def extract_subject_contour_px(
         raise ValueError("当前阈值下未找到有效主体轮廓，请调整阈值。")
 
     valid.sort(key=lambda item: item[0], reverse=True)
-    largest_cnt = valid[0][1]
+    # Prefer the largest non-border-strip candidate when a substantial subject contour exists,
+    # so edge-hugging rulers or inverted frame borders do not hijack the subject while a sole
+    # border-touching object still falls back safely to valid[0].
+    non_strip = [item for item in valid if not _is_border_strip_contour(item[1], h, w)]
+    if non_strip and non_strip[0][0] >= max(min_area, image_area * 0.003):
+        largest_cnt = non_strip[0][1]
+    else:
+        largest_cnt = valid[0][1]
 
     # Keep ONLY the single largest outer contour and fill all interior holes/clutter solid.
     solid_mask = np.zeros((h, w), dtype=np.uint8)
@@ -1011,11 +1269,11 @@ def process_photo_contour(
         scale = float(pre_comp["effective_px_per_mm"])
 
     cached = _get_cached_image(image_path)
-    work_gray, ratio, is_preview = _get_working_gray(cached, preview_max_dim=preview_max_dim)
-    compute_h, compute_w = work_gray.shape[:2]
+    work_bgr, ratio, is_preview = _get_working_bgr(cached, preview_max_dim=preview_max_dim)
+    compute_h, compute_w = work_bgr.shape[:2]
 
     raw_px, resolved_mode, candidate_count = extract_subject_contour_px(
-        image_or_gray=work_gray,
+        image_or_gray=work_bgr,
         threshold=threshold,
         foreground_mode=foreground_mode,
     )
