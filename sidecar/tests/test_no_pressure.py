@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import ezdxf
@@ -15,9 +17,11 @@ from packstudio_sidecar.layers import generate_layer_plan
 from packstudio_sidecar.no_pressure import (
     evaluate_no_pressure_zone_compliance,
     expand_no_pressure_zone_mm,
+    layer_plan_is_scan_slice,
     no_pressure_zone_to_polyline_mm,
     polygon_covers_zone_mm,
 )
+from packstudio_sidecar.outsource_pack import export_outsource_package
 from packstudio_sidecar.pdf_fonts import extract_pdf_embedded_text
 from packstudio_sidecar.rules_engine import check_design_rationality
 from packstudio_sidecar.server import handle_request
@@ -233,6 +237,85 @@ class NoPressureZoneChainTest(unittest.TestCase):
         self.assertIn("左侧耳饰", text)
         self.assertNotIn("NO_PRESSURE_ZONE", text)
         self.assertNotIn("already_clear", text)
+
+    def test_scan_slice_job_sheet_and_outsource_ignore_leftover_photo_zones(self) -> None:
+        leftover = [_rim_rect_zone()]
+        scan_plan = {
+            "unit": "mm",
+            "slice_source": "scan_slice",
+            "artifact_height_mm": 90.0,
+            "sheet_thickness_mm": 30.0,
+            "layer_count": 1,
+            "total_liner_height_mm": 30.0,
+            "height_excess_mm": 0.0,
+            "default_offset_mm": 4.0,
+            "tolerance_mm": 0.5,
+            "no_pressure_zones": leftover,
+            "layers": [
+                {
+                    "layer_index": 1,
+                    "layer_code": "L1",
+                    "z_start_mm": 0.0,
+                    "z_end_mm": 30.0,
+                    "thickness_mm": 30.0,
+                    "scale_ratio": 1.0,
+                    "scale_source": "scan_slice",
+                    "offset_mm": 4.0,
+                    "bbox_mm": {
+                        "min_x_mm": 50.0,
+                        "min_y_mm": 50.0,
+                        "max_x_mm": 150.0,
+                        "max_y_mm": 110.0,
+                        "width_mm": 100.0,
+                        "height_mm": 60.0,
+                    },
+                    "area_mm2": 6000.0,
+                    "perimeter_mm": 320.0,
+                    "raw_vertex_count": 4,
+                    "polyline_mm": self.base,
+                    "bezier_segments_mm": [],
+                    "support_blocks": [],
+                }
+            ],
+        }
+        self.assertTrue(layer_plan_is_scan_slice(scan_plan))
+
+        pdf_path = self.tmp_path / "scan_leftover_jobsheet.pdf"
+        pdf_res = generate_job_sheet_pdf(
+            output_path=str(pdf_path),
+            task_code="PS-NPZ-SCAN",
+            project_name="合成扫描切片",
+            contour_summary=None,
+            layer_plan=scan_plan,
+            no_pressure_zones=leftover,
+            offset_mm=4.0,
+            tolerance_mm=0.5,
+        )
+        self.assertEqual(pdf_res["no_pressure_zone_count"], 0)
+        text = extract_pdf_embedded_text(pdf_path.read_bytes())
+        self.assertNotIn("右侧彩绘", text)
+        self.assertNotIn("禁压区", text)
+
+        zip_path = self.tmp_path / "scan_leftover_outsource.zip"
+        zip_res = export_outsource_package(
+            output_path=str(zip_path),
+            task_code="PS-NPZ-SCAN",
+            project_name="合成扫描切片",
+            layer_plan=scan_plan,
+            no_pressure_zones=leftover,
+            offset_mm=4.0,
+            tolerance_mm=0.5,
+        )
+        self.assertTrue(zip_path.is_file())
+        with zipfile.ZipFile(zip_path) as zf:
+            bom_name = next(name for name in zf.namelist() if name.endswith(".json") and name.startswith("bom/"))
+            bom = json.loads(zf.read(bom_name).decode("utf-8"))
+            self.assertEqual(bom.get("no_pressure_zones"), [])
+            pdf_name = next(name for name in zf.namelist() if name.endswith(".pdf"))
+            zip_pdf_text = extract_pdf_embedded_text(zf.read(pdf_name))
+        self.assertNotIn("右侧彩绘", zip_pdf_text)
+        self.assertNotIn("禁压区", zip_pdf_text)
+        self.assertEqual(zip_res["pdf_page_count"], 1)
 
     def test_rpc_generate_layer_plan_accepts_zones(self) -> None:
         resp, _ = handle_request(

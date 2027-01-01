@@ -193,6 +193,18 @@ def no_pressure_zone_to_polyline_mm(zone: Mapping[str, Any]) -> np.ndarray:
     return _ensure_ccw(pts)
 
 
+def layer_plan_is_scan_slice(layer_plan: Mapping[str, Any] | None) -> bool:
+    """True when the saved plan came from 3D scan slicing rather than photo contours."""
+    if not isinstance(layer_plan, Mapping):
+        return False
+    if str(layer_plan.get("slice_source") or "") == "scan_slice":
+        return True
+    for layer in layer_plan.get("layers") or []:
+        if isinstance(layer, Mapping) and str(layer.get("scale_source") or "") == "scan_slice":
+            return True
+    return False
+
+
 def normalize_no_pressure_zones(
     raw_zones: Sequence[Mapping[str, Any]] | None,
     layer_count: int | None = None,

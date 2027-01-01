@@ -40,7 +40,11 @@ from .dxf_export import MATERIAL_UNFINALIZED_TAG, _is_material_unfinalized, _mat
 from .layers import support_block_to_polyline_mm
 from .mesh_slice import extract_slicing_warning_summary
 from .nesting import evaluate_process_warnings
-from .no_pressure import no_pressure_zone_to_polyline_mm, normalize_no_pressure_zones
+from .no_pressure import (
+    layer_plan_is_scan_slice,
+    no_pressure_zone_to_polyline_mm,
+    normalize_no_pressure_zones,
+)
 from .pdf_fonts import (
     EmbeddedPdfFont,
     build_embedded_cjk_subset,
@@ -720,7 +724,9 @@ def generate_job_sheet_pdf(
     # Collect normalized no-pressure zones & effective layer trail (from explicit param or layer_plan)
     raw_layers_for_np = list((layer_plan or {}).get("layers") or [])
     raw_np_input: Sequence[Mapping[str, Any]] = []
-    if no_pressure_zones:
+    if layer_plan_is_scan_slice(layer_plan if isinstance(layer_plan, Mapping) else None):
+        raw_np_input = []
+    elif no_pressure_zones:
         raw_np_input = list(no_pressure_zones)
     elif isinstance(layer_plan, Mapping) and layer_plan.get("no_pressure_zones"):
         raw_np_input = list(layer_plan.get("no_pressure_zones") or [])

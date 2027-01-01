@@ -190,6 +190,21 @@ export function isZoneAppliedInLayerPlan(
   return { tone: "ok", label: `已在 ${okCount} 层完成避让` };
 }
 
+export function isScanSliceLayerPlan(
+  plan: Pick<LayerPlanResult, "slice_source" | "layers"> | null | undefined
+): boolean {
+  if (!plan) return false;
+  if (plan.slice_source === "scan_slice") return true;
+  return plan.layers?.some((layer) => layer.scale_source === "scan_slice") === true;
+}
+
+export function noPressureZonesForPlanArchive(
+  plan: Pick<LayerPlanResult, "slice_source" | "layers"> | null | undefined,
+  zones: NoPressureZoneMm[]
+): NoPressureZoneMm[] {
+  return isScanSliceLayerPlan(plan) ? [] : zones;
+}
+
 export function hasStaleNoPressureZones(
   zones: NoPressureZoneMm[],
   plan: LayerPlanResult | null

@@ -1309,6 +1309,43 @@ fn resolve_optional_orientation_for_report(
     task_orientation_record_value(&task)
 }
 
+fn layer_plan_is_scan_slice(plan: Option<&Value>) -> bool {
+    let Some(plan) = plan else {
+        return false;
+    };
+    if plan.get("slice_source").and_then(|v| v.as_str()) == Some("scan_slice") {
+        return true;
+    }
+    plan.get("layers")
+        .and_then(|v| v.as_array())
+        .map(|layers| {
+            layers.iter().any(|layer| {
+                layer.get("scale_source").and_then(|v| v.as_str()) == Some("scan_slice")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn no_pressure_zones_for_layer_plan(
+    plan: Option<&Value>,
+    zones: Option<Value>,
+) -> Option<Value> {
+    if layer_plan_is_scan_slice(plan) {
+        return Some(json!([]));
+    }
+    zones
+}
+
+fn no_pressure_zones_from_saved_layer_design(layer_design: Option<&Value>) -> Option<Value> {
+    let layer_design = layer_design?;
+    let plan = layer_design.get("plan").filter(|value| !value.is_null());
+    let zones = layer_design
+        .get("no_pressure_zones")
+        .cloned()
+        .filter(|value| value.is_array());
+    no_pressure_zones_for_layer_plan(plan, zones)
+}
+
 fn resolve_optional_no_pressure_zones_for_report(
     project_id: Option<i64>,
     explicit_zones: Option<Value>,
@@ -1357,8 +1394,10 @@ async fn generate_job_sheet_pdf(
             resolve_optional_box_design_for_report(project_id, box_design, &database);
         let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
         let resolved_orientation = resolve_optional_orientation_for_report(project_id, &database);
-        let resolved_np_zones =
-            resolve_optional_no_pressure_zones_for_report(project_id, no_pressure_zones, &database);
+        let resolved_np_zones = no_pressure_zones_for_layer_plan(
+            layer_plan.as_ref(),
+            resolve_optional_no_pressure_zones_for_report(project_id, no_pressure_zones, &database),
+        );
         sidecar.generate_job_sheet_pdf(
             &output_path,
             &task_code,
@@ -1414,8 +1453,10 @@ async fn export_outsource_package(
             resolve_optional_box_design_for_report(project_id, box_design, &database);
         let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
         let resolved_orientation = resolve_optional_orientation_for_report(project_id, &database);
-        let resolved_np_zones =
-            resolve_optional_no_pressure_zones_for_report(project_id, no_pressure_zones, &database);
+        let resolved_np_zones = no_pressure_zones_for_layer_plan(
+            layer_plan.as_ref(),
+            resolve_optional_no_pressure_zones_for_report(project_id, no_pressure_zones, &database),
+        );
         sidecar.export_outsource_package(
             &output_path,
             &task_code,
@@ -1736,10 +1777,7 @@ async fn export_task_job_sheet_pdf(
             .as_ref()
             .and_then(|v| v.get("plan").cloned())
             .filter(|v| !v.is_null());
-        let no_pressure_zones: Option<Value> = layer_design_val
-            .as_ref()
-            .and_then(|v| v.get("no_pressure_zones").cloned())
-            .filter(|v| v.is_array());
+        let no_pressure_zones = no_pressure_zones_from_saved_layer_design(layer_design_val.as_ref());
         let nesting_result: Option<Value> = detail
             .project
             .nesting_design_json
@@ -4707,6 +4745,59 @@ mod tests {
         push_chunk(&mut png, b"IDAT", &zlib);
         push_chunk(&mut png, b"IEND", &[]);
         fs::write(path, png).expect("write test png");
+    }
+
+    #[test]
+    fn scan_slice_report_drops_leftover_photo_no_pressure_zones() {
+        let leftover = json!([{
+            "id": "npz-rim",
+            "name": "右侧彩绘",
+            "shape": "rect",
+            "clearance_mm": 5.0
+        }]);
+        let scan_plan = json!({
+            "slice_source": "scan_slice",
+            "layers": [{
+                "layer_index": 1,
+                "layer_code": "L1",
+                "scale_source": "scan_slice"
+            }]
+        });
+        let photo_plan = json!({
+            "layers": [{
+                "layer_index": 1,
+                "layer_code": "L1",
+                "scale_source": "default"
+            }]
+        });
+
+        assert!(layer_plan_is_scan_slice(Some(&scan_plan)));
+        assert!(!layer_plan_is_scan_slice(Some(&photo_plan)));
+        assert_eq!(
+            no_pressure_zones_for_layer_plan(Some(&scan_plan), Some(leftover.clone())),
+            Some(json!([]))
+        );
+        assert_eq!(
+            no_pressure_zones_for_layer_plan(Some(&photo_plan), Some(leftover.clone())),
+            Some(leftover.clone())
+        );
+
+        let leftover_scan_design = json!({
+            "plan": scan_plan,
+            "no_pressure_zones": leftover.clone()
+        });
+        let leftover_photo_design = json!({
+            "plan": photo_plan,
+            "no_pressure_zones": leftover.clone()
+        });
+        assert_eq!(
+            no_pressure_zones_from_saved_layer_design(Some(&leftover_scan_design)),
+            Some(json!([]))
+        );
+        assert_eq!(
+            no_pressure_zones_from_saved_layer_design(Some(&leftover_photo_design)),
+            Some(leftover)
+        );
     }
 
     #[test]

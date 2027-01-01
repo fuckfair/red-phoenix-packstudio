@@ -22,6 +22,7 @@ import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
   computeZoneBoundsMm,
   hasStaleNoPressureZones,
+  noPressureZonesForPlanArchive,
   normalizeRectPointsMm,
 } from "../lib/noPressureZones";
 import {
@@ -2004,7 +2005,7 @@ function serializeLayerDesign(): string | null {
     plan: layerPlan.value,
     selected_layer_index: selectedLayerIndex.value,
     show_layer_preview: showLayerPreview.value,
-    no_pressure_zones: noPressureZones.value,
+    no_pressure_zones: noPressureZonesForPlanArchive(layerPlan.value, noPressureZones.value),
   };
   return JSON.stringify(payload);
 }
@@ -2587,7 +2588,7 @@ async function handleGenerateJobSheetPdf(): Promise<void> {
           equipment: selectedEquipment.value,
           layerPlan: layerPlan.value,
           nestingResult: nestingResult.value,
-          noPressureZones: noPressureZones.value,
+          noPressureZones: noPressureZonesForPlanArchive(layerPlan.value, noPressureZones.value),
           offsetMm: normalizedOffsetMm(),
           toleranceMm: normalizedToleranceMm(),
           chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
@@ -2649,7 +2650,7 @@ async function handleExportOutsourceZip(): Promise<void> {
           equipment: selectedEquipment.value,
           layerPlan: layerPlan.value,
           nestingResult: nestingResult.value,
-          noPressureZones: noPressureZones.value,
+          noPressureZones: noPressureZonesForPlanArchive(layerPlan.value, noPressureZones.value),
           offsetMm: normalizedOffsetMm(),
           toleranceMm: normalizedToleranceMm(),
           chordToleranceMm: DXF_CHORD_TOLERANCE_MM,

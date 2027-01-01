@@ -321,12 +321,16 @@ def export_outsource_package(
     eq_name = str(eq.get("name") or "外协-默认")
 
     layers_list = list((layer_plan or {}).get("layers") or [])
-    from .no_pressure import normalize_no_pressure_zones
+    from .no_pressure import layer_plan_is_scan_slice, normalize_no_pressure_zones
 
     raw_np_zones = (
-        no_pressure_zones
-        if no_pressure_zones is not None
-        else ((layer_plan or {}).get("no_pressure_zones") or [])
+        []
+        if layer_plan_is_scan_slice(layer_plan)
+        else (
+            no_pressure_zones
+            if no_pressure_zones is not None
+            else ((layer_plan or {}).get("no_pressure_zones") or [])
+        )
     )
     resolved_np_zones = normalize_no_pressure_zones(
         raw_np_zones, layer_count=len(layers_list) if layers_list else None
