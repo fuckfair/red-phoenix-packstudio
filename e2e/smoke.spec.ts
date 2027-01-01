@@ -3004,9 +3004,6 @@ test("Photo-mode no-pressure zones: draw, edit, persist, yellow check, regenerat
     pageErrors.push(`${err.name}: ${err.message}`);
   });
 
-  const scratchDir =
-    "/Users/headplan/.grok/agent-host/projects/Users-headplan-orca-workspaces-red-phoenix-packstudio-pack-41-no-pressure-zone/scratch/pack-41";
-
   async function mmToClient(xMm: number, yMm: number): Promise<{ x: number; y: number }> {
     const viewport = page.getByTestId("capture-viewport");
     await expect(viewport).toBeVisible();
@@ -3079,10 +3076,6 @@ test("Photo-mode no-pressure zones: draw, edit, persist, yellow check, regenerat
   await expect(page.locator(".rules-dialog")).toBeVisible();
   await expect(page.locator(".rules-dialog")).toContainText("禁压区存在未完成避让的生效层");
   await expect(page.locator(".rules-dialog")).not.toContainText("no_pressure");
-  await page.screenshot({
-    path: `${scratchDir}/photo-yellow-check.png`,
-    fullPage: true,
-  });
   await page.locator(".rules-dialog").getByRole("button", { name: "取消" }).click();
   await expect(page.locator(".rules-dialog")).toHaveCount(0);
 
@@ -3116,11 +3109,6 @@ test("Photo-mode no-pressure zones: draw, edit, persist, yellow check, regenerat
   await expect(page.getByTestId("layer-npz-badge-L1")).toBeVisible();
   await expect(page.getByTestId(`npz-status-${polyId}`)).toContainText("已在 4 层完成避让");
 
-  await page.screenshot({
-    path: `${scratchDir}/photo-no-pressure-panel.png`,
-    fullPage: true,
-  });
-
   await page.waitForTimeout(400);
   await page.reload();
   await page.getByRole("tab", { name: "任务", exact: true }).click();
@@ -3146,10 +3134,6 @@ test("Photo-mode no-pressure zones: draw, edit, persist, yellow check, regenerat
   await expect(page.getByTestId("no-pressure-zone-panel")).toHaveCount(0);
   await expect(page.getByTestId("capture-scan-view")).not.toContainText("禁压区");
   await expect(page.getByTestId("capture-scan-view")).not.toContainText("还没有绑定包装任务");
-  await page.screenshot({
-    path: `${scratchDir}/scan-mode-no-npz-panel.png`,
-    fullPage: true,
-  });
 
   await page.getByTestId("capture-mode-photo").click();
   if (await page.getByTestId("capture-mode-switch-dialog").isVisible()) {
