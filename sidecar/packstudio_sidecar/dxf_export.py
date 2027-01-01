@@ -42,6 +42,10 @@ from .contour import (
     _polygon_area_and_perimeter,
 )
 from .layers import support_block_to_polyline_mm
+from .no_pressure import (
+    NO_PRESSURE_ZONE_DXF_LAYER,
+    no_pressure_zone_to_polyline_mm,
+)
 
 DXF_LAYERS = ("CUT", "MARK", "DIM")
 SUPPORT_DXF_LAYER = "SUPPORT"
@@ -471,6 +475,72 @@ def _add_support_blocks_to_dxf(
     return exported_count
 
 
+def _add_no_pressure_zones_to_dxf(
+    doc: ezdxf.document.Drawing,
+    msp: Any,
+    no_pressure_zones: Sequence[Mapping[str, Any]] | None,
+    origin_min_x: float,
+    origin_max_y: float,
+    shift_x: float = 0.0,
+    shift_y: float = 0.0,
+    chord_tolerance_mm: float = DEFAULT_DXF_CHORD_TOLERANCE_MM,
+    zone_layer: str = NO_PRESSURE_ZONE_DXF_LAYER,
+    layer_code_tag: str = "",
+    label_height: float = 3.0,
+) -> int:
+    """Write no-pressure zone boundaries and annotations onto ``NO_PRESSURE_ZONE`` CAD layer."""
+    if not no_pressure_zones:
+        return 0
+
+    valid_zones = [z for z in no_pressure_zones if isinstance(z, Mapping)]
+    if not valid_zones:
+        return 0
+
+    if zone_layer not in doc.layers:
+        linetype = "DASHED" if "DASHED" in doc.linetypes else "Continuous"
+        doc.layers.add(zone_layer, color=30, linetype=linetype, lineweight=25)
+
+    exported_count = 0
+    for idx, zone in enumerate(valid_zones, start=1):
+        try:
+            img_poly = no_pressure_zone_to_polyline_mm(zone)
+        except (TypeError, ValueError):
+            continue
+        cad_raw = _to_cad_coords(img_poly, origin_min_x=origin_min_x, origin_max_y=origin_max_y)
+        if abs(shift_x) > 1e-9 or abs(shift_y) > 1e-9:
+            cad_raw[:, 0] = np.round(cad_raw[:, 0] - shift_x, 4)
+            cad_raw[:, 1] = np.round(cad_raw[:, 1] - shift_y, 4)
+        dec_pts, _, _, _, _ = decimate_closed_polyline_mm(
+            cad_raw, chord_tolerance_mm=chord_tolerance_mm
+        )
+        zone_poly = msp.add_lwpolyline(
+            [(float(p[0]), float(p[1])) for p in dec_pts],
+            close=True,
+            dxfattribs={"layer": zone_layer},
+        )
+        if not zone_poly.closed:
+            zone_poly.close(True)
+
+        zcx = 0.5 * (float(np.min(dec_pts[:, 0])) + float(np.max(dec_pts[:, 0])))
+        zcy = 0.5 * (float(np.min(dec_pts[:, 1])) + float(np.max(dec_pts[:, 1])))
+        z_name = _sanitize_dxf_text(
+            str(zone.get("zone_name") or zone.get("name") or f"禁压区{idx}"),
+            fallback=f"NPZ-{idx}",
+        )
+        clearance = float(zone.get("clearance_mm", 0.0) or 0.0)
+        suffix_layers = f" [{layer_code_tag}]" if layer_code_tag else ""
+        tag = f"禁压区:{z_name} (+{clearance:.1f}mm){suffix_layers}"
+        txt = msp.add_text(
+            tag,
+            height=round(max(1.8, min(5.0, float(label_height))), 3),
+            dxfattribs={"layer": zone_layer},
+        )
+        txt.set_placement((round(zcx, 4), round(zcy, 4)), align=TextEntityAlignment.MIDDLE_CENTER)
+        exported_count += 1
+
+    return exported_count
+
+
 def export_contour_dxf(
     output_path: str,
     polyline_mm: Sequence[Sequence[float]],
@@ -490,6 +560,7 @@ def export_contour_dxf(
     thickness_mm: float | None = None,
     scale_ratio: float | None = None,
     support_blocks: Sequence[Mapping[str, Any]] | None = None,
+    no_pressure_zones: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Export a single closed contour polyline (in mm) to an R2010 DXF file with decimation.
 
@@ -611,7 +682,29 @@ def export_contour_dxf(
     )
     if support_count > 0:
         doc.header.custom_vars.append("PACKSTUDIO_SUPPORT_BLOCK_COUNT", str(support_count))
-    exported_layers = list(DXF_LAYERS) + ([SUPPORT_DXF_LAYER] if support_count > 0 else [])
+
+    # 1c. NO_PRESSURE_ZONE layer: optional no-pressure zones applied to this contour/layer
+    np_zone_count = _add_no_pressure_zones_to_dxf(
+        doc=doc,
+        msp=msp,
+        no_pressure_zones=no_pressure_zones,
+        origin_min_x=img_min_x,
+        origin_max_y=img_max_y,
+        shift_x=shift_x,
+        shift_y=shift_y,
+        chord_tolerance_mm=chord_tol_val,
+        zone_layer=NO_PRESSURE_ZONE_DXF_LAYER,
+        layer_code_tag=safe_layer_code,
+        label_height=max(2.0, min(4.8, max(width_mm, height_mm) * 0.022)),
+    )
+    if np_zone_count > 0:
+        doc.header.custom_vars.append("PACKSTUDIO_NO_PRESSURE_ZONE_COUNT", str(np_zone_count))
+
+    exported_layers = (
+        list(DXF_LAYERS)
+        + ([SUPPORT_DXF_LAYER] if support_count > 0 else [])
+        + ([NO_PRESSURE_ZONE_DXF_LAYER] if np_zone_count > 0 else [])
+    )
 
     # 2. MARK layer: center crosshair + task/layer code text + metadata header block
     min_side = min(width_mm, height_mm)
@@ -688,6 +781,10 @@ def export_contour_dxf(
             f"Exported: {safe_exported_at} | Unit: mm",
         ]
     )
+    if np_zone_count > 0:
+        info_lines.append(
+            f"No-Pressure Zones: {np_zone_count} (Layer: {NO_PRESSURE_ZONE_DXF_LAYER}, avoidance applied)"
+        )
 
     for idx, line_text in enumerate(info_lines):
         y_pos = round(info_top_y - idx * line_step, 4)
@@ -722,6 +819,7 @@ def export_contour_dxf(
         "dxf_version": doc.dxfversion,
         "layers": exported_layers,
         "support_block_count": int(support_count),
+        "no_pressure_zone_count": int(np_zone_count),
         "project_name": safe_project,
         "task_code": safe_task,
         "exported_at": safe_exported_at,
@@ -828,6 +926,7 @@ def export_layered_dxf(
         total_raw = 0
         total_dec = 0
         total_supports = 0
+        total_np_zones = 0
         worst_chord_err = 0.0
         worst_bbox_err = 0.0
 
@@ -839,6 +938,11 @@ def export_layered_dxf(
             t_mm = float(layer.get("thickness_mm", thickness_mm))
             scale_r = float(layer.get("scale_ratio", 1.0))
             off_mm = float(layer.get("offset_mm", 0.0))
+            layer_np_zones = [
+                z
+                for z in (layer.get("no_pressure_zones_applied") or [])
+                if isinstance(z, Mapping)
+            ]
 
             file_name = f"{stem}_{layer_code}{unfinalized_suffix}.dxf"
             file_path = out_dir / file_name
@@ -861,12 +965,14 @@ def export_layered_dxf(
                 thickness_mm=t_mm,
                 scale_ratio=scale_r,
                 support_blocks=layer.get("support_blocks"),
+                no_pressure_zones=layer_np_zones,
             )
 
             output_files.append(res["file_path"])
             total_raw += res["raw_vertex_count"]
             total_dec += res["decimated_vertex_count"]
             total_supports += int(res.get("support_block_count", 0))
+            total_np_zones += int(res.get("no_pressure_zone_count", 0))
             worst_chord_err = max(worst_chord_err, float(res["max_chord_error_mm"]))
             worst_bbox_err = max(worst_bbox_err, float(res["bbox_error_mm"]))
             layer_summaries.append(
@@ -878,6 +984,12 @@ def export_layered_dxf(
                     "dim_layer": "DIM",
                     "support_layer": SUPPORT_DXF_LAYER if res.get("support_block_count", 0) > 0 else None,
                     "support_block_count": int(res.get("support_block_count", 0)),
+                    "no_pressure_zone_layer": (
+                        NO_PRESSURE_ZONE_DXF_LAYER
+                        if res.get("no_pressure_zone_count", 0) > 0
+                        else None
+                    ),
+                    "no_pressure_zone_count": int(res.get("no_pressure_zone_count", 0)),
                     "file_path": res["file_path"],
                     "z_start_mm": round(z_start, 4),
                     "z_end_mm": round(z_end, 4),
@@ -914,6 +1026,7 @@ def export_layered_dxf(
             "total_raw_vertex_count": int(total_raw),
             "total_decimated_vertex_count": int(total_dec),
             "total_support_block_count": int(total_supports),
+            "total_no_pressure_zone_count": int(total_np_zones),
             "max_chord_error_mm": round(worst_chord_err, 4),
             "max_bbox_error_mm": round(worst_bbox_err, 4),
             "layers": layer_summaries,
@@ -928,6 +1041,12 @@ def export_layered_dxf(
         for sb in layer.get("support_blocks") or []:
             if isinstance(sb, Mapping):
                 all_extent_polys.append(support_block_to_polyline_mm(sb))
+        for npz in layer.get("no_pressure_zones_applied") or []:
+            if isinstance(npz, Mapping):
+                try:
+                    all_extent_polys.append(no_pressure_zone_to_polyline_mm(npz))
+                except (TypeError, ValueError):
+                    pass
     union_min_x = min(float(np.min(p[:, 0])) for p in all_extent_polys)
     union_max_x = max(float(np.max(p[:, 0])) for p in all_extent_polys)
     union_min_y = min(float(np.min(p[:, 1])) for p in all_extent_polys)
@@ -970,6 +1089,8 @@ def export_layered_dxf(
     total_supports = 0
     worst_chord_err = 0.0
     worst_bbox_err = 0.0
+    # Collect unique no-pressure zones across layers with their effective layer codes
+    multi_np_zones: dict[str, tuple[Mapping[str, Any], list[str]]] = {}
 
     for idx, (layer, raw_pts_img) in enumerate(zip(layers, validated_polys), start=1):
         layer_idx = int(layer.get("layer_index", idx))
@@ -1033,6 +1154,18 @@ def export_layered_dxf(
         if layer_support_count > 0 and SUPPORT_DXF_LAYER not in dxf_layer_names:
             dxf_layer_names.append(SUPPORT_DXF_LAYER)
         total_supports += layer_support_count
+
+        layer_np_zones = [
+            z
+            for z in (layer.get("no_pressure_zones_applied") or [])
+            if isinstance(z, Mapping)
+        ]
+        for z_rec in layer_np_zones:
+            zid = str(z_rec.get("zone_id") or z_rec.get("id") or z_rec.get("zone_name") or "npz")
+            if zid not in multi_np_zones:
+                multi_np_zones[zid] = (z_rec, [layer_code])
+            elif layer_code not in multi_np_zones[zid][1]:
+                multi_np_zones[zid][1].append(layer_code)
 
         # Layer MARK crosshair + layer number tag (staggered vertically so all layers stay legible)
         msp.add_line(
@@ -1101,6 +1234,10 @@ def export_layered_dxf(
                 "dim_layer": dim_layer,
                 "support_layer": SUPPORT_DXF_LAYER if layer_support_count > 0 else None,
                 "support_block_count": int(layer_support_count),
+                "no_pressure_zone_layer": (
+                    NO_PRESSURE_ZONE_DXF_LAYER if len(layer_np_zones) > 0 else None
+                ),
+                "no_pressure_zone_count": int(len(layer_np_zones)),
                 "file_path": str(out_path.resolve()),
                 "z_start_mm": round(z_start, 4),
                 "z_end_mm": round(z_end, 4),
@@ -1125,6 +1262,28 @@ def export_layered_dxf(
             }
         )
 
+    # Write deduplicated NO_PRESSURE_ZONE boundaries + effective layer labels onto dedicated CAD layer
+    total_np_zones = 0
+    for z_rec, eff_codes in multi_np_zones.values():
+        added = _add_no_pressure_zones_to_dxf(
+            doc=doc,
+            msp=msp,
+            no_pressure_zones=[z_rec],
+            origin_min_x=union_min_x,
+            origin_max_y=union_max_y,
+            shift_x=0.0,
+            shift_y=0.0,
+            chord_tolerance_mm=chord_tol_val,
+            zone_layer=NO_PRESSURE_ZONE_DXF_LAYER,
+            layer_code_tag=",".join(eff_codes),
+            label_height=max(2.0, min(5.0, info_text_h)),
+        )
+        total_np_zones += added
+    if total_np_zones > 0:
+        if NO_PRESSURE_ZONE_DXF_LAYER not in dxf_layer_names:
+            dxf_layer_names.append(NO_PRESSURE_ZONE_DXF_LAYER)
+        doc.header.custom_vars.append("PACKSTUDIO_NO_PRESSURE_ZONE_COUNT", str(total_np_zones))
+
     # Global MARK summary block below union contour
     if total_supports > 0:
         doc.header.custom_vars.append("PACKSTUDIO_SUPPORT_BLOCK_COUNT", str(total_supports))
@@ -1146,6 +1305,10 @@ def export_layered_dxf(
             f"Exported: {safe_exported_at} | Unit: mm | Mode: multi_layer",
         ]
     )
+    if total_np_zones > 0:
+        header_lines.append(
+            f"No-Pressure Zones: {total_np_zones} (Layer: {NO_PRESSURE_ZONE_DXF_LAYER}, avoidance applied)"
+        )
     for idx, text_line in enumerate(header_lines):
         txt = msp.add_text(
             text_line,
@@ -1178,6 +1341,7 @@ def export_layered_dxf(
         "total_raw_vertex_count": int(total_raw),
         "total_decimated_vertex_count": int(total_dec),
         "total_support_block_count": int(total_supports),
+        "total_no_pressure_zone_count": int(total_np_zones),
         "max_chord_error_mm": round(worst_chord_err, 4),
         "max_bbox_error_mm": round(worst_bbox_err, 4),
         "layers": layer_summaries,

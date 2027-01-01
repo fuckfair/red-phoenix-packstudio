@@ -59,6 +59,7 @@ def _build_bom_csv(
     box_design: Mapping[str, Any] | None = None,
     material_cost: Mapping[str, Any] | None = None,
     orientation_record: Mapping[str, Any] | None = None,
+    no_pressure_zones: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build UTF-8-with-BOM CSV string containing Material BOM, Sheet usage, and Layer schedule."""
     buf = io.StringIO()
@@ -220,6 +221,28 @@ def _build_bom_csv(
             "由文物保护人员决定，软件仅作如实记录不建议",
         ])
 
+    if no_pressure_zones:
+        writer.writerow([])
+        writer.writerow(["【三-D、禁压区避让清单（NO_PRESSURE_ZONE 图层 · mm）】"])
+        writer.writerow([
+            "名称", "形状", "中心X (mm)", "中心Y (mm)", "宽 (mm)", "高 (mm)",
+            "避让间隙 (mm)", "生效层数", "生效层号", "说明",
+        ])
+        for npz in no_pressure_zones:
+            eff_codes = list(npz.get("effective_layer_codes") or [])
+            writer.writerow([
+                str(npz.get("name") or "禁压区"),
+                "多边形" if str(npz.get("shape") or "") == "polygon" else "矩形",
+                f"{float(npz.get('center_x_mm', 0.0)):.2f}",
+                f"{float(npz.get('center_y_mm', 0.0)):.2f}",
+                f"{float(npz.get('width_mm', 0.0)):.2f}",
+                f"{float(npz.get('height_mm', 0.0)):.2f}",
+                f"{float(npz.get('clearance_mm', 0.0)):.2f}",
+                str(len(eff_codes)),
+                "、".join(eff_codes) if eff_codes else "全部层",
+                str(npz.get("notes") or ""),
+            ])
+
     if isinstance(box_design, Mapping) and isinstance(box_design.get("outer_mm"), Mapping):
         b_in = box_design.get("inputs") or {}
         b_inner = box_design.get("inner_mm") or {}
@@ -269,6 +292,7 @@ def export_outsource_package(
     box_design: Mapping[str, Any] | None = None,
     material_cost: Mapping[str, Any] | None = None,
     orientation_record: Mapping[str, Any] | None = None,
+    no_pressure_zones: list[Mapping[str, Any]] | None = None,
     photo_path: str | None = None,
     photo_filename: str | None = None,
     offset_mm: float = 0.0,
@@ -297,6 +321,20 @@ def export_outsource_package(
     eq_name = str(eq.get("name") or "外协-默认")
 
     layers_list = list((layer_plan or {}).get("layers") or [])
+    from .no_pressure import layer_plan_is_scan_slice, normalize_no_pressure_zones
+
+    raw_np_zones = (
+        []
+        if layer_plan_is_scan_slice(layer_plan)
+        else (
+            no_pressure_zones
+            if no_pressure_zones is not None
+            else ((layer_plan or {}).get("no_pressure_zones") or [])
+        )
+    )
+    resolved_np_zones = normalize_no_pressure_zones(
+        raw_np_zones, layer_count=len(layers_list) if layers_list else None
+    )
     sheet_thickness_mm = (
         float(layer_plan["sheet_thickness_mm"])
         if layer_plan and layer_plan.get("sheet_thickness_mm") is not None
@@ -433,6 +471,7 @@ def export_outsource_package(
             box_design=box_design,
             material_cost=material_cost,
             orientation_record=orientation_record,
+            no_pressure_zones=resolved_np_zones,
             offset_mm=float(offset_mm),
             tolerance_mm=float(tolerance_mm),
             chord_tolerance_mm=float(chord_tolerance_mm),
@@ -458,6 +497,7 @@ def export_outsource_package(
             box_design=box_design,
             material_cost=material_cost,
             orientation_record=orientation_record,
+            no_pressure_zones=resolved_np_zones,
         )
         bom_csv_path.write_text(bom_csv_text, encoding="utf-8")
 
@@ -523,6 +563,7 @@ def export_outsource_package(
                 if isinstance(orientation_record, Mapping)
                 else None
             ),
+            "no_pressure_zones": resolved_np_zones,
             "warnings": warnings,
         }
         bom_json_path.write_text(

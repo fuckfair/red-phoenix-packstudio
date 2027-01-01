@@ -163,6 +163,7 @@ export interface NestedDxfExportResult {
   total_raw_vertex_count: number;
   total_decimated_vertex_count: number;
   total_support_block_count?: number;
+  total_no_pressure_zone_count?: number;
   max_chord_error_mm: number;
   material_unfinalized: boolean;
 }
@@ -182,6 +183,10 @@ export interface JobSheetPdfResult {
   has_orientation_record?: boolean;
   has_orientation_photo?: boolean;
   support_block_count?: number;
+  no_pressure_zone_count?: number;
+  no_pressure_effective_layer_count?: number;
+  no_pressure_effective_layer_codes?: string[];
+  no_pressure_zones_summary?: string[];
   equipment_name: string;
   material_name: string;
   material_unfinalized: boolean;
@@ -338,6 +343,58 @@ export interface MaterialInput {
 
 export type LayerScaleSource = "auto_profile" | "manual" | "default" | "scan_slice";
 export type SupportBlockShape = "rect" | "circle" | "polygon";
+export type NoPressureZoneShape = "rect" | "polygon";
+export type NoPressureZoneLayerScope = "all" | "specific";
+
+export interface NoPressureZoneMm {
+  id: string;
+  name: string;
+  notes?: string;
+  shape: NoPressureZoneShape;
+  clearance_mm: number;
+  layer_scope: NoPressureZoneLayerScope;
+  layer_indices: number[];
+  min_x_mm?: number;
+  min_y_mm?: number;
+  max_x_mm?: number;
+  max_y_mm?: number;
+  width_mm?: number;
+  height_mm?: number;
+  center_x_mm?: number;
+  center_y_mm?: number;
+  points_mm: [number, number][];
+  effective_layer_indices?: number[];
+  effective_layer_codes?: string[];
+}
+
+export interface NoPressureZoneAppliedRecord {
+  zone_id: string;
+  zone_name: string;
+  shape: NoPressureZoneShape;
+  clearance_mm: number;
+  notes?: string;
+  status: "applied" | "already_clear" | "missed_disjoint" | "failed_coverage" | string;
+  covered: boolean;
+  area_delta_mm2: number;
+  points_mm: [number, number][];
+  expanded_points_mm?: [number, number][];
+}
+
+export interface NoPressureZoneAvoidanceSummary {
+  zone_count: number;
+  effective_layer_indices: number[];
+  effective_layer_codes: string[];
+  avoided_layer_indices: number[];
+  avoided_layer_codes: string[];
+  missed_entries: Array<{
+    layer_index: number;
+    layer_code: string;
+    zone_id: string;
+    zone_name: string;
+    status: string;
+  }>;
+  all_effective_avoided: boolean;
+}
 export type ThreeViewKind = "top" | "front" | "side";
 export type CaptureViewTab = "top" | "front" | "side" | "preview3d" | "scan";
 export type SideViewKind = "front" | "side";
@@ -573,6 +630,8 @@ export interface LayerSliceMm {
   polyline_mm: [number, number][];
   bezier_segments_mm: BezierSegmentMm[];
   support_blocks?: SupportBlockMm[];
+  no_pressure_zones_applied?: NoPressureZoneAppliedRecord[];
+  has_no_pressure_avoidance?: boolean;
   /** Raw scan-model cross-section outline (before outward gap offset), mm. */
   section_polyline_mm?: [number, number][] | null;
   section_bbox_mm?: BoundingBoxMm | null;
@@ -601,6 +660,8 @@ export interface LayerPlanResult {
   profile_applied?: boolean;
   profile_mode?: "dual_view" | "front_only" | "side_only" | null;
   profile_fallback_reason?: string | null;
+  no_pressure_zones?: NoPressureZoneMm[];
+  no_pressure_zone_avoidance?: NoPressureZoneAvoidanceSummary | null;
   layers: LayerSliceMm[];
   /** Present when layers were sliced from a posed 3D scan mesh. */
   slice_source?: "scan_slice" | null;
@@ -638,6 +699,7 @@ export interface StoredLayerDesign {
   plan: LayerPlanResult | null;
   selected_layer_index?: number | null;
   show_layer_preview?: boolean;
+  no_pressure_zones?: NoPressureZoneMm[];
 }
 
 export interface LayeredDxfLayerSummary {
@@ -648,6 +710,8 @@ export interface LayeredDxfLayerSummary {
   dim_layer: string;
   support_layer?: string | null;
   support_block_count?: number;
+  no_pressure_zone_layer?: string | null;
+  no_pressure_zone_count?: number;
   file_path: string;
   z_start_mm: number;
   z_end_mm: number;
@@ -684,6 +748,7 @@ export interface LayeredDxfExportResult {
   total_raw_vertex_count: number;
   total_decimated_vertex_count: number;
   total_support_block_count?: number;
+  total_no_pressure_zone_count?: number;
   max_chord_error_mm: number;
   max_bbox_error_mm: number;
   layers: LayeredDxfLayerSummary[];
@@ -1550,6 +1615,7 @@ export async function generateJobSheetPdf(params: {
   layerPlan: LayerPlanResult | null;
   nestingResult: NestingResult | null;
   boxDesign?: BoxCalculationResult | null;
+  noPressureZones?: NoPressureZoneMm[] | null;
   offsetMm: number;
   toleranceMm: number;
   chordToleranceMm?: number | null;
@@ -1567,6 +1633,7 @@ export async function generateJobSheetPdf(params: {
     layerPlan: params.layerPlan,
     nestingResult: params.nestingResult,
     boxDesign: params.boxDesign ?? null,
+    noPressureZones: params.noPressureZones ?? null,
     offsetMm: params.offsetMm,
     toleranceMm: params.toleranceMm,
     chordToleranceMm: params.chordToleranceMm ?? null,
@@ -1586,6 +1653,7 @@ export async function exportOutsourcePackage(params: {
   layerPlan: LayerPlanResult | null;
   nestingResult: NestingResult | null;
   boxDesign?: BoxCalculationResult | null;
+  noPressureZones?: NoPressureZoneMm[] | null;
   offsetMm: number;
   toleranceMm: number;
   chordToleranceMm?: number | null;
@@ -1603,6 +1671,7 @@ export async function exportOutsourcePackage(params: {
     layerPlan: params.layerPlan,
     nestingResult: params.nestingResult,
     boxDesign: params.boxDesign ?? null,
+    noPressureZones: params.noPressureZones ?? null,
     offsetMm: params.offsetMm,
     toleranceMm: params.toleranceMm,
     chordToleranceMm: params.chordToleranceMm ?? null,
@@ -1621,6 +1690,7 @@ export async function generateLayerPlan(params: {
   profileLayerScales?: ProfileLayerScale[] | null;
   profileMode?: "dual_view" | "front_only" | "side_only" | null;
   profileFallbackReason?: string | null;
+  noPressureZones?: NoPressureZoneMm[] | null;
 }): Promise<LayerPlanResult> {
   return invoke<LayerPlanResult>("generate_layer_plan", {
     basePolylineMm: params.basePolylineMm,
@@ -1632,6 +1702,7 @@ export async function generateLayerPlan(params: {
     profileLayerScales: params.profileLayerScales ?? null,
     profileMode: params.profileMode ?? null,
     profileFallbackReason: params.profileFallbackReason ?? null,
+    noPressureZones: params.noPressureZones ?? null,
   });
 }
 
@@ -2791,6 +2862,7 @@ export interface MultiNestedDxfExportResult {
   total_raw_vertex_count: number;
   total_decimated_vertex_count: number;
   total_support_block_count?: number;
+  total_no_pressure_zone_count?: number;
   max_chord_error_mm: number;
   has_unfinalized_tasks: boolean;
 }

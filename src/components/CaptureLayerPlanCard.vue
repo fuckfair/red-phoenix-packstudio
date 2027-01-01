@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import ActionButton from "./ActionButton.vue";
+import { isZoneAppliedInLayerPlan } from "../lib/noPressureZones";
 import { isLegacySlicePolicyNote } from "../lib/slicingWarnings";
 import type {
   CaptureViewTab,
@@ -11,6 +12,9 @@ import type {
   MaterialProfile,
   MaterialStatus,
   MaterialType,
+  NoPressureZoneLayerScope,
+  NoPressureZoneMm,
+  NoPressureZoneShape,
   SupportBlockMm,
   SupportBlockShape,
 } from "../lib/tauri";
@@ -45,6 +49,11 @@ const SCALE_SOURCE_LABELS: Record<LayerScaleSource, string> = {
 const SUPPORT_SHAPE_LABELS: Record<SupportBlockShape, string> = {
   rect: "矩形",
   circle: "圆形",
+  polygon: "多边形",
+};
+
+const NO_PRESSURE_SHAPE_LABELS: Record<NoPressureZoneShape, string> = {
+  rect: "矩形",
   polygon: "多边形",
 };
 
@@ -83,10 +92,26 @@ const props = withDefaults(
     layerDraftValues: Record<number, LayerDraftEntry>;
     activeLayerSupportBlocks: SupportBlockMm[];
     selectedSupportId: string | null;
+    noPressureZones?: NoPressureZoneMm[];
+    selectedNoPressureZoneId?: string | null;
+    noPressureDrawMode?: NoPressureZoneShape | null;
+    noPressureRedrawZoneId?: string | null;
+    noPressureDraftPolyPointCount?: number;
+    isNoPressureZonesStale?: boolean;
+    canDrawNoPressureZone?: boolean;
+    showNoPressurePanel?: boolean;
   }>(),
   {
     title: "5. 分层内衬方案（mm）",
     subtitle: "",
+    noPressureZones: () => [],
+    selectedNoPressureZoneId: null,
+    noPressureDrawMode: null,
+    noPressureRedrawZoneId: null,
+    noPressureDraftPolyPointCount: 0,
+    isNoPressureZonesStale: false,
+    canDrawNoPressureZone: false,
+    showNoPressurePanel: true,
   }
 );
 
@@ -125,11 +150,43 @@ const emit = defineEmits<{
     }
   ): void;
   (e: "add-polygon-vertex", supportId: string): void;
+  (e: "start-draw-no-pressure", payload: { shape: NoPressureZoneShape; redrawZoneId?: string | null }): void;
+  (e: "finish-draw-no-pressure-polygon"): void;
+  (e: "cancel-draw-no-pressure"): void;
+  (e: "select-no-pressure-zone", zoneId: string): void;
+  (e: "remove-no-pressure-zone", zoneId: string): void;
+  (
+    e: "update-no-pressure-zone",
+    payload: {
+      zoneId: string;
+      field: "name" | "notes" | "clearance_mm" | "layer_scope" | "layer_indices";
+      value: string | number | NoPressureZoneLayerScope | number[];
+    }
+  ): void;
 }>();
 
 const filteredScanPlanWarnings = computed<string[]>(() =>
   (props.layerPlan?.warnings ?? []).filter((w) => !isLegacySlicePolicyNote(w))
 );
+
+const availableNoPressureLayerIndices = computed<number[]>(() => {
+  const count = props.layerPlan?.layer_count ?? (props.predictedLayerSummary.valid ? props.predictedLayerSummary.layerCount : 0);
+  return Array.from({ length: Math.max(0, count) }, (_, i) => i + 1);
+});
+
+function toggleZoneLayerIndex(zone: NoPressureZoneMm, layerIndex: number): void {
+  const current = new Set(zone.layer_indices ?? []);
+  if (current.has(layerIndex)) {
+    current.delete(layerIndex);
+  } else {
+    current.add(layerIndex);
+  }
+  emit("update-no-pressure-zone", {
+    zoneId: zone.id,
+    field: "layer_indices",
+    value: Array.from(current).sort((a, b) => a - b),
+  });
+}
 
 function onNumInput(
   layerIndex: number,
@@ -342,6 +399,283 @@ function onNumInput(
         </div>
       </div>
 
+      <!-- No-Pressure Zone Avoidance Designer (Photo mode only) -->
+      <div
+        v-if="showNoPressurePanel"
+        class="npz-card"
+        data-testid="no-pressure-zone-panel"
+      >
+        <div class="npz-head">
+          <div>
+            <strong>禁压区避让（保护易损部位）</strong>
+            <span class="layer-table-sub">在俯视轮廓上框选不可受压区域，生成分层时自动留出避让间隙</span>
+          </div>
+          <span
+            v-if="noPressureZones.length > 0"
+            :class="isNoPressureZonesStale ? 'pill-warn' : 'pill-ok'"
+            data-testid="npz-count-pill"
+          >
+            已标记 {{ noPressureZones.length }} 处
+          </span>
+          <span v-else class="pill-neutral">未设置</span>
+        </div>
+
+        <div class="npz-draw-row">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="noPressureDrawMode === 'rect' && !noPressureRedrawZoneId ? 'btn-primary' : 'btn-subtle'"
+            data-testid="npz-draw-rect-btn"
+            :disabled="!canDrawNoPressureZone || isTaskLocked || generatingLayers"
+            @click="
+              noPressureDrawMode === 'rect' && !noPressureRedrawZoneId
+                ? emit('cancel-draw-no-pressure')
+                : emit('start-draw-no-pressure', { shape: 'rect', redrawZoneId: null })
+            "
+          >
+            {{
+              noPressureDrawMode === "rect" && !noPressureRedrawZoneId
+                ? "正在矩形框选（点此取消）"
+                : "+ 矩形框选禁压区"
+            }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="noPressureDrawMode === 'polygon' && !noPressureRedrawZoneId ? 'btn-primary' : 'btn-subtle'"
+            data-testid="npz-draw-poly-btn"
+            :disabled="!canDrawNoPressureZone || isTaskLocked || generatingLayers"
+            @click="
+              noPressureDrawMode === 'polygon' && !noPressureRedrawZoneId
+                ? emit('cancel-draw-no-pressure')
+                : emit('start-draw-no-pressure', { shape: 'polygon', redrawZoneId: null })
+            "
+          >
+            {{
+              noPressureDrawMode === "polygon" && !noPressureRedrawZoneId
+                ? "正在绘制多边形（点此取消）"
+                : "+ 多边形绘制禁压区"
+            }}
+          </button>
+        </div>
+
+        <div v-if="noPressureDrawMode" class="npz-drawing-tip" data-testid="npz-drawing-tip">
+          <span v-if="noPressureDrawMode === 'rect'">
+            {{
+              noPressureRedrawZoneId
+                ? "请在左侧俯视图上按住并拖动，重新框选该禁压区的矩形范围。"
+                : "请在左侧俯视图上按住并拖动，框选不可受压的矩形范围。"
+            }}
+          </span>
+          <span v-else>
+            请在左侧俯视图上依次点击标出多边形各角点（已点 {{ noPressureDraftPolyPointCount }} 个），双击或点击下方按钮完成绘制。
+          </span>
+          <div class="npz-drawing-actions">
+            <button
+              v-if="noPressureDrawMode === 'polygon'"
+              type="button"
+              class="btn btn-xs btn-primary"
+              data-testid="npz-finish-poly-btn"
+              :disabled="noPressureDraftPolyPointCount < 3"
+              @click="emit('finish-draw-no-pressure-polygon')"
+            >
+              完成绘制（{{ noPressureDraftPolyPointCount }} 点）
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-subtle"
+              data-testid="npz-cancel-draw-btn"
+              @click="emit('cancel-draw-no-pressure')"
+            >
+              取消绘制
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="isNoPressureZonesStale && noPressureZones.length > 0"
+          class="quality-alert quality-alert-warn"
+          data-testid="npz-stale-banner"
+        >
+          <span>禁压区设置已更新，尚未重新生成分层；生成后生效层将自动避让，否则导出前会提醒确认。</span>
+        </div>
+
+        <div v-if="noPressureZones.length === 0" class="npz-empty-hint">
+          暂无禁压区。适用于易损彩绘、鎏金、薄胎口沿或突出耳饰等不可与泡棉直接接触的部位。
+        </div>
+
+        <div v-else class="npz-list" data-testid="npz-list">
+          <div
+            v-for="zone in noPressureZones"
+            :key="zone.id"
+            class="npz-item-card"
+            :class="{ active: selectedNoPressureZoneId === zone.id }"
+            :data-testid="`npz-item-${zone.id}`"
+            @click="emit('select-no-pressure-zone', zone.id)"
+          >
+            <div class="npz-item-top">
+              <div class="npz-item-id">
+                <span class="npz-shape-pill">{{ NO_PRESSURE_SHAPE_LABELS[zone.shape] }}</span>
+                <input
+                  type="text"
+                  class="npz-name-input"
+                  :value="zone.name"
+                  :disabled="isTaskLocked"
+                  aria-label="禁压区名称"
+                  :data-testid="`npz-name-${zone.id}`"
+                  @click.stop
+                  @input="
+                    emit('update-no-pressure-zone', {
+                      zoneId: zone.id,
+                      field: 'name',
+                      value: ($event.target as HTMLInputElement).value,
+                    })
+                  "
+                />
+              </div>
+              <div class="npz-item-actions" @click.stop>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-subtle"
+                  :disabled="!canDrawNoPressureZone || isTaskLocked || generatingLayers"
+                  :data-testid="`npz-redraw-${zone.id}`"
+                  @click="emit('start-draw-no-pressure', { shape: zone.shape, redrawZoneId: zone.id })"
+                >
+                  重新绘制
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-subtle btn-danger-text"
+                  :disabled="isTaskLocked || generatingLayers"
+                  :data-testid="`npz-delete-${zone.id}`"
+                  @click="emit('remove-no-pressure-zone', zone.id)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+
+            <div class="npz-item-status-row">
+              <span class="npz-geom-summary">
+                范围 {{ (zone.width_mm ?? 0).toFixed(1) }} × {{ (zone.height_mm ?? 0).toFixed(1) }} mm
+                · 中心 ({{ (zone.center_x_mm ?? 0).toFixed(1) }}, {{ (zone.center_y_mm ?? 0).toFixed(1) }})
+              </span>
+              <span
+                class="npz-status-tag"
+                :class="`tone-${isZoneAppliedInLayerPlan(zone, layerPlan).tone}`"
+                :data-testid="`npz-status-${zone.id}`"
+              >
+                {{ isZoneAppliedInLayerPlan(zone, layerPlan).label }}
+              </span>
+            </div>
+
+            <div class="npz-item-controls" @click.stop>
+              <label class="npz-field-inline">
+                <span>避让间隙</span>
+                <div class="mini-unit-box">
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    :value="zone.clearance_mm"
+                    :disabled="isTaskLocked"
+                    :data-testid="`npz-clearance-${zone.id}`"
+                    @input="
+                      emit('update-no-pressure-zone', {
+                        zoneId: zone.id,
+                        field: 'clearance_mm',
+                        value: Math.max(0, Math.min(100, Number(($event.target as HTMLInputElement).value) || 0)),
+                      })
+                    "
+                  />
+                  <span>mm</span>
+                </div>
+              </label>
+
+              <div class="npz-scope-group" role="group" aria-label="禁压区生效层范围">
+                <button
+                  type="button"
+                  class="npz-scope-btn"
+                  :class="{ active: zone.layer_scope === 'all' }"
+                  :disabled="isTaskLocked"
+                  :data-testid="`npz-scope-all-${zone.id}`"
+                  @click="
+                    emit('update-no-pressure-zone', {
+                      zoneId: zone.id,
+                      field: 'layer_scope',
+                      value: 'all',
+                    })
+                  "
+                >
+                  全部层生效
+                </button>
+                <button
+                  type="button"
+                  class="npz-scope-btn"
+                  :class="{ active: zone.layer_scope === 'specific' }"
+                  :disabled="isTaskLocked"
+                  :data-testid="`npz-scope-specific-${zone.id}`"
+                  @click="
+                    emit('update-no-pressure-zone', {
+                      zoneId: zone.id,
+                      field: 'layer_scope',
+                      value: 'specific',
+                    })
+                  "
+                >
+                  仅以下层生效
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="zone.layer_scope === 'specific'"
+              class="npz-layer-picker"
+              :data-testid="`npz-layer-picker-${zone.id}`"
+              @click.stop
+            >
+              <span class="npz-layer-picker-label">选择生效层：</span>
+              <div v-if="availableNoPressureLayerIndices.length > 0" class="npz-layer-chips">
+                <label
+                  v-for="lIdx in availableNoPressureLayerIndices"
+                  :key="`${zone.id}-l-${lIdx}`"
+                  class="npz-layer-chip"
+                  :class="{ selected: (zone.layer_indices ?? []).includes(lIdx) }"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="(zone.layer_indices ?? []).includes(lIdx)"
+                    :disabled="isTaskLocked"
+                    :data-testid="`npz-layer-check-${zone.id}-L${lIdx}`"
+                    @change="toggleZoneLayerIndex(zone, lIdx)"
+                  />
+                  <span>L{{ lIdx }}</span>
+                </label>
+              </div>
+              <span v-else class="layer-table-sub">请先输入有效的器物高度与板厚</span>
+            </div>
+
+            <input
+              type="text"
+              class="npz-note-input"
+              placeholder="保护说明（例如：口沿彩绘易脱落，不可受压）"
+              :value="zone.notes ?? ''"
+              :disabled="isTaskLocked"
+              :data-testid="`npz-note-${zone.id}`"
+              @click.stop
+              @input="
+                emit('update-no-pressure-zone', {
+                  zoneId: zone.id,
+                  field: 'notes',
+                  value: ($event.target as HTMLInputElement).value,
+                })
+              "
+            />
+          </div>
+        </div>
+      </div>
+
       <div class="btn-row">
         <ActionButton
           type="button"
@@ -426,6 +760,13 @@ function onNumInput(
                   class="support-count-badge"
                 >
                   支撑 {{ layer.support_blocks.length }}
+                </span>
+                <span
+                  v-if="layer.has_no_pressure_avoidance"
+                  class="npz-layer-badge"
+                  :data-testid="`layer-npz-badge-${layer.layer_code}`"
+                >
+                  禁压避让
                 </span>
                 <span class="layer-z-range">
                   Z {{ layer.z_start_mm.toFixed(0) }}–{{ layer.z_end_mm.toFixed(0) }}mm
@@ -1213,5 +1554,265 @@ function onNumInput(
   border-radius: var(--radius-xs);
   background: var(--bg-input);
   color: var(--text-primary);
+}
+
+.npz-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+}
+
+.npz-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.npz-head strong {
+  display: block;
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+}
+
+.npz-draw-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.npz-drawing-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-strong);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.npz-drawing-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.npz-empty-hint {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-xs);
+  padding: 7px 9px;
+  line-height: 1.45;
+}
+
+.npz-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.npz-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--warn-border);
+  cursor: pointer;
+}
+
+.npz-item-card.active {
+  border-color: #ea580c;
+  box-shadow: 0 0 0 1px rgba(234, 88, 12, 0.25);
+}
+
+.npz-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.npz-item-id {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 110px;
+}
+
+.npz-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.npz-shape-pill {
+  font-size: 10px;
+  font-weight: 700;
+  color: #c2410c;
+  background: #ffedd5;
+  border: 1px solid #fdba74;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+}
+
+.npz-name-input {
+  flex: 1;
+  min-width: 72px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+
+.npz-item-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.npz-geom-summary {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.npz-status-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.npz-status-tag.tone-ok {
+  background: var(--ok-soft);
+  color: var(--ok-strong);
+  border: 1px solid var(--ok-border);
+}
+
+.npz-status-tag.tone-warn {
+  background: var(--warn-soft);
+  color: var(--warn-strong);
+  border: 1px solid var(--warn-border);
+}
+
+.npz-item-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.npz-field-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.npz-field-inline .mini-unit-box {
+  width: 82px;
+}
+
+.npz-scope-group {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+
+.npz-scope-btn {
+  appearance: none;
+  border: 0;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.npz-scope-btn.active {
+  background: #ea580c;
+  color: #fff;
+  font-weight: 600;
+}
+
+.npz-layer-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.npz-layer-picker-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.npz-layer-chips {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.npz-layer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.npz-layer-chip.selected {
+  border-color: #ea580c;
+  background: #ffedd5;
+  color: #9a3412;
+  font-weight: 600;
+}
+
+.npz-note-input {
+  width: 100%;
+  font-size: var(--text-xs);
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  box-sizing: border-box;
+}
+
+.npz-layer-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: #ffedd5;
+  color: #9a3412;
+  border: 1px solid #fdba74;
+  font-weight: 600;
 }
 </style>
