@@ -1309,6 +1309,24 @@ fn resolve_optional_orientation_for_report(
     task_orientation_record_value(&task)
 }
 
+fn resolve_optional_no_pressure_zones_for_report(
+    project_id: Option<i64>,
+    explicit_zones: Option<Value>,
+    database: &DatabaseState,
+) -> Option<Value> {
+    if explicit_zones.is_some() {
+        return explicit_zones;
+    }
+    let pid = project_id?;
+    let project = database.get_capture_project(pid).ok()?;
+    project
+        .layer_design_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("no_pressure_zones").cloned())
+        .filter(|v| v.is_array())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn generate_job_sheet_pdf(
@@ -1322,6 +1340,7 @@ async fn generate_job_sheet_pdf(
     layer_plan: Option<Value>,
     nesting_result: Option<Value>,
     box_design: Option<Value>,
+    no_pressure_zones: Option<Value>,
     offset_mm: f64,
     tolerance_mm: f64,
     chord_tolerance_mm: Option<f64>,
@@ -1338,6 +1357,8 @@ async fn generate_job_sheet_pdf(
             resolve_optional_box_design_for_report(project_id, box_design, &database);
         let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
         let resolved_orientation = resolve_optional_orientation_for_report(project_id, &database);
+        let resolved_np_zones =
+            resolve_optional_no_pressure_zones_for_report(project_id, no_pressure_zones, &database);
         sidecar.generate_job_sheet_pdf(
             &output_path,
             &task_code,
@@ -1352,6 +1373,7 @@ async fn generate_job_sheet_pdf(
             resolved_box.as_ref(),
             resolved_cost.as_ref(),
             resolved_orientation.as_ref(),
+            resolved_np_zones.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
@@ -1375,6 +1397,7 @@ async fn export_outsource_package(
     layer_plan: Option<Value>,
     nesting_result: Option<Value>,
     box_design: Option<Value>,
+    no_pressure_zones: Option<Value>,
     offset_mm: f64,
     tolerance_mm: f64,
     chord_tolerance_mm: Option<f64>,
@@ -1391,6 +1414,8 @@ async fn export_outsource_package(
             resolve_optional_box_design_for_report(project_id, box_design, &database);
         let resolved_cost = resolve_optional_material_cost_for_report(project_id, &database);
         let resolved_orientation = resolve_optional_orientation_for_report(project_id, &database);
+        let resolved_np_zones =
+            resolve_optional_no_pressure_zones_for_report(project_id, no_pressure_zones, &database);
         sidecar.export_outsource_package(
             &output_path,
             &task_code,
@@ -1405,6 +1430,7 @@ async fn export_outsource_package(
             resolved_box.as_ref(),
             resolved_cost.as_ref(),
             resolved_orientation.as_ref(),
+            resolved_np_zones.as_ref(),
             offset_mm,
             tolerance_mm,
             chord_tolerance_mm,
@@ -1701,13 +1727,19 @@ async fn export_task_job_sheet_pdf(
             .contour_result_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
-        let layer_plan: Option<Value> = detail
+        let layer_design_val: Option<Value> = detail
             .project
             .layer_design_json
             .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let layer_plan: Option<Value> = layer_design_val
+            .as_ref()
             .and_then(|v| v.get("plan").cloned())
             .filter(|v| !v.is_null());
+        let no_pressure_zones: Option<Value> = layer_design_val
+            .as_ref()
+            .and_then(|v| v.get("no_pressure_zones").cloned())
+            .filter(|v| v.is_array());
         let nesting_result: Option<Value> = detail
             .project
             .nesting_design_json
@@ -1745,6 +1777,7 @@ async fn export_task_job_sheet_pdf(
             box_design.as_ref(),
             cost_val.as_ref(),
             orientation_val.as_ref(),
+            no_pressure_zones.as_ref(),
             detail.project.offset_mm,
             detail.project.tolerance_mm,
             Some(0.1),
@@ -2109,6 +2142,7 @@ async fn generate_layer_plan(
     profile_layer_scales: Option<Value>,
     profile_mode: Option<String>,
     profile_fallback_reason: Option<String>,
+    no_pressure_zones: Option<Value>,
     sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<Value, String> {
     let sidecar = sidecar.inner().clone();
@@ -2123,6 +2157,7 @@ async fn generate_layer_plan(
             profile_layer_scales.as_ref(),
             profile_mode.as_deref(),
             profile_fallback_reason.as_deref(),
+            no_pressure_zones.as_ref(),
         )
     })
     .await
@@ -4787,7 +4822,7 @@ mod tests {
             .collect();
 
         let layer_plan = sidecar
-            .generate_layer_plan(&base_poly, 90.0, 30.0, 4.0, 0.5, None, None, None, None)
+            .generate_layer_plan(&base_poly, 90.0, 30.0, 4.0, 0.5, None, None, None, None, None)
             .expect("generate layer plan");
         let nesting = sidecar
             .nest_layers(&layer_plan["layers"], 1200.0, 1000.0, 10.0, 10.0, 0.2, true, None)
@@ -5452,6 +5487,7 @@ os._exit(137)
                 None,
                 None,
                 cost_val.as_ref(),
+                None,
                 None,
                 2.0,
                 0.5,

@@ -1213,6 +1213,61 @@ def check_design_rationality(payload: Mapping[str, Any], thresholds: Mapping[str
                 }
             )
 
+    # No-pressure zone avoidance check: emit a yellow card when any configured
+    # no-pressure zone has an effective layer that is not regenerated, missed
+    # the layer contour, or failed coverage verification.
+    raw_np_zones = payload.get("no_pressure_zones")
+    if raw_np_zones is None and isinstance(payload.get("layer_plan"), Mapping):
+        raw_np_zones = payload["layer_plan"].get("no_pressure_zones")
+    if raw_np_zones:
+        from .no_pressure import evaluate_no_pressure_zone_compliance
+
+        np_layers = payload.get("no_pressure_layers")
+        if np_layers is None and isinstance(payload.get("layer_plan"), Mapping):
+            np_layers = payload["layer_plan"].get("layers")
+        if np_layers is None:
+            # Fallback to contours list when callers only pass contours (preserving layer_index/applied)
+            np_layers = [
+                {
+                    "layer_index": c.get("layer_index", pos),
+                    "layer_code": c.get("layer_code") or c.get("label") or f"L{pos}",
+                    "polyline_mm": c.get("polyline_mm") or [],
+                    "no_pressure_zones_applied": c.get("no_pressure_zones_applied") or [],
+                }
+                for pos, c in enumerate(payload.get("contours") or [], start=1)
+                if isinstance(c, Mapping)
+            ]
+        np_tol = float(payload.get("tolerance_mm") or 0.5)
+        try:
+            np_report = evaluate_no_pressure_zone_compliance(
+                raw_zones=raw_np_zones,
+                layers=np_layers,
+                layer_plan=payload.get("layer_plan") if isinstance(payload.get("layer_plan"), Mapping) else None,
+                tolerance_mm=np_tol,
+            )
+            if np_report["has_zones"] and not np_report["passed"]:
+                items.append(
+                    {
+                        "code": "no_pressure_zone_unavoided",
+                        "severity": "yellow",
+                        "title": "禁压区存在未完成避让的生效层",
+                        "message": np_report["summary_message"],
+                        "measured_mm": None,
+                        "threshold_mm": None,
+                    }
+                )
+        except ValueError as exc:
+            items.append(
+                {
+                    "code": "no_pressure_zone_unavoided",
+                    "severity": "yellow",
+                    "title": "禁压区数据需核对",
+                    "message": f"禁压区检查发现异常：{exc}。建议检查后重新生成分层；确认并填写理由后可放行并留痕。",
+                    "measured_mm": None,
+                    "threshold_mm": None,
+                }
+            )
+
     red = [item for item in items if item["severity"] == "red"]
     yellow = [item for item in items if item["severity"] == "yellow"]
     return {

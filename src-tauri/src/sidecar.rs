@@ -676,6 +676,7 @@ impl SidecarManager {
         profile_layer_scales: Option<&Value>,
         profile_mode: Option<&str>,
         profile_fallback_reason: Option<&str>,
+        no_pressure_zones: Option<&Value>,
     ) -> Result<Value, String> {
         self.call(
             "generate_layer_plan",
@@ -689,6 +690,7 @@ impl SidecarManager {
                 "profile_layer_scales": profile_layer_scales,
                 "profile_mode": profile_mode,
                 "profile_fallback_reason": profile_fallback_reason,
+                "no_pressure_zones": no_pressure_zones,
             })),
         )
     }
@@ -933,6 +935,7 @@ impl SidecarManager {
         box_design: Option<&Value>,
         material_cost: Option<&Value>,
         orientation_record: Option<&Value>,
+        no_pressure_zones: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -953,6 +956,7 @@ impl SidecarManager {
             "box_design": box_design,
             "material_cost": material_cost,
             "orientation_record": orientation_record,
+            "no_pressure_zones": no_pressure_zones,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -980,6 +984,7 @@ impl SidecarManager {
         box_design: Option<&Value>,
         material_cost: Option<&Value>,
         orientation_record: Option<&Value>,
+        no_pressure_zones: Option<&Value>,
         offset_mm: f64,
         tolerance_mm: f64,
         chord_tolerance_mm: Option<f64>,
@@ -1000,6 +1005,7 @@ impl SidecarManager {
             "box_design": box_design,
             "material_cost": material_cost,
             "orientation_record": orientation_record,
+            "no_pressure_zones": no_pressure_zones,
             "offset_mm": offset_mm,
             "tolerance_mm": tolerance_mm,
             "calibration_mode": calibration_mode,
@@ -1527,7 +1533,7 @@ mod tests {
             { "layer_index": 3, "scale_ratio": 0.9, "offset_mm": 3.0 },
         ]);
         let layer_plan = manager
-            .generate_layer_plan(&base_pts, 90.0, 30.0, 5.0, 0.5, Some(&layer_overrides), None, None, None)
+            .generate_layer_plan(&base_pts, 90.0, 30.0, 5.0, 0.5, Some(&layer_overrides), None, None, None, None)
             .expect("generate_layer_plan should succeed");
         assert_eq!(layer_plan["layer_count"].as_u64(), Some(3));
         let layers_arr = layer_plan["layers"].as_array().expect("layers array");
@@ -1640,6 +1646,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 5.0,
                 0.5,
                 Some(0.1),
@@ -1668,6 +1675,7 @@ mod tests {
                 Some(&eq_val),
                 Some(&layer_plan),
                 Some(&nested),
+                None,
                 None,
                 None,
                 None,

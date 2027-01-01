@@ -20,6 +20,11 @@ import TaskScanModelPanel from "./TaskScanModelPanel.vue";
 import VisualHull3DPreview from "./VisualHull3DPreview.vue";
 import { isTaskRunning, runAsyncTask } from "../lib/asyncTask";
 import {
+  computeZoneBoundsMm,
+  hasStaleNoPressureZones,
+  normalizeRectPointsMm,
+} from "../lib/noPressureZones";
+import {
   autoCalibrateCapturePhoto,
   calibrateCaptureScale,
   createCalibrationPreset,
@@ -79,6 +84,9 @@ import {
   type LayerScaleSource,
   type LayerSliceMm,
   type LayeredDxfExportResult,
+  type NoPressureZoneLayerScope,
+  type NoPressureZoneMm,
+  type NoPressureZoneShape,
   type MarkerPadsPdfResult,
   type MaterialProfile,
   type NestedDxfExportResult,
@@ -276,6 +284,13 @@ const artifactHeightMm = ref<number>(90);
 const sheetThicknessMm = ref<number>(30);
 const layerExportMode = ref<LayerExportMode>("multi_layer");
 const layerPlan = ref<LayerPlanResult | null>(null);
+const noPressureZones = ref<NoPressureZoneMm[]>([]);
+const selectedNoPressureZoneId = ref<string | null>(null);
+const noPressureDrawMode = ref<NoPressureZoneShape | null>(null);
+const noPressureRedrawZoneId = ref<string | null>(null);
+const noPressureDraftPointsMm = ref<[number, number][]>([]);
+const noPressureRectStartMm = ref<[number, number] | null>(null);
+const noPressureRectCurrentMm = ref<[number, number] | null>(null);
 const selectedLayerIndex = ref<number | null>(null);
 const showLayerPreview = ref<boolean>(true);
 const generatingLayers = ref<boolean>(false);
@@ -379,6 +394,10 @@ type DragState =
       pointerId: number;
       supportId: string;
       vertexIndex: number;
+    }
+  | {
+      kind: "npz-rect";
+      pointerId: number;
     };
 
 const dragState = ref<DragState>({ kind: "none" });
@@ -713,6 +732,53 @@ const canGenerateLayers = computed<boolean>(() =>
       !generatingLayers.value
   )
 );
+
+const canDrawNoPressureZone = computed<boolean>(() =>
+  Boolean(
+    captureMode.value === "photo" &&
+      !isScanSlicePlan.value &&
+      contourResult.value &&
+      contourResult.value.base_contour.polyline_mm.length >= 3 &&
+      pxPerMm.value &&
+      pxPerMm.value > 0 &&
+      !isTaskLocked.value
+  )
+);
+
+const isNoPressureZonesStale = computed<boolean>(() =>
+  hasStaleNoPressureZones(noPressureZones.value, layerPlan.value)
+);
+
+const noPressureOverlayPolys = computed(() => {
+  const scale = contourResult.value?.px_per_mm ?? pxPerMm.value;
+  if (!scale || scale <= 0) return [];
+  return noPressureZones.value.map((zone) => ({
+    id: zone.id,
+    name: zone.name,
+    selected: zone.id === selectedNoPressureZoneId.value,
+    points: zone.points_mm.map(([x, y]) => `${(x * scale).toFixed(2)},${(y * scale).toFixed(2)}`).join(" "),
+  }));
+});
+
+const noPressureDraftSvgPoints = computed<string>(() => {
+  const scale = contourResult.value?.px_per_mm ?? pxPerMm.value;
+  if (!scale || scale <= 0) return "";
+  if (noPressureDrawMode.value === "rect" && noPressureRectStartMm.value && noPressureRectCurrentMm.value) {
+    const rect = normalizeRectPointsMm(
+      noPressureRectStartMm.value[0],
+      noPressureRectStartMm.value[1],
+      noPressureRectCurrentMm.value[0],
+      noPressureRectCurrentMm.value[1]
+    );
+    return rect.points_mm.map(([x, y]) => `${(x * scale).toFixed(2)},${(y * scale).toFixed(2)}`).join(" ");
+  }
+  if (noPressureDrawMode.value === "polygon" && noPressureDraftPointsMm.value.length > 0) {
+    return noPressureDraftPointsMm.value
+      .map(([x, y]) => `${(x * scale).toFixed(2)},${(y * scale).toFixed(2)}`)
+      .join(" ");
+  }
+  return "";
+});
 
 const canExportLayeredDxf = computed<boolean>(() =>
   Boolean(
@@ -1517,6 +1583,33 @@ function onViewportPointerDown(event: PointerEvent): void {
   if (event.button !== 0 && event.button !== 1) return;
   const el = viewportRef.value;
   if (!el) return;
+
+  if (noPressureDrawMode.value && event.button === 0 && canDrawNoPressureZone.value) {
+    const imgPt = clientToImagePx(event.clientX, event.clientY);
+    const mmPt = imgPt ? imagePxToMm(clampToImage(imgPt)) : null;
+    if (!mmPt) return;
+    event.preventDefault();
+    el.setPointerCapture(event.pointerId);
+    if (noPressureDrawMode.value === "rect") {
+      noPressureRectStartMm.value = mmPt;
+      noPressureRectCurrentMm.value = mmPt;
+      dragState.value = { kind: "npz-rect", pointerId: event.pointerId };
+      return;
+    }
+    const last = noPressureDraftPointsMm.value[noPressureDraftPointsMm.value.length - 1];
+    const isDouble =
+      event.detail >= 2 ||
+      (last !== undefined && Math.hypot(mmPt[0] - last[0], mmPt[1] - last[1]) < 0.4);
+    if (isDouble && noPressureDraftPointsMm.value.length >= 3) {
+      finishDrawNoPressurePolygon();
+      dragState.value = { kind: "none" };
+      return;
+    }
+    noPressureDraftPointsMm.value = [...noPressureDraftPointsMm.value, mmPt];
+    dragState.value = { kind: "none" };
+    return;
+  }
+
   el.setPointerCapture(event.pointerId);
   dragState.value = {
     kind: "pan-or-click",
@@ -1654,6 +1747,9 @@ function onViewportPointerMove(event: PointerEvent): void {
       nextNodes[drag.nodeIndex] = [xMm, yMm];
       draggingNodePointsMm.value = nextNodes;
     }
+  } else if (drag.kind === "npz-rect" && imgPt) {
+    const mmPt = imagePxToMm(clampToImage(imgPt));
+    if (mmPt) noPressureRectCurrentMm.value = mmPt;
   } else if (drag.kind === "support-move" && imgPt && contourResult.value) {
     const scale = contourResult.value.px_per_mm;
     const curX = imgPt[0] / scale;
@@ -1703,6 +1799,22 @@ function onViewportPointerUp(event: PointerEvent): void {
   const el = viewportRef.value;
   if (el && el.hasPointerCapture(event.pointerId)) {
     el.releasePointerCapture(event.pointerId);
+  }
+
+  if (drag.kind === "npz-rect") {
+    if (noPressureRectStartMm.value && noPressureRectCurrentMm.value) {
+      const rect = normalizeRectPointsMm(
+        noPressureRectStartMm.value[0],
+        noPressureRectStartMm.value[1],
+        noPressureRectCurrentMm.value[0],
+        noPressureRectCurrentMm.value[1]
+      );
+      commitNoPressureZone("rect", rect.points_mm);
+    } else {
+      noPressureRectStartMm.value = null;
+      noPressureRectCurrentMm.value = null;
+    }
+    return;
   }
 
   if (
@@ -1892,8 +2004,127 @@ function serializeLayerDesign(): string | null {
     plan: layerPlan.value,
     selected_layer_index: selectedLayerIndex.value,
     show_layer_preview: showLayerPreview.value,
+    no_pressure_zones: noPressureZones.value,
   };
   return JSON.stringify(payload);
+}
+
+function imagePxToMm(imgPt: [number, number]): [number, number] | null {
+  const scale = contourResult.value?.px_per_mm ?? pxPerMm.value;
+  if (!scale || scale <= 0) return null;
+  return [Number((imgPt[0] / scale).toFixed(3)), Number((imgPt[1] / scale).toFixed(3))];
+}
+
+function cancelNoPressureDrawing(): void {
+  noPressureDrawMode.value = null;
+  noPressureRedrawZoneId.value = null;
+  noPressureDraftPointsMm.value = [];
+  noPressureRectStartMm.value = null;
+  noPressureRectCurrentMm.value = null;
+}
+
+function nextNoPressureZoneId(): string {
+  return `npz-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function commitNoPressureZone(shape: NoPressureZoneShape, points: [number, number][]): void {
+  if (points.length < 3) return;
+  const bounds = computeZoneBoundsMm(points);
+  if (bounds.width_mm < 0.5 || bounds.height_mm < 0.5) return;
+  const redrawId = noPressureRedrawZoneId.value;
+  if (redrawId) {
+    noPressureZones.value = noPressureZones.value.map((zone) =>
+      zone.id === redrawId
+        ? {
+            ...zone,
+            shape,
+            points_mm: points,
+            ...bounds,
+          }
+        : zone
+    );
+    selectedNoPressureZoneId.value = redrawId;
+  } else {
+    const zone: NoPressureZoneMm = {
+      id: nextNoPressureZoneId(),
+      name: `禁压区 ${noPressureZones.value.length + 1}`,
+      notes: "",
+      shape,
+      clearance_mm: 5,
+      layer_scope: "all",
+      layer_indices: [],
+      points_mm: points,
+      ...bounds,
+    };
+    noPressureZones.value = [...noPressureZones.value, zone];
+    selectedNoPressureZoneId.value = zone.id;
+  }
+  cancelNoPressureDrawing();
+  scheduleAutoSave();
+}
+
+function startDrawNoPressure(payload: { shape: NoPressureZoneShape; redrawZoneId?: string | null }): void {
+  if (!canDrawNoPressureZone.value) return;
+  activeView.value = "top";
+  noPressureDrawMode.value = payload.shape;
+  noPressureRedrawZoneId.value = payload.redrawZoneId ?? null;
+  noPressureDraftPointsMm.value = [];
+  noPressureRectStartMm.value = null;
+  noPressureRectCurrentMm.value = null;
+}
+
+function finishDrawNoPressurePolygon(): void {
+  if (noPressureDrawMode.value !== "polygon") return;
+  if (noPressureDraftPointsMm.value.length < 3) return;
+  commitNoPressureZone("polygon", noPressureDraftPointsMm.value);
+}
+
+function selectNoPressureZone(zoneId: string): void {
+  selectedNoPressureZoneId.value = zoneId;
+}
+
+function removeNoPressureZone(zoneId: string): void {
+  noPressureZones.value = noPressureZones.value.filter((zone) => zone.id !== zoneId);
+  if (selectedNoPressureZoneId.value === zoneId) {
+    selectedNoPressureZoneId.value = noPressureZones.value[0]?.id ?? null;
+  }
+  if (noPressureRedrawZoneId.value === zoneId) {
+    cancelNoPressureDrawing();
+  }
+  scheduleAutoSave();
+}
+
+function updateNoPressureZone(payload: {
+  zoneId: string;
+  field: "name" | "notes" | "clearance_mm" | "layer_scope" | "layer_indices";
+  value: string | number | NoPressureZoneLayerScope | number[];
+}): void {
+  noPressureZones.value = noPressureZones.value.map((zone) => {
+    if (zone.id !== payload.zoneId) return zone;
+    if (payload.field === "name") {
+      return { ...zone, name: String(payload.value || zone.name) };
+    }
+    if (payload.field === "notes") {
+      return { ...zone, notes: String(payload.value ?? "") };
+    }
+    if (payload.field === "clearance_mm") {
+      const clearance = Math.max(0, Math.min(100, Number(payload.value) || 0));
+      return { ...zone, clearance_mm: clearance };
+    }
+    if (payload.field === "layer_scope") {
+      const scope = payload.value === "specific" ? "specific" : "all";
+      return {
+        ...zone,
+        layer_scope: scope,
+        layer_indices: scope === "specific" ? zone.layer_indices : [],
+      };
+    }
+    const indices = Array.isArray(payload.value)
+      ? payload.value.filter((idx) => Number.isInteger(idx) && idx >= 1)
+      : zone.layer_indices;
+    return { ...zone, layer_scope: "specific", layer_indices: indices };
+  });
+  scheduleAutoSave();
 }
 
 function serializeNestingDesign(): string | null {
@@ -2183,7 +2414,17 @@ function buildRulesPayload(): Record<string, unknown> {
         label: layer.layer_code,
         polyline_mm: layer.polyline_mm,
         support_blocks: layer.support_blocks ?? [],
+        no_pressure_zones_applied: layer.no_pressure_zones_applied ?? [],
+        layer_index: layer.layer_index,
+        layer_code: layer.layer_code,
       })),
+    no_pressure_zones: isScanSlicePlan.value ? [] : noPressureZones.value,
+    no_pressure_layers: (layerPlan.value?.layers ?? []).map((layer) => ({
+      layer_index: layer.layer_index,
+      layer_code: layer.layer_code,
+      polyline_mm: layer.polyline_mm,
+      no_pressure_zones_applied: layer.no_pressure_zones_applied ?? [],
+    })),
     slicing_warnings: buildSlicingWarningsRulePayload(layerPlan.value),
   };
 }
@@ -2346,6 +2587,7 @@ async function handleGenerateJobSheetPdf(): Promise<void> {
           equipment: selectedEquipment.value,
           layerPlan: layerPlan.value,
           nestingResult: nestingResult.value,
+          noPressureZones: noPressureZones.value,
           offsetMm: normalizedOffsetMm(),
           toleranceMm: normalizedToleranceMm(),
           chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
@@ -2407,6 +2649,7 @@ async function handleExportOutsourceZip(): Promise<void> {
           equipment: selectedEquipment.value,
           layerPlan: layerPlan.value,
           nestingResult: nestingResult.value,
+          noPressureZones: noPressureZones.value,
           offsetMm: normalizedOffsetMm(),
           toleranceMm: normalizedToleranceMm(),
           chordToleranceMm: DXF_CHORD_TOLERANCE_MM,
@@ -2576,6 +2819,7 @@ async function runGenerateLayerPlan(options?: {
           profileLayerScales: profileScales,
           profileMode,
           profileFallbackReason,
+          noPressureZones: noPressureZones.value,
         });
 
         // Re-attach preserved support blocks when generated from profile/defaults
@@ -4148,6 +4392,11 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
         ? savedLayerIdx
         : layerPlan.value?.layers[0]?.layer_index ?? null;
     showLayerPreview.value = restoredLayerDesign.show_layer_preview ?? true;
+    noPressureZones.value = Array.isArray(restoredLayerDesign.no_pressure_zones)
+      ? restoredLayerDesign.no_pressure_zones
+      : [];
+    selectedNoPressureZoneId.value = noPressureZones.value[0]?.id ?? null;
+    cancelNoPressureDrawing();
   } else {
     artifactHeightMm.value =
       boundTask.value?.height_mm && boundTask.value.height_mm > 0
@@ -4161,6 +4410,9 @@ async function hydrateProject(project: CaptureProject): Promise<void> {
     layerPlanBaseSignature.value = null;
     syncLayerDraftValues(null);
     selectedLayerIndex.value = null;
+    noPressureZones.value = [];
+    selectedNoPressureZoneId.value = null;
+    cancelNoPressureDrawing();
   }
 
   // Restore persisted equipment & nesting design if present.
@@ -5208,8 +5460,10 @@ onBeforeUnmount(() => {
       <div
         ref="viewportRef"
         class="viewport"
+        data-testid="capture-viewport"
         :class="{
           'is-calibrating': hasPhoto && calibratingMode,
+          'is-drawing-npz': Boolean(noPressureDrawMode),
           'is-dragover': dragOverCanvas,
         }"
         @wheel="handleWheel"
@@ -5396,6 +5650,43 @@ onBeforeUnmount(() => {
                     />
                   </g>
                 </template>
+              </g>
+
+              <!-- No-pressure zones on the top-view millimetre overlay -->
+              <g v-if="captureMode === 'photo' && !isScanSlicePlan && noPressureOverlayPolys.length > 0">
+                <polygon
+                  v-for="item in noPressureOverlayPolys"
+                  :key="`npz-svg-${item.id}`"
+                  :points="item.points"
+                  :fill="item.selected ? 'rgba(234, 88, 12, 0.28)' : 'rgba(234, 88, 12, 0.16)'"
+                  stroke="#ea580c"
+                  :stroke-width="item.selected ? '2.6' : '1.8'"
+                  stroke-dasharray="7 3"
+                  vector-effect="non-scaling-stroke"
+                  :data-testid="`npz-overlay-${item.id}`"
+                />
+              </g>
+              <g v-if="noPressureDraftSvgPoints">
+                <polygon
+                  v-if="noPressureDrawMode === 'rect'"
+                  :points="noPressureDraftSvgPoints"
+                  fill="rgba(234, 88, 12, 0.18)"
+                  stroke="#c2410c"
+                  stroke-width="2.2"
+                  stroke-dasharray="5 3"
+                  vector-effect="non-scaling-stroke"
+                  data-testid="npz-draft-rect"
+                />
+                <polyline
+                  v-else
+                  :points="noPressureDraftSvgPoints"
+                  fill="none"
+                  stroke="#c2410c"
+                  stroke-width="2.2"
+                  stroke-dasharray="5 3"
+                  vector-effect="non-scaling-stroke"
+                  data-testid="npz-draft-poly"
+                />
               </g>
 
               <!-- Support blocks overlay for active layer (magenta SUPPORT layer preview) -->
@@ -6721,6 +7012,14 @@ onBeforeUnmount(() => {
         :layer-draft-values="layerDraftValues"
         :active-layer-support-blocks="activeLayerSupportBlocks"
         :selected-support-id="selectedSupportId"
+        :no-pressure-zones="noPressureZones"
+        :selected-no-pressure-zone-id="selectedNoPressureZoneId"
+        :no-pressure-draw-mode="noPressureDrawMode"
+        :no-pressure-redraw-zone-id="noPressureRedrawZoneId"
+        :no-pressure-draft-poly-point-count="noPressureDraftPointsMm.length"
+        :is-no-pressure-zones-stale="isNoPressureZonesStale"
+        :can-draw-no-pressure-zone="canDrawNoPressureZone"
+        :show-no-pressure-panel="captureMode === 'photo' && !isScanSlicePlan"
         @material-change="handleMaterialChange"
         @update:artifact-height-mm="(v) => (artifactHeightMm = v)"
         @artifact-height-commit="onArtifactHeightCommit"
@@ -6740,6 +7039,12 @@ onBeforeUnmount(() => {
         @remove-support-block="removeSupportBlock"
         @update-support-field="handleSupportFieldUpdate"
         @add-polygon-vertex="addPolygonSupportVertex"
+        @start-draw-no-pressure="startDrawNoPressure"
+        @finish-draw-no-pressure-polygon="finishDrawNoPressurePolygon"
+        @cancel-draw-no-pressure="cancelNoPressureDrawing"
+        @select-no-pressure-zone="selectNoPressureZone"
+        @remove-no-pressure-zone="removeNoPressureZone"
+        @update-no-pressure-zone="updateNoPressureZone"
       />
 
       <!-- Step 6: Equipment Selection & 2D Sheet Nesting (mm) -->
@@ -7749,6 +8054,9 @@ onBeforeUnmount(() => {
   cursor: grabbing;
 }
 
+.viewport.is-drawing-npz {
+  cursor: crosshair;
+}
 .viewport.is-calibrating {
   cursor: crosshair;
 }

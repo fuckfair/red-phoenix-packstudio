@@ -40,6 +40,7 @@ from .dxf_export import MATERIAL_UNFINALIZED_TAG, _is_material_unfinalized, _mat
 from .layers import support_block_to_polyline_mm
 from .mesh_slice import extract_slicing_warning_summary
 from .nesting import evaluate_process_warnings
+from .no_pressure import no_pressure_zone_to_polyline_mm, normalize_no_pressure_zones
 from .pdf_fonts import (
     EmbeddedPdfFont,
     build_embedded_cjk_subset,
@@ -414,8 +415,9 @@ def _draw_contour_diagram(
     base_bbox: Mapping[str, Any] | None,
     offset_bbox: Mapping[str, Any] | None,
     support_blocks: Sequence[Mapping[str, Any]] | None = None,
+    no_pressure_zones: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    """Draw scaled vector base (blue solid), offset (red dashed), and support blocks (magenta)."""
+    """Draw scaled vector base (blue solid), offset (red dashed), support blocks (magenta), and no-pressure zones (amber)."""
     base_pts = _extract_poly_pts(base_polyline_mm)
     off_pts = _extract_poly_pts(offset_polyline_mm)
     support_polys: list[tuple[str, np.ndarray]] = []
@@ -426,6 +428,16 @@ def _draw_contour_diagram(
             poly = support_block_to_polyline_mm(sb)
             lbl = str(sb.get("label") or "S")
             support_polys.append((lbl, poly))
+        except (TypeError, ValueError):
+            continue
+
+    np_zone_polys: list[tuple[str, np.ndarray]] = []
+    for z_idx, npz in enumerate(no_pressure_zones or [], start=1):
+        if not isinstance(npz, Mapping):
+            continue
+        try:
+            poly = no_pressure_zone_to_polyline_mm(npz)
+            np_zone_polys.append((f"禁{z_idx}", poly))
         except (TypeError, ValueError):
             continue
 
@@ -440,7 +452,11 @@ def _draw_contour_diagram(
         canvas.draw_text_mm("暂无轮廓几何数据", x_mm + w_mm * 0.5, y_top_mm + h_mm * 0.5, 8.0, align="center")
         return
 
-    stack_list = [p for p in (base_pts, off_pts) if p is not None] + [sp for _, sp in support_polys]
+    stack_list = (
+        [p for p in (base_pts, off_pts) if p is not None]
+        + [sp for _, sp in support_polys]
+        + [zp for _, zp in np_zone_polys]
+    )
     all_pts = np.vstack(stack_list)
     min_x = float(np.min(all_pts[:, 0]))
     max_x = float(np.max(all_pts[:, 0]))
@@ -500,6 +516,20 @@ def _draw_contour_diagram(
             canvas.set_fill_rgb(0.65, 0.10, 0.54)
             canvas.draw_text_mm(lbl, cx_s, cy_s + 1.0, 5.2, align="center", bold_ascii=True)
 
+    # No-pressure zone contours (amber dashed + tag)
+    if np_zone_polys:
+        canvas.set_stroke_rgb(0.86, 0.36, 0.04)
+        canvas.set_line_width_mm(0.38)
+        canvas.set_dash_mm(1.3, 0.8)
+        for lbl, zp in np_zone_polys:
+            c_pts = to_canvas(zp)
+            canvas.stroke_polyline_mm(c_pts, closed=True)
+            cx_z = sum(p[0] for p in c_pts) / len(c_pts)
+            cy_z = sum(p[1] for p in c_pts) / len(c_pts)
+            canvas.set_fill_rgb(0.76, 0.28, 0.02)
+            canvas.draw_text_mm(lbl, cx_z, cy_z + 1.0, 5.3, align="center", bold_ascii=True)
+        canvas.set_dash_mm()
+
     # Dimension annotations (top width + bottom height)
     dim_box = offset_bbox or base_bbox
     if dim_box:
@@ -530,12 +560,18 @@ def _draw_contour_diagram(
     # Mini legend in top-left corner of diagram
     canvas.set_fill_rgb(0.12, 0.40, 0.86)
     canvas.draw_text_mm("— 原始轮廓", x_mm + 2.2, y_top_mm + 3.6, 5.5)
+    leg_x = x_mm + 17.5
     if off_pts is not None:
         canvas.set_fill_rgb(0.84, 0.19, 0.19)
-        canvas.draw_text_mm("--- 外扩", x_mm + 17.5, y_top_mm + 3.6, 5.5)
+        canvas.draw_text_mm("--- 外扩", leg_x, y_top_mm + 3.6, 5.5)
+        leg_x += 11.5
     if support_polys:
         canvas.set_fill_rgb(0.75, 0.15, 0.62)
-        canvas.draw_text_mm("□ 支撑块", x_mm + 29.0, y_top_mm + 3.6, 5.5)
+        canvas.draw_text_mm("□ 支撑块", leg_x, y_top_mm + 3.6, 5.5)
+        leg_x += 13.0
+    if np_zone_polys:
+        canvas.set_fill_rgb(0.82, 0.32, 0.04)
+        canvas.draw_text_mm("┄ 禁压区", leg_x, y_top_mm + 3.6, 5.5)
 
 
 def generate_job_sheet_pdf(
@@ -552,6 +588,7 @@ def generate_job_sheet_pdf(
     box_design: Mapping[str, Any] | None = None,
     material_cost: Mapping[str, Any] | None = None,
     orientation_record: Mapping[str, Any] | None = None,
+    no_pressure_zones: Sequence[Mapping[str, Any]] | None = None,
     offset_mm: float = 0.0,
     tolerance_mm: float = 0.5,
     chord_tolerance_mm: float = 0.1,
@@ -680,6 +717,53 @@ def generate_job_sheet_pdf(
     has_unfinalized = bool(material and _is_material_unfinalized(str(material.get("status") or "")))
     has_laser_epe = any(w["code"] == "laser_epe_warning" for w in warnings)
 
+    # Collect normalized no-pressure zones & effective layer trail (from explicit param or layer_plan)
+    raw_layers_for_np = list((layer_plan or {}).get("layers") or [])
+    raw_np_input: Sequence[Mapping[str, Any]] = []
+    if no_pressure_zones:
+        raw_np_input = list(no_pressure_zones)
+    elif isinstance(layer_plan, Mapping) and layer_plan.get("no_pressure_zones"):
+        raw_np_input = list(layer_plan.get("no_pressure_zones") or [])
+    else:
+        seen_z: dict[str, dict[str, Any]] = {}
+        for lyr in raw_layers_for_np:
+            if not isinstance(lyr, Mapping):
+                continue
+            l_idx = int(lyr.get("layer_index", 1) or 1)
+            for rec in lyr.get("no_pressure_zones_applied") or []:
+                if not isinstance(rec, Mapping):
+                    continue
+                zid = str(rec.get("zone_id") or rec.get("id") or "")
+                if not zid:
+                    continue
+                if zid not in seen_z:
+                    seen_z[zid] = {
+                        "id": zid,
+                        "name": rec.get("zone_name") or rec.get("name") or "禁压区",
+                        "notes": rec.get("notes") or "",
+                        "shape": rec.get("shape") or "polygon",
+                        "clearance_mm": rec.get("clearance_mm", 5.0),
+                        "layer_scope": "specific",
+                        "layer_indices": [l_idx],
+                        "points_mm": rec.get("points_mm") or [],
+                    }
+                elif l_idx not in seen_z[zid]["layer_indices"]:
+                    seen_z[zid]["layer_indices"].append(l_idx)
+        raw_np_input = list(seen_z.values())
+
+    resolved_np_zones = normalize_no_pressure_zones(
+        raw_np_input, layer_count=len(raw_layers_for_np) if raw_layers_for_np else None
+    )
+    np_effective_layer_indices: list[int] = sorted(
+        {
+            int(idx)
+            for z in resolved_np_zones
+            for idx in (z.get("effective_layer_indices") or [])
+        }
+    )
+    np_effective_layer_codes = [f"L{idx}" for idx in np_effective_layer_indices]
+    has_no_pressure_zones = len(resolved_np_zones) > 0
+
     canvas = _RichPdfCanvasMm(PAGE_WIDTH_MM, PAGE_HEIGHT_MM)
 
     # Opaque white background
@@ -785,6 +869,22 @@ def generate_job_sheet_pdf(
         canvas.set_fill_rgb(0.68, 0.32, 0.04)
         canvas.draw_text_mm("【切片告警：复核贴合】", badge_x + 18.0, 33.4, 6.3, align="center")
         badge_x += 38.0
+
+    if has_no_pressure_zones and badge_x + 42.0 <= margin_l + content_w - 28.0:
+        canvas.set_fill_rgb(1.0, 0.94, 0.86)
+        canvas.set_stroke_rgb(0.86, 0.38, 0.06)
+        canvas.set_line_width_mm(0.22)
+        canvas.fill_stroke_rect_mm(badge_x, 30.8, 42.0, 3.6)
+        canvas.set_fill_rgb(0.74, 0.28, 0.02)
+        eff_cnt_lbl = len(np_effective_layer_codes) if np_effective_layer_codes else len(raw_layers_for_np)
+        canvas.draw_text_mm(
+            f"【禁压区避让：{len(resolved_np_zones)}处/{eff_cnt_lbl}层】",
+            badge_x + 21.0,
+            33.4,
+            6.2,
+            align="center",
+        )
+        badge_x += 44.0
 
     # Vector Task QR Code (top right of header)
     qr_box_size = 20.5
@@ -907,6 +1007,7 @@ def generate_job_sheet_pdf(
         base_bbox=base_bbox,
         offset_bbox=off_bbox,
         support_blocks=all_support_entries,
+        no_pressure_zones=resolved_np_zones,
     )
 
     # Key dimension grid under contour diagram
@@ -1246,14 +1347,17 @@ def generate_job_sheet_pdf(
     canvas.set_stroke_rgb(0.82, 0.85, 0.90)
     canvas.set_line_width_mm(0.24)
     canvas.stroke_rect_mm(margin_l, row4_y, content_w, row4_h)
-    sup_right_tag = (
-        f"共 {len(layers_list)} 层 · 支撑块 {len(all_support_entries)} 处（SUPPORT 图层）"
-        if all_support_entries
-        else f"共 {len(layers_list)} 层"
-    )
+    tag_parts = [f"共 {len(layers_list)} 层"]
+    if all_support_entries:
+        tag_parts.append(f"支撑块 {len(all_support_entries)} 处")
+    if has_no_pressure_zones:
+        tag_parts.append(
+            f"禁压区 {len(resolved_np_zones)} 处（生效 {len(np_effective_layer_codes)} 层）"
+        )
+    sup_right_tag = " · ".join(tag_parts)
     _draw_section_header(
         canvas,
-        "六、分层表与支撑块装配顺序（mm）",
+        "六、分层表、支撑块与禁压区避让（mm）" if has_no_pressure_zones else "六、分层表与支撑块装配顺序（mm）",
         margin_l,
         row4_y,
         content_w,
@@ -1290,7 +1394,8 @@ def generate_job_sheet_pdf(
         canvas.draw_text_mm(col_title, cx_cursor + 1.2, l_tbl_y + 3.4, 6.0, bold_ascii=True, max_width_mm=cw - 1.8)
         cx_cursor += cw
 
-    support_panel_h = 14.5 if all_support_entries else 0.0
+    support_panel_h = 13.0 if all_support_entries else 0.0
+    npz_panel_h = (12.2 if len(resolved_np_zones) > 1 else 9.0) if has_no_pressure_zones else 0.0
     if not has_slicing_notes:
         slice_warn_panel_h = 0.0
     elif len(slicing_pdf_lines) >= 3:
@@ -1309,15 +1414,16 @@ def generate_job_sheet_pdf(
             align="center",
         )
     else:
-        if all_support_entries and has_slicing_notes:
+        extra_panels = int(bool(all_support_entries)) + int(has_no_pressure_zones) + int(has_slicing_notes)
+        if extra_panels >= 2:
             max_visible_rows = 4
-        elif all_support_entries or has_slicing_notes:
+        elif extra_panels == 1:
             max_visible_rows = 6
         else:
             max_visible_rows = 8
         truncated = len(layers_list) > max_visible_rows
         display_layers = layers_list[: max_visible_rows - 1] if truncated else layers_list
-        avail_body_h = max(8.0, row4_h - 12.6 - support_panel_h - slice_warn_panel_h)
+        avail_body_h = max(8.0, row4_h - 12.6 - support_panel_h - npz_panel_h - slice_warn_panel_h)
         row_step = min(4.6, avail_body_h / max(1, len(display_layers) + (1 if truncated else 0)))
 
         cur_y = l_tbl_y + 4.8
@@ -1339,6 +1445,8 @@ def generate_job_sheet_pdf(
                 scale_disp += f" [沿用{fb_src}]" if fb_src else " [空层沿用]"
             elif l_idx in slicing_summary["multi_component_layers"]:
                 scale_disp += " [凸包合并]"
+            if lyr.get("has_no_pressure_avoidance"):
+                scale_disp += " [禁压避让]"
             off_v = float(lyr.get("offset_mm", offset_mm))
             bb = lyr.get("bbox_mm") or {}
             bw = float(bb.get("width_mm", 0.0))
@@ -1405,8 +1513,8 @@ def generate_job_sheet_pdf(
 
     # Support block position & assembly order callout strip inside Row 4
     if all_support_entries:
-        sup_box_y = row4_y + row4_h - support_panel_h - slice_warn_panel_h + 0.6
-        sup_box_h = support_panel_h - 1.6
+        sup_box_y = row4_y + row4_h - support_panel_h - npz_panel_h - slice_warn_panel_h + 0.6
+        sup_box_h = support_panel_h - 1.4
         canvas.set_fill_rgb(0.995, 0.975, 0.99)
         canvas.set_stroke_rgb(0.86, 0.68, 0.82)
         canvas.set_line_width_mm(0.20)
@@ -1454,6 +1562,68 @@ def generate_job_sheet_pdf(
                 tbl_x + 2.0,
                 sup_box_y + 11.2,
                 5.8,
+                max_width_mm=tbl_w - 4.0,
+            )
+
+    # No-pressure zone avoidance audit trail strip inside Row 4
+    no_pressure_zones_summary: list[str] = []
+    if has_no_pressure_zones:
+        npz_box_y = row4_y + row4_h - npz_panel_h - slice_warn_panel_h + 0.5
+        npz_box_h = npz_panel_h - 1.2
+        canvas.set_fill_rgb(1.0, 0.968, 0.925)
+        canvas.set_stroke_rgb(0.88, 0.54, 0.18)
+        canvas.set_line_width_mm(0.20)
+        canvas.fill_stroke_rect_mm(tbl_x, npz_box_y, tbl_w, npz_box_h)
+        canvas.set_fill_rgb(0.72, 0.28, 0.03)
+        eff_list_text = "、".join(np_effective_layer_codes) if np_effective_layer_codes else "全部层"
+        npz_header = (
+            f"禁压区避让留痕（共 {len(resolved_np_zones)} 处 · 生效 {len(np_effective_layer_codes)} 层：{eff_list_text}）："
+        )
+        canvas.draw_text_mm(
+            npz_header,
+            tbl_x + 2.0,
+            npz_box_y + 3.2,
+            5.8,
+            bold_ascii=True,
+            max_width_mm=tbl_w - 4.0,
+        )
+        for z_idx, npz in enumerate(resolved_np_zones, start=1):
+            shp_lbl = "多边形" if npz.get("shape") == "polygon" else "矩形"
+            z_name = str(npz.get("name") or f"禁压区{z_idx}")
+            zcx = float(npz.get("center_x_mm", 0.0))
+            zcy = float(npz.get("center_y_mm", 0.0))
+            zw = float(npz.get("width_mm", 0.0))
+            zh = float(npz.get("height_mm", 0.0))
+            z_clr = float(npz.get("clearance_mm", 0.0))
+            z_eff = list(npz.get("effective_layer_codes") or [])
+            z_eff_str = (
+                f"全部层({len(z_eff)}层)"
+                if npz.get("layer_scope") == "all" and z_eff
+                else (f"{len(z_eff)}层({'、'.join(z_eff)})" if z_eff else "全部层")
+            )
+            z_note = str(npz.get("notes") or "").strip()
+            z_note_part = f" 说明:{z_note}" if z_note else ""
+            no_pressure_zones_summary.append(
+                f"禁{z_idx}「{z_name}」({shp_lbl}) 中心({zcx:.1f},{zcy:.1f})mm "
+                f"范围{zw:.1f}×{zh:.1f}mm 避让间隙+{z_clr:.1f}mm 生效{z_eff_str}{z_note_part}"
+            )
+        canvas.set_fill_rgb(0.24, 0.16, 0.08)
+        canvas.draw_text_mm(
+            "  ；  ".join(no_pressure_zones_summary[:2]),
+            tbl_x + 2.0,
+            npz_box_y + 6.7,
+            5.5,
+            max_width_mm=tbl_w - 4.0,
+        )
+        if len(no_pressure_zones_summary) > 2:
+            line2_npz = list(no_pressure_zones_summary[2:4])
+            if len(no_pressure_zones_summary) > 4:
+                line2_npz.append(f"…另 {len(no_pressure_zones_summary) - 4} 处见 DXF/BOM")
+            canvas.draw_text_mm(
+                "  ；  ".join(line2_npz),
+                tbl_x + 2.0,
+                npz_box_y + 10.0,
+                5.5,
                 max_width_mm=tbl_w - 4.0,
             )
 
@@ -1732,6 +1902,10 @@ def generate_job_sheet_pdf(
         "has_orientation_record": has_orient_record,
         "has_orientation_photo": has_orient_photo,
         "support_block_count": len(all_support_entries),
+        "no_pressure_zone_count": len(resolved_np_zones),
+        "no_pressure_effective_layer_count": len(np_effective_layer_codes),
+        "no_pressure_effective_layer_codes": np_effective_layer_codes,
+        "no_pressure_zones_summary": no_pressure_zones_summary,
         "has_box_design": normalized_box is not None,
         "has_material_cost": bool(raw_alloc_mm2 is not None or raw_cost_cny is not None),
         "equipment_name": eq_name,

@@ -228,6 +228,7 @@ def handle_request(
                 material_name=material_name,
                 material_status=material_status,
                 support_blocks=params.get("support_blocks"),
+                no_pressure_zones=params.get("no_pressure_zones"),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
@@ -259,6 +260,7 @@ def handle_request(
                 profile_fallback_reason=(
                     str(raw_prof_fallback) if raw_prof_fallback is not None else None
                 ),
+                no_pressure_zones=params.get("no_pressure_zones"),
             )
             return ({"id": req_id, "ok": True, "result": result}, False)
 
@@ -443,6 +445,7 @@ def handle_request(
                 box_design=params.get("box_design"),
                 material_cost=params.get("material_cost"),
                 orientation_record=params.get("orientation_record"),
+                no_pressure_zones=params.get("no_pressure_zones"),
                 offset_mm=float(params.get("offset_mm", 0.0)),
                 tolerance_mm=float(params.get("tolerance_mm", 0.5)),
                 chord_tolerance_mm=float(
@@ -472,6 +475,7 @@ def handle_request(
                 box_design=params.get("box_design"),
                 material_cost=params.get("material_cost"),
                 orientation_record=params.get("orientation_record"),
+                no_pressure_zones=params.get("no_pressure_zones"),
                 photo_path=params.get("photo_path"),
                 photo_filename=params.get("photo_filename"),
                 offset_mm=float(params.get("offset_mm", 0.0)),

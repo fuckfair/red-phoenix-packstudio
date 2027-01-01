@@ -25,6 +25,10 @@ from .contour import (
     offset_polygon_outward_mm,
     simplify_and_fit_spline,
 )
+from .no_pressure import (
+    apply_no_pressure_zones_to_layer_contour,
+    normalize_no_pressure_zones,
+)
 
 MAX_LAYER_COUNT = 200
 VALID_SCALE_SOURCES = ("auto_profile", "manual", "default", "scan_slice")
@@ -222,6 +226,7 @@ def generate_layer_plan(
     profile_layer_scales: Sequence[Mapping[str, Any]] | None = None,
     profile_mode: str | None = None,
     profile_fallback_reason: str | None = None,
+    no_pressure_zones: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generate a layered liner plan with per-layer geometry in millimetres.
 
@@ -259,10 +264,19 @@ def generate_layer_plan(
             if 1 <= idx <= layer_count:
                 profile_by_idx[idx] = item
 
+    normalized_np_zones = normalize_no_pressure_zones(no_pressure_zones, layer_count=layer_count)
+    zones_by_layer: dict[int, list[dict[str, Any]]] = {}
+    for zone in normalized_np_zones:
+        for l_idx in zone["effective_layer_indices"]:
+            zones_by_layer.setdefault(int(l_idx), []).append(zone)
+
     # Memoize geometry computation when multiple layers share identical (sx, sy, offset_mm).
     contour_cache: dict[tuple[float, float, float], dict[str, Any]] = {}
+    avoided_cache: dict[tuple[float, float, float, tuple[str, ...]], tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     layers_out: list[dict[str, Any]] = []
     any_auto_profile = False
+    avoided_layer_indices: list[int] = []
+    missed_avoidance_entries: list[dict[str, Any]] = []
 
     for idx in range(1, layer_count + 1):
         ov = overrides_by_idx.get(idx)
@@ -308,16 +322,51 @@ def generate_layer_plan(
 
         scale_avg = 0.5 * (scale_x + scale_y)
         cache_key = (round(scale_x, 6), round(scale_y, 6), round(layer_offset, 4))
-        fitted = contour_cache.get(cache_key)
-        if fitted is None:
-            fitted = _compute_layer_contour(
+        base_fitted = contour_cache.get(cache_key)
+        if base_fitted is None:
+            base_fitted = _compute_layer_contour(
                 base_pts_mm=base_pts,
                 scale_x_ratio=scale_x,
                 scale_y_ratio=scale_y,
                 offset_mm=layer_offset,
                 tolerance_mm=tol,
             )
-            contour_cache[cache_key] = fitted
+            contour_cache[cache_key] = base_fitted
+
+        layer_np_zones = zones_by_layer.get(idx, [])
+        if layer_np_zones:
+            avoid_key = (*cache_key, tuple(z["id"] for z in layer_np_zones))
+            cached_avoided = avoided_cache.get(avoid_key)
+            if cached_avoided is None:
+                cached_avoided = apply_no_pressure_zones_to_layer_contour(
+                    base_fitted=base_fitted,
+                    layer_zones=layer_np_zones,
+                    tolerance_mm=tol,
+                )
+                avoided_cache[avoid_key] = cached_avoided
+            fitted, applied_np_records = cached_avoided
+            applied_np_records = [dict(rec) for rec in applied_np_records]
+        else:
+            fitted = base_fitted
+            applied_np_records = []
+
+        has_np_avoidance = any(
+            rec.get("status") in ("applied", "already_clear") and rec.get("covered")
+            for rec in applied_np_records
+        )
+        if has_np_avoidance:
+            avoided_layer_indices.append(idx)
+        for rec in applied_np_records:
+            if not rec.get("covered") or rec.get("status") not in ("applied", "already_clear"):
+                missed_avoidance_entries.append(
+                    {
+                        "layer_index": idx,
+                        "layer_code": layer_code,
+                        "zone_id": rec.get("zone_id"),
+                        "zone_name": rec.get("zone_name"),
+                        "status": rec.get("status"),
+                    }
+                )
 
         z_start_mm = round((idx - 1) * thickness_mm, 4)
         z_end_mm = round(idx * thickness_mm, 4)
@@ -343,11 +392,26 @@ def generate_layer_plan(
                 "polyline_mm": fitted["polyline_mm"],
                 "bezier_segments_mm": fitted["bezier_segments_mm"],
                 "support_blocks": support_blocks,
+                "no_pressure_zones_applied": applied_np_records,
+                "has_no_pressure_avoidance": bool(has_np_avoidance),
             }
         )
 
     total_liner_height_mm = round(layer_count * thickness_mm, 4)
     height_excess_mm = round(max(0.0, total_liner_height_mm - height_mm), 4)
+    effective_np_layers = sorted(zones_by_layer.keys())
+    np_avoidance_summary = {
+        "zone_count": len(normalized_np_zones),
+        "effective_layer_indices": effective_np_layers,
+        "effective_layer_codes": [f"L{i}" for i in effective_np_layers],
+        "avoided_layer_indices": avoided_layer_indices,
+        "avoided_layer_codes": [f"L{i}" for i in avoided_layer_indices],
+        "missed_entries": missed_avoidance_entries,
+        "all_effective_avoided": (
+            len(missed_avoidance_entries) == 0
+            and all(len(z["effective_layer_indices"]) > 0 for z in normalized_np_zones)
+        ),
+    }
 
     return {
         "unit": "mm",
@@ -361,5 +425,7 @@ def generate_layer_plan(
         "profile_applied": bool(any_auto_profile),
         "profile_mode": profile_mode,
         "profile_fallback_reason": profile_fallback_reason,
+        "no_pressure_zones": normalized_np_zones,
+        "no_pressure_zone_avoidance": np_avoidance_summary,
         "layers": layers_out,
     }

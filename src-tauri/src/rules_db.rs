@@ -628,19 +628,58 @@ pub fn build_rationality_payload(detail: &TaskDetail) -> Value {
         .and_then(|v| v.as_f64());
 
     let mut contours = Vec::new();
+    let mut no_pressure_layers = Vec::new();
     if let Some(layers) = plan.and_then(|p| p.get("layers")).and_then(|v| v.as_array()) {
-        for layer in layers {
+        for (pos, layer) in layers.iter().enumerate() {
             let poly = layer.get("polyline_mm").cloned().unwrap_or(Value::Null);
+            let idx = layer
+                .get("layer_index")
+                .and_then(|v| v.as_i64())
+                .unwrap_or((pos + 1) as i64);
+            let code = layer
+                .get("layer_code")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("L{idx}"));
+            no_pressure_layers.push(json!({
+                "layer_index": idx,
+                "layer_code": code,
+                "polyline_mm": poly,
+                "no_pressure_zones_applied": layer
+                    .get("no_pressure_zones_applied")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            }));
             if poly.as_array().map(|a| a.len()).unwrap_or(0) < 3 {
                 continue;
             }
             contours.push(json!({
-                "label": layer.get("layer_code").and_then(|v| v.as_str()).unwrap_or("轮廓"),
+                "label": code,
                 "polyline_mm": poly,
                 "support_blocks": layer.get("support_blocks").cloned().unwrap_or(json!([])),
             }));
         }
     }
+
+    let is_scan_slice_plan = plan
+        .and_then(|p| p.get("slice_source"))
+        .and_then(|v| v.as_str())
+        == Some("scan_slice");
+    let no_pressure_zones = if is_scan_slice_plan {
+        json!([])
+    } else {
+        layer_design
+            .as_ref()
+            .and_then(|v| v.get("no_pressure_zones"))
+            .filter(|v| v.is_array())
+            .cloned()
+            .or_else(|| {
+                plan.and_then(|p| p.get("no_pressure_zones"))
+                    .filter(|v| v.is_array())
+                    .cloned()
+            })
+            .unwrap_or_else(|| json!([]))
+    };
 
     let (material_name, material_status) = match &detail.material {
         Some(material) => (material.name.clone(), material.status.clone()),
@@ -664,12 +703,15 @@ pub fn build_rationality_payload(detail: &TaskDetail) -> Value {
     json!({
         "gaps": gaps,
         "offset_mm": project.offset_mm,
+        "tolerance_mm": project.tolerance_mm,
         "artifact_height_mm": artifact_height,
         "total_liner_height_mm": total_liner,
         "material_name": material_name,
         "material_status": material_status,
         "kerf_mm": kerf,
         "contours": contours,
+        "no_pressure_zones": no_pressure_zones,
+        "no_pressure_layers": no_pressure_layers,
         "slicing_warnings": slicing_warnings,
     })
 }

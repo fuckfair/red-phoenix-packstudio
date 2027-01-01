@@ -43,6 +43,7 @@ from .dxf_export import (
     decimate_closed_polyline_mm,
 )
 from .layers import support_block_to_polyline_mm
+from .no_pressure import NO_PRESSURE_ZONE_DXF_LAYER, no_pressure_zone_to_polyline_mm
 
 DEFAULT_SHEET_LENGTH_MM = 2000.0
 DEFAULT_SHEET_WIDTH_MM = 1200.0
@@ -498,6 +499,26 @@ def nest_layers_on_sheets(
                 }
             )
 
+        local_np_zones: list[dict[str, Any]] = []
+        for z_idx, npz in enumerate(layer.get("no_pressure_zones_applied") or [], start=1):
+            if not isinstance(npz, Mapping):
+                continue
+            try:
+                npz_img = no_pressure_zone_to_polyline_mm(npz)
+                npz_cad = _to_cad_coords(
+                    npz_img, origin_min_x=layer_img_min_x, origin_max_y=layer_img_max_y
+                )
+            except (TypeError, ValueError):
+                continue
+            local_np_zones.append(
+                {
+                    "zone_id": str(npz.get("zone_id") or npz.get("id") or f"npz-{z_idx}"),
+                    "zone_name": str(npz.get("zone_name") or npz.get("name") or f"禁压区{z_idx}"),
+                    "clearance_mm": float(npz.get("clearance_mm", 0.0) or 0.0),
+                    "local_poly": npz_cad,
+                }
+            )
+
         orientations = placement_orientations(allow_rotation, forced_rotation, w_mm, h_mm)
         fits_any = any(
             orientation_fits_usable(rot, w_mm, h_mm, usable_len, usable_wid) for rot in orientations
@@ -531,6 +552,7 @@ def nest_layers_on_sheets(
                 "z_end_mm": float(layer.get("z_end_mm", 0.0)),
                 "local_poly": local_poly,
                 "local_supports": local_supports,
+                "local_np_zones": local_np_zones,
                 "orig_w_mm": w_mm,
                 "orig_h_mm": h_mm,
                 "area_mm2": area_mm2,
@@ -688,6 +710,28 @@ def nest_layers_on_sheets(
                 }
             )
 
+        placed_np_zones: list[dict[str, Any]] = []
+        for npz in part.get("local_np_zones") or []:
+            z_local: np.ndarray = npz["local_poly"]
+            if int(best_action["rot"]) == 90:
+                z_rot = np.empty_like(z_local)
+                z_rot[:, 0] = part["orig_h_mm"] - z_local[:, 1]
+                z_rot[:, 1] = z_local[:, 0]
+            else:
+                z_rot = z_local.copy()
+            z_rot[:, 0] = np.round(z_rot[:, 0] + best_action["tx"], 4)
+            z_rot[:, 1] = np.round(z_rot[:, 1] + best_action["ty"], 4)
+            placed_np_zones.append(
+                {
+                    "zone_id": npz["zone_id"],
+                    "zone_name": npz["zone_name"],
+                    "clearance_mm": npz["clearance_mm"],
+                    "placed_polyline_mm": [
+                        [round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in z_rot
+                    ],
+                }
+            )
+
         placed_record = {
             "layer_index": part["layer_index"],
             "layer_code": part["layer_code"],
@@ -716,6 +760,7 @@ def nest_layers_on_sheets(
                 [round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in placed_poly
             ],
             "placed_support_blocks": placed_supports,
+            "placed_no_pressure_zones": placed_np_zones,
         }
         sheet["parts"].append(placed_record)
         sheet["polys"].append(placed_poly)
@@ -1020,6 +1065,40 @@ def export_nested_sheet_dxf(
                     dxfattribs={"layer": "MARK"},
                 )
                 sb_txt.set_placement((round(scx, 4), round(scy, 4)), align=TextEntityAlignment.MIDDLE_CENTER)
+
+            for npz in part.get("placed_no_pressure_zones") or []:
+                z_poly_raw = npz.get("placed_polyline_mm") or []
+                if len(z_poly_raw) < 3:
+                    continue
+                if NO_PRESSURE_ZONE_DXF_LAYER not in doc.layers:
+                    linetype = "DASHED" if "DASHED" in doc.linetypes else "Continuous"
+                    doc.layers.add(
+                        NO_PRESSURE_ZONE_DXF_LAYER,
+                        color=30,
+                        linetype=linetype,
+                        lineweight=25,
+                    )
+                z_np = np.asarray(z_poly_raw, dtype=np.float64)
+                z_dec, _, _, _, _ = decimate_closed_polyline_mm(
+                    z_np, chord_tolerance_mm=chord_tolerance_mm
+                )
+                msp.add_lwpolyline(
+                    [(float(p[0]), float(p[1])) for p in z_dec],
+                    close=True,
+                    dxfattribs={"layer": NO_PRESSURE_ZONE_DXF_LAYER},
+                )
+                zcx = 0.5 * (float(np.min(z_dec[:, 0])) + float(np.max(z_dec[:, 0])))
+                zcy = 0.5 * (float(np.min(z_dec[:, 1])) + float(np.max(z_dec[:, 1])))
+                z_name = _sanitize_dxf_text(str(npz.get("zone_name") or "禁压区"), fallback="NPZ")
+                z_clr = float(npz.get("clearance_mm", 0.0) or 0.0)
+                z_txt = msp.add_text(
+                    f"{part['layer_code']}-禁压区:{z_name} (+{z_clr:.1f}mm)",
+                    height=round(max(2.0, min(5.5, part_txt_h * 0.65)), 3),
+                    dxfattribs={"layer": NO_PRESSURE_ZONE_DXF_LAYER},
+                )
+                z_txt.set_placement(
+                    (round(zcx, 4), round(zcy, 4)), align=TextEntityAlignment.MIDDLE_CENTER
+                )
 
         # Sheet dimensions on DIM
         max_side = max(s_len, s_wid)

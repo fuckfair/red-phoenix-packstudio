@@ -1790,8 +1790,49 @@ async function installTauriMock(
                 polyline_mm: poly,
                 bezier_segments_mm: [],
                 support_blocks: [],
+                no_pressure_zones_applied: [] as Array<Record<string, unknown>>,
+                has_no_pressure_avoidance: false,
               };
             });
+            const zones = Array.isArray(args.noPressureZones)
+              ? (args.noPressureZones as Array<Record<string, unknown>>)
+              : [];
+            for (const zone of zones) {
+              const scope = String(zone.layer_scope || "all");
+              const indices =
+                scope === "specific" && Array.isArray(zone.layer_indices)
+                  ? (zone.layer_indices as number[])
+                  : layers.map((layer) => layer.layer_index);
+              for (const layer of layers) {
+                if (!indices.includes(layer.layer_index)) continue;
+                const pts = (zone.points_mm as [number, number][]) || [];
+                layer.no_pressure_zones_applied.push({
+                  zone_id: String(zone.id || ""),
+                  zone_name: String(zone.name || "禁压区"),
+                  shape: String(zone.shape || "rect"),
+                  clearance_mm: Number(zone.clearance_mm ?? 5),
+                  notes: String(zone.notes || ""),
+                  status: "applied",
+                  covered: true,
+                  area_delta_mm2: 12,
+                  points_mm: pts,
+                });
+                layer.has_no_pressure_avoidance = true;
+                if (pts.length >= 3) {
+                  const maxX = Math.max(...pts.map((p) => p[0])) + Number(zone.clearance_mm ?? 5);
+                  if (maxX > layer.bbox_mm.max_x_mm) {
+                    layer.bbox_mm.max_x_mm = maxX;
+                    layer.bbox_mm.width_mm = maxX - layer.bbox_mm.min_x_mm;
+                    layer.polyline_mm = [
+                      [layer.bbox_mm.min_x_mm, layer.bbox_mm.min_y_mm],
+                      [maxX, layer.bbox_mm.min_y_mm],
+                      [maxX, layer.bbox_mm.max_y_mm],
+                      [layer.bbox_mm.min_x_mm, layer.bbox_mm.max_y_mm],
+                    ];
+                  }
+                }
+              }
+            }
             return {
               unit: "mm",
               artifact_height_mm: h,
@@ -1801,6 +1842,7 @@ async function installTauriMock(
               height_excess_mm: cnt * t - h,
               default_offset_mm: off,
               tolerance_mm: Number(args.toleranceMm || 0.5),
+              no_pressure_zones: zones,
               layers,
             };
           }
@@ -1979,9 +2021,23 @@ async function installTauriMock(
             return makeTaskDetail(found);
           }
           case "get_task_by_capture_project": {
-            const found = tasks.find((t) => t.capture_project_id === args.captureProjectId);
+            const pid = Number(args.projectId ?? args.captureProjectId ?? 0);
+            const found = tasks.find((t) => Number(t.capture_project_id) === pid);
             return found ?? null;
           }
+          case "set_task_capture_mode": {
+            const id = Number(args.taskId ?? args.task_id);
+            const mode = String(args.mode || "");
+            const found = tasks.find((t) => t.id === id);
+            if (!found) throw new Error("task not found");
+            found.capture_mode = mode;
+            syncMockStorage();
+            return found;
+          }
+          case "list_task_scan_models":
+            return [];
+          case "get_scan_watch_config":
+            return null;
           case "create_task": {
             const input = (args.input ?? {}) as Record<string, unknown>;
             const pid = nextProjectId++;
@@ -2254,7 +2310,50 @@ async function installTauriMock(
             return clearDemoOnly();
           case "check_design_rationality":
           case "check_task_rationality":
-          case "check_tasks_rationality":
+          case "check_tasks_rationality": {
+            const payload = (args.payload ?? {}) as Record<string, unknown>;
+            const zones = Array.isArray(payload.no_pressure_zones)
+              ? (payload.no_pressure_zones as Array<Record<string, unknown>>)
+              : [];
+            const layers = Array.isArray(payload.no_pressure_layers)
+              ? (payload.no_pressure_layers as Array<Record<string, unknown>>)
+              : [];
+            const missing = zones.length > 0 && (
+              layers.length === 0 ||
+              layers.some((layer) => {
+                const applied = Array.isArray(layer.no_pressure_zones_applied)
+                  ? (layer.no_pressure_zones_applied as Array<Record<string, unknown>>)
+                  : [];
+                return zones.some((zone) => {
+                  const scope = String(zone.layer_scope || "all");
+                  const indices = Array.isArray(zone.layer_indices) ? (zone.layer_indices as number[]) : [];
+                  const layerIndex = Number(layer.layer_index || 0);
+                  const effective = scope !== "specific" || indices.includes(layerIndex);
+                  if (!effective) return false;
+                  return !applied.some((rec) => String(rec.zone_id || "") === String(zone.id || ""));
+                });
+              })
+            );
+            if (missing) {
+              return {
+                unit: "mm",
+                passed: false,
+                blocks_finalize: false,
+                red_count: 0,
+                yellow_count: 1,
+                items: [
+                  {
+                    code: "no_pressure_zone_unavoided",
+                    severity: "yellow",
+                    title: "禁压区存在未完成避让的生效层",
+                    message: "已标记禁压区，但生效层尚未完成避让。建议重新生成分层后再导出。",
+                    measured_mm: null,
+                    threshold_mm: null,
+                  },
+                ],
+                summary: "检查未通过（0 红 · 1 黄）。",
+              };
+            }
             return {
               unit: "mm",
               passed: true,
@@ -2264,6 +2363,7 @@ async function installTauriMock(
               items: [],
               summary: "检查通过（0 红 · 0 黄）。",
             };
+          }
           case "pick_stl_save_path": {
             const defName = String(
               (args.defaultFilename as string) || "DEMO-PS-V1-VASE_近似模型-三视图生成-非测量级.stl"
@@ -2887,6 +2987,176 @@ test("Enriched 5 demo cases failure-to-fix records & workflow guide direct case 
     "true"
   );
   await expect(page.locator("svg.floor-svg")).toBeVisible();
+
+  expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
+  expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);
+});
+
+test("Photo-mode no-pressure zones: draw, edit, persist, yellow check, regenerate, scan UI stays clean", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(`${err.name}: ${err.message}`);
+  });
+
+  const scratchDir =
+    "/Users/headplan/.grok/agent-host/projects/Users-headplan-orca-workspaces-red-phoenix-packstudio-pack-41-no-pressure-zone/scratch/pack-41";
+
+  async function mmToClient(xMm: number, yMm: number): Promise<{ x: number; y: number }> {
+    const viewport = page.getByTestId("capture-viewport");
+    await expect(viewport).toBeVisible();
+    const box = await viewport.boundingBox();
+    expect(box).not.toBeNull();
+    const photoW = 480;
+    const photoH = 360;
+    const pxPerMm = 2;
+    const pad = 44;
+    const availW = Math.max(100, box!.width - pad * 2);
+    const availH = Math.max(100, box!.height - pad * 2);
+    const scale = Math.max(0.05, Math.min(8, Math.min(availW / photoW, availH / photoH)));
+    const panX = (box!.width - photoW * scale) / 2;
+    const panY = (box!.height - photoH * scale) / 2;
+    return {
+      x: box!.x + panX + xMm * pxPerMm * scale,
+      y: box!.y + panY + yMm * pxPerMm * scale,
+    };
+  }
+
+  await installTauriMock(page);
+  await page.goto("/");
+  await page.getByRole("tab", { name: "设置与关于", exact: true }).click();
+  await page.getByRole("button", { name: "导入演示数据（保留现有任务）" }).click();
+  await expect(page.locator("main")).toContainText("已导入完整流程演示数据");
+
+  await page.getByRole("tab", { name: "任务", exact: true }).click();
+  await page
+    .locator("tr", { hasText: "DEMO-PS-V1-VASE" })
+    .getByRole("button", { name: "打开设计" })
+    .click();
+  await expect(page.getByTestId("capture-photo-view")).toBeVisible();
+  await page.getByTestId("card-view-top").click();
+  await page.getByRole("button", { name: "适应" }).click();
+
+  const panel = page.getByTestId("no-pressure-zone-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText("禁压区避让");
+  await expect(panel).not.toContainText("no_pressure");
+  await expect(panel).not.toContainText("NO_PRESSURE_ZONE");
+  await expect(panel).not.toContainText("already_clear");
+  await expect(panel).not.toContainText("layer_scope");
+  await expect(panel).not.toContainText("clearance_mm");
+
+  await page.getByTestId("npz-draw-rect-btn").click();
+  await expect(page.getByTestId("npz-drawing-tip")).toContainText("框选不可受压的矩形范围");
+  const rectStart = await mmToClient(200, 70);
+  const rectEnd = await mmToClient(228, 100);
+  await page.mouse.move(rectStart.x, rectStart.y);
+  await page.mouse.down();
+  await page.mouse.move(rectEnd.x, rectEnd.y, { steps: 8 });
+  await page.mouse.up();
+
+  const rectItem = page.getByTestId("npz-list").locator(".npz-item-card").first();
+  await expect(rectItem).toBeVisible();
+  const rectId = (await rectItem.getAttribute("data-testid"))!.replace("npz-item-", "");
+  await page.getByTestId(`npz-name-${rectId}`).fill("右侧口沿彩绘");
+  await page.getByTestId(`npz-note-${rectId}`).fill("口沿彩绘不可受压");
+  await page.getByTestId(`npz-clearance-${rectId}`).fill("6");
+  await expect(page.getByTestId(`npz-scope-all-${rectId}`)).toHaveClass(/active/);
+  await expect(page.getByTestId(`npz-scope-all-${rectId}`)).toContainText("全部层生效");
+  await page.getByTestId(`npz-scope-specific-${rectId}`).click();
+  await expect(page.getByTestId(`npz-layer-picker-${rectId}`)).toBeVisible();
+  await expect(page.getByTestId(`npz-layer-picker-${rectId}`)).toContainText("选择生效层");
+  await page.getByTestId(`npz-layer-check-${rectId}-L2`).check();
+  await expect(page.getByTestId("npz-stale-banner")).toContainText("尚未重新生成分层");
+
+  await page.getByTestId("export-jobsheet-pdf-btn").scrollIntoViewIfNeeded();
+  await page.getByTestId("export-jobsheet-pdf-btn").click();
+  await expect(page.locator(".rules-dialog")).toBeVisible();
+  await expect(page.locator(".rules-dialog")).toContainText("禁压区存在未完成避让的生效层");
+  await expect(page.locator(".rules-dialog")).not.toContainText("no_pressure");
+  await page.screenshot({
+    path: `${scratchDir}/photo-yellow-check.png`,
+    fullPage: true,
+  });
+  await page.locator(".rules-dialog").getByRole("button", { name: "取消" }).click();
+  await expect(page.locator(".rules-dialog")).toHaveCount(0);
+
+  await page.getByRole("button", { name: /重新生成分层方案|按三视图剖面重算分层/ }).click();
+  await expect(page.getByTestId("layer-npz-badge-L2")).toBeVisible();
+  await expect(page.getByTestId("layer-npz-badge-L1")).toHaveCount(0);
+  await expect(page.getByTestId(`npz-status-${rectId}`)).toContainText("已在 1 层完成避让");
+  await expect(page.getByTestId("npz-stale-banner")).toHaveCount(0);
+
+  await page.getByTestId("export-jobsheet-pdf-btn").click();
+  await expect(page.locator("body")).toContainText("packstudio-e2e-jobsheet.pdf");
+  await expect(page.locator(".rules-dialog")).toHaveCount(0);
+
+  await page.getByTestId("npz-draw-poly-btn").click();
+  const polyPts = [
+    await mmToClient(12, 70),
+    await mmToClient(28, 68),
+    await mmToClient(30, 96),
+    await mmToClient(14, 98),
+  ];
+  for (const pt of polyPts) {
+    await page.mouse.click(pt.x, pt.y);
+  }
+  await page.getByTestId("npz-finish-poly-btn").click();
+  await expect(page.getByTestId("npz-list").locator(".npz-item-card")).toHaveCount(2);
+  const polyItem = page.getByTestId("npz-list").locator(".npz-item-card").nth(1);
+  const polyId = (await polyItem.getAttribute("data-testid"))!.replace("npz-item-", "");
+  await page.getByTestId(`npz-name-${polyId}`).fill("左侧耳饰");
+  await expect(page.getByTestId(`npz-scope-all-${polyId}`)).toHaveClass(/active/);
+  await page.getByRole("button", { name: /重新生成分层方案|按三视图剖面重算分层/ }).click();
+  await expect(page.getByTestId("layer-npz-badge-L1")).toBeVisible();
+  await expect(page.getByTestId(`npz-status-${polyId}`)).toContainText("已在 4 层完成避让");
+
+  await page.screenshot({
+    path: `${scratchDir}/photo-no-pressure-panel.png`,
+    fullPage: true,
+  });
+
+  await page.waitForTimeout(400);
+  await page.reload();
+  await page.getByRole("tab", { name: "任务", exact: true }).click();
+  await page
+    .locator("tr", { hasText: "DEMO-PS-V1-VASE" })
+    .getByRole("button", { name: "打开设计" })
+    .click();
+  await expect(page.getByTestId("no-pressure-zone-panel")).toBeVisible();
+  await expect(page.getByTestId("npz-list").locator(".npz-name-input").nth(0)).toHaveValue("右侧口沿彩绘");
+  await expect(page.getByTestId("npz-list").locator(".npz-name-input").nth(1)).toHaveValue("左侧耳饰");
+  await expect(page.getByTestId("npz-list").locator(".npz-note-input").nth(0)).toHaveValue("口沿彩绘不可受压");
+
+  const restoredPoly = page.getByTestId("npz-list").locator(".npz-item-card").nth(1);
+  const restoredPolyId = (await restoredPoly.getAttribute("data-testid"))!.replace("npz-item-", "");
+  await page.getByTestId(`npz-delete-${restoredPolyId}`).click();
+  await expect(page.getByTestId("npz-list").locator(".npz-item-card")).toHaveCount(1);
+
+  await page.getByTestId("capture-mode-scan").click();
+  await expect(page.getByTestId("capture-mode-switch-dialog")).toBeVisible();
+  await page.getByTestId("capture-mode-switch-confirm").click();
+  await expect(page.getByTestId("capture-scan-view")).toBeVisible();
+  await expect(page.getByTestId("scan-step-bar")).toBeVisible();
+  await expect(page.getByTestId("no-pressure-zone-panel")).toHaveCount(0);
+  await expect(page.getByTestId("capture-scan-view")).not.toContainText("禁压区");
+  await expect(page.getByTestId("capture-scan-view")).not.toContainText("还没有绑定包装任务");
+  await page.screenshot({
+    path: `${scratchDir}/scan-mode-no-npz-panel.png`,
+    fullPage: true,
+  });
+
+  await page.getByTestId("capture-mode-photo").click();
+  if (await page.getByTestId("capture-mode-switch-dialog").isVisible()) {
+    await page.getByTestId("capture-mode-switch-confirm").click();
+  }
+  await expect(page.getByTestId("no-pressure-zone-panel")).toBeVisible();
+  await expect(page.getByTestId("npz-list").locator(".npz-name-input").nth(0)).toHaveValue("右侧口沿彩绘");
 
   expect(consoleErrors, `Console errors detected:\n${consoleErrors.join("\n")}`).toEqual([]);
   expect(pageErrors, `Uncaught page errors detected:\n${pageErrors.join("\n")}`).toEqual([]);
